@@ -18,7 +18,6 @@ const http_utils = require('../util/http_utils');
 const config = require('../../config.js');
 const scrubber = require('./bg_services/scrubber');
 const lifecycle = require('./bg_services/lifecycle');
-const cluster_hb = require('./bg_services/cluster_hb');
 const server_rpc = require('./server_rpc');
 const db_client = require('../util/db_client');
 const { MessageQueueType } = require('../util/message_queue_client');
@@ -304,13 +303,6 @@ async function main() {
         await setup_bg_workers_executor();
         return;
     }
-
-
-    register_bg_worker({
-        name: 'cluster_heartbeat_writer',
-        delay: config.CLUSTER_HB_INTERVAL,
-        run_immediate: true
-    }, cluster_hb.do_heartbeat);
 
     if (config.MESSAGE_QUEUE_CLEANER_ENABLED) {
         register_bg_worker({

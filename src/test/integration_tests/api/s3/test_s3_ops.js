@@ -1865,6 +1865,114 @@ mocha.describe('s3_ops', function() {
         });
     }
 
+    mocha.describe('S3 delete-objects Quiet mode', function() {
+        if (config.DB_TYPE !== 'postgres') return;
+        this.timeout(60000);
+        const quiet_bucket = 'test-s3-ops-delete-quiet';
+        const quiet_key_a = 'quiet-mode-a.txt';
+        const quiet_key_b = 'quiet-mode-b.txt';
+        const quiet_body = 's3-body';
+
+        async function put_quiet_mode_keys() {
+            await s3.putObject({ Bucket: quiet_bucket, Key: quiet_key_a, Body: quiet_body });
+            await s3.putObject({ Bucket: quiet_bucket, Key: quiet_key_b, Body: quiet_body });
+        }
+
+        mocha.before(async function() {
+            await s3.createBucket({ Bucket: quiet_bucket });
+        });
+
+        mocha.after(async function() {
+            await s3.deleteBucket({ Bucket: quiet_bucket });
+        });
+
+        mocha.it('includes Deleted entries when Quiet is false', async function() {
+            await put_quiet_mode_keys();
+            const res = await s3.deleteObjects({
+                Bucket: quiet_bucket,
+                Delete: {
+                    Quiet: false,
+                    Objects: [{ Key: quiet_key_a }, { Key: quiet_key_b }],
+                },
+            });
+            assert.strictEqual(res.Deleted.length, 2);
+            assert.deepStrictEqual(
+                res.Deleted.map(entry => entry.Key).sort(),
+                [quiet_key_a, quiet_key_b].sort()
+            );
+            assert.equal(res.Errors, undefined);
+        });
+
+        mocha.it('includes Deleted entries when Quiet is omitted', async function() {
+            await put_quiet_mode_keys();
+            const res = await s3.deleteObjects({
+                Bucket: quiet_bucket,
+                Delete: {
+                    Objects: [{ Key: quiet_key_a }, { Key: quiet_key_b }],
+                },
+            });
+            assert.strictEqual(res.Deleted.length, 2);
+            assert.deepStrictEqual(
+                res.Deleted.map(entry => entry.Key).sort(),
+                [quiet_key_a, quiet_key_b].sort()
+            );
+        });
+
+        mocha.it('omits Deleted entries when Quiet is true', async function() {
+            await put_quiet_mode_keys();
+            const res = await s3.deleteObjects({
+                Bucket: quiet_bucket,
+                Delete: {
+                    Quiet: true,
+                    Objects: [{ Key: quiet_key_a }, { Key: quiet_key_b }],
+                },
+            });
+            assert.ok(!res.Deleted || res.Deleted.length === 0);
+            assert.equal(res.Errors, undefined);
+        });
+
+        mocha.it('still returns Error entries in Quiet mode', async function() {
+            const ok_key = 'quiet-mode-error-ok.txt';
+            const bad_version = '00000000-0000-0000-0000-000000000000';
+            await s3.putBucketVersioning({
+                Bucket: quiet_bucket,
+                VersioningConfiguration: { Status: 'Enabled' },
+            });
+            try {
+                await s3.putObject({ Bucket: quiet_bucket, Key: ok_key, Body: quiet_body });
+                const res = await s3.deleteObjects({
+                    Bucket: quiet_bucket,
+                    Delete: {
+                        Quiet: true,
+                        Objects: [
+                            { Key: ok_key },
+                            { Key: ok_key, VersionId: bad_version },
+                        ],
+                    },
+                });
+                assert.ok(res.Errors && res.Errors.length >= 1);
+                assert.ok(!res.Deleted || res.Deleted.length === 0);
+            } finally {
+                const listed = await s3.listObjectVersions({
+                    Bucket: quiet_bucket,
+                    Prefix: ok_key,
+                });
+                const to_delete = [
+                    ...(listed.Versions || []),
+                    ...(listed.DeleteMarkers || []),
+                ]
+                    .filter(entry => entry.Key === ok_key)
+                    .map(entry => ({ Key: entry.Key, VersionId: entry.VersionId }));
+                if (to_delete.length) {
+                    await s3.deleteObjects({
+                        Bucket: quiet_bucket,
+                        Delete: { Objects: to_delete },
+                    });
+                }
+            }
+        });
+    });
+
     mocha.describe('regular-bucket-object-ops', function() {
         test_object_ops(BKT2, "regular");
     });

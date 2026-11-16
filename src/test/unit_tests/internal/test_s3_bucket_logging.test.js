@@ -1,6 +1,10 @@
 /* Copyright (C) 2026 NooBaa */
 'use strict';
 
+// RFC 5737 TEST-NET-3 block range IP which is reserved for documentation, and is not routable on the public internet
+const test_ip = '203.0.113.1';
+
+// disabling init_rand_seed as it takes longer than the actual test execution
 process.env.DISABLE_INIT_RANDOM_SEED = 'true';
 
 jest.mock('../../../../config', () => ({
@@ -22,7 +26,7 @@ jest.mock('../../../util/debug_module', () => () => ({
 }));
 
 jest.mock('../../../util/http_utils', () => ({
-    parse_client_ip: jest.fn(() => '203.0.113.1'),
+    parse_client_ip: jest.fn(() => test_ip),
 }));
 
 const {
@@ -94,7 +98,7 @@ describe('s3_bucket_logging', () => {
             const reply = {
                 DeleteResult: [
                     { Deleted: { Key: 'LICENSE' } },
-                    { Error: { Key: 'missing.txt', Code: 'NoSuchKey' } },
+                    { Error: { Key: 'key-with-error', Code: 'Internal' } },
                     { Deleted: { Key: 'tools.go' } },
                 ],
             };
@@ -102,15 +106,37 @@ describe('s3_bucket_logging', () => {
             await send_bucket_op_logs(req, res, reply);
 
             expect(req.object_sdk.read_bucket_sdk_config_info).toHaveBeenCalledWith('source-bucket');
-            expect(req.bucket_logger.append).toHaveBeenCalledTimes(2);
+            // 2 calls for success and one request level log for the key with error
+            expect(req.bucket_logger.append).toHaveBeenCalledTimes(3);
 
             const logs = req.bucket_logger.append.mock.calls.map(call => JSON.parse(call[0]));
-            expect(logs.map(l => l.object_key)).toEqual(['LICENSE', 'tools.go']);
-            expect(logs.every(l => l.op === 'DELETE' && l.http_status === 204)).toBe(true);
+            expect(logs[0].op).toBe('POST');
+            expect(logs[0].http_status).toBe(200);
+            expect(logs.slice(1).map(l => l.object_key)).toEqual(['LICENSE', 'tools.go']);
+            expect(logs.slice(1).every(l => l.op === 'DELETE' && l.http_status === 204)).toBe(true);
             expect(logs.every(l => l.source_bucket === 'source-bucket')).toBe(true);
 
             expect(req.method).toBe('POST');
             expect(req.params.key).toBe('placeholder-key');
+        });
+
+        it('writes the request-level log when every DeleteResult entry failed', async () => {
+            const req = make_req();
+            const res = { statusCode: 200 };
+            const reply = {
+                DeleteResult: [
+                    { Error: { Key: 'a.txt', Code: 'AccessDenied' } },
+                    { Error: { Key: 'b.txt', Code: 'AccessDenied' } },
+                ],
+            };
+
+            await send_bucket_op_logs(req, res, reply);
+
+            expect(req.bucket_logger.append).toHaveBeenCalledTimes(1);
+            const log = JSON.parse(req.bucket_logger.append.mock.calls[0][0]);
+            expect(log.op).toBe('POST');
+            expect(log.http_status).toBe(200);
+            expect(log.object_key).toBe('placeholder-key');
         });
 
         it('does not write bucket logs when logging is disabled', async () => {

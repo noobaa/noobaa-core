@@ -7,6 +7,7 @@ const system_store = require('../system_services/system_store').get_instance();
 const P = require('../../util/promise');
 const cloud_utils = require('../../util/cloud_utils');
 const replication_utils = require('../utils/replication_utils');
+const { ReplicationMetricsAggregator } = require('./replication_metrics');
 
 // This process's own S3 endpoint address. bg_workers sets it at executor startup when the local copy
 // path is enabled (REPLICATION_COPY_USE_LOCAL_ENDPOINT). The replication service runs in the bg process,
@@ -121,7 +122,27 @@ async function _move_objects_azure(src_bucket, dst_bucket, objects_list) {
 }*/
 
 
+/**
+ * RPC handler for one executor's metrics report. Only the replication scanner bg-worker serves this method -
+ * that process owns the core report - so it delegates to the process-global ReplicationMetricsAggregator, which aggregates
+ * the report onto the gauges. See ReplicationMetricsAggregator.add_executor_report.
+ * @param {{ rpc_params: {
+ *   replication_id: string,
+ *   rule_id: string,
+ *   bucket_name: nb.SensitiveString,
+ *   last_cycle_start: number,
+ *   rule_status: object,
+ *   bucket_status: object,
+ * }}} req
+ * @returns {void}
+ * @throws {Error} when the report is missing replication_id or rule_id
+ */
+function update_replication_metrics(req) {
+    ReplicationMetricsAggregator.instance().add_executor_report(req.rpc_params);
+}
+
 exports.copy_objects = copy_objects;
 exports.copy_objects_mixed_types = copy_objects_mixed_types;
 exports.delete_objects = delete_objects;
 exports.set_local_s3_endpoint = set_local_s3_endpoint;
+exports.update_replication_metrics = update_replication_metrics;

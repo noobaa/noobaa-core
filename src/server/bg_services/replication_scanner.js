@@ -11,6 +11,7 @@ const semaphore = require('../../util/semaphore');
 const replication_store = require('../system_services/replication_store').instance();
 const cloud_utils = require('../../util/cloud_utils');
 const replication_utils = require('../utils/replication_utils');
+const replication_metrics = require('./replication_metrics');
 const { BucketDiff } = require('../../server/utils/bucket_diff');
 const { BG_TASK_QUEUES } = require('./bg_queues_utils');
 const { MessageQueueType } = require('../../util/message_queue_client');
@@ -24,6 +25,7 @@ const message_queue_client = require('../../util/message_queue_client');
  *  src_bucket_id: string;
  *  keys_diff_map: nb.BucketDiffKeysDiff;
  *  src_cont_token: string;
+ *  last_cycle_start?: number;
  * }} ScanReplicateTask
  */
 
@@ -35,12 +37,15 @@ class ReplicationScanner {
      *   name: string;
      *   client: nb.APIClient;
      *   mq_client?: nb.MessageQueueClient;
-     * }} params
+     *   bg_workers_rpc_client?: nb.APIClient;
+     * }} params bg_workers_rpc_client is executor-only: a client addressed to the master bg for the metrics
+     *  report, so it reaches main bg-workers pod
      */
-    constructor({ name, client, mq_client }) {
+    constructor({ name, client, mq_client, bg_workers_rpc_client }) {
         this.name = name;
         this.client = client;
         this.mq_client = mq_client;
+        this.bg_workers_rpc_client = bg_workers_rpc_client;
         this.queue_type = BG_TASK_QUEUES.replication.queue_type;
         this.scanner_semaphore = new semaphore.Semaphore(config.REPLICATION_SEMAPHORE_CAP, {
             timeout: config.REPLICATION_SEMAPHORE_TIMEOUT,
@@ -139,7 +144,8 @@ class ReplicationScanner {
             return;
         }
 
-        const { keys_diff_map, src_cont_token, dst_cont_token } = await this.get_rule_diff(src_bucket, dst_bucket, replication_id, rule);
+        const { keys_diff_map, src_cont_token, dst_cont_token } = await this.get_rule_diff(src_bucket, dst_bucket,
+            replication_id, rule, status);
         dbg.log1('scan_rule:: keys_sizes_map_to_copy:', keys_diff_map, 'src_cont_token:', src_cont_token, 'dst_cont_token', dst_cont_token);
 
         replication_utils.update_replication_target_status(replication_id, src_bucket.name, dst_bucket.name, true);
@@ -150,8 +156,9 @@ class ReplicationScanner {
             // page is not re-diffed and its already-published keys duplicated on the next scan. Its versions are
             // simply re-found and re-enqueued on the next full cycle instead.
             await commit_scan_cursor(replication_id, rule.rule_id, status, cont_tokens);
-            const enqueue_diff_params = { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token };
-            await replication_utils.enqueue_diff(this.mq_client, enqueue_diff_params);
+            const last_cycle_start = status.last_cycle_start;
+            const enqueue_diff_param = { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token, last_cycle_start };
+            await replication_utils.enqueue_diff(this.mq_client, enqueue_diff_param);
         } else {
             if (this.queue_type === MessageQueueType.NONE) {
                 const copy_res = await this._execute(src_bucket, dst_bucket, keys_diff_map, replication_id, rule_id, src_cont_token);
@@ -216,9 +223,10 @@ class ReplicationScanner {
      * @param {*} dst_bucket
      * @param {string} replication_id
      * @param {{ rule_id: string, filter?: { prefix?: string }, sync_versions?: boolean, rule_status?: { src_cont_token?: string, dst_cont_token?: string } }} rule
+     * @param {{ last_cycle_start: number }} status this scan cycle, so a failure is cycle-ordered against executor reports.
      * @returns {Promise<{ keys_diff_map: nb.BucketDiffKeysDiff | {}, src_cont_token: string, dst_cont_token: string }>}
      */
-    async get_rule_diff(src_bucket, dst_bucket, replication_id, rule) {
+    async get_rule_diff(src_bucket, dst_bucket, replication_id, rule, status) {
         const prefix = rule.filter?.prefix || '';
         const cur_src_cont_token = rule.rule_status?.src_cont_token || '';
         const cur_dst_cont_token = rule.rule_status?.dst_cont_token || '';
@@ -250,8 +258,11 @@ class ReplicationScanner {
             };
         } catch (err) {
             replication_utils.update_replication_target_status(replication_id, src_bucket.name, dst_bucket.name, false);
-            replication_utils.report_failed_replication_cycle(src_bucket.name, replication_id,
-                rule.rule_id, _.get(src_bucket, 'storage_stats.objects_count', 0));
+            replication_metrics.ReplicationMetricsAggregator.instance().report_failed_cycle({
+                replication_id, rule_id: rule.rule_id, bucket_name: src_bucket.name,
+                last_cycle_start: status.last_cycle_start,
+                total: _.get(src_bucket, 'storage_stats.objects_count', 0),
+            });
             throw err;
         }
     }
@@ -285,8 +296,11 @@ class ReplicationScanner {
         dbg.error('replication_scanner: can not find dst_bucket', dst_bucket);
         const dst_bucket_name = await replication_utils.resolve_destination_bucket_name(rule.destination_bucket);
         replication_utils.update_replication_target_status(replication_id, src_bucket.name, dst_bucket_name, false);
-        replication_utils.report_failed_replication_cycle(src_bucket.name, replication_id,
-            rule.rule_id, _.get(src_bucket, 'storage_stats.objects_count', 0));
+        replication_metrics.ReplicationMetricsAggregator.instance().report_failed_cycle({
+            replication_id, rule_id: rule.rule_id, bucket_name: src_bucket.name,
+            last_cycle_start: status.last_cycle_start,
+            total: _.get(src_bucket, 'storage_stats.objects_count', 0),
+        });
         // advance last_cycle_end for rule rotation; keep cont tokens so replication resumes where it left off
         await replication_store.update_replication_status_by_id(replication_id, rule.rule_id, {
             ...status,
@@ -301,8 +315,6 @@ class ReplicationScanner {
      * execute runs one dequeued scan message. This is the bg worker entry the executor calls after it
      * routed the message here by task_type; the scanner only handles scan work and knows nothing of other types.
      * The scanner already stored the cursor. A copy failure throws so the queue nacks and retries the same payload.
-     * report_id is the queue message id. A retry of that message reuses the same id.
-     *
      * A versioned diff is not re-copied on retry: copy_keys_diff replays the whole keys_diff_map, so a retry after a
      * partial success would re-copy already-copied versions and a versioned destination records each as a new version
      * (issue #10235). The scan path re-diffs by ETag and is self-correcting, so for sync_versions rules the retry is
@@ -336,6 +348,7 @@ class ReplicationScanner {
             payload.replication_id,
             payload.rule_id,
             payload.src_cont_token,
+            payload.last_cycle_start,
         );
         if (had_copy_errors) throw new Error(`replicate task copy failed for rule ${payload.rule_id}`);
     }
@@ -349,9 +362,11 @@ class ReplicationScanner {
      * @param {string} replication_id
      * @param {string} rule_id
      * @param {string} src_cont_token
+     * @param {number} [last_cycle_start] executor-only: the scan cycle this chunk belongs to, so the owner
+     *  groups reports per cycle (a newer cycle resets the running sum).
      * @returns {Promise<{ had_copy_errors: boolean }>} had_copy_errors is true when at least one object in the diff was not copied
      */
-    async _execute(src_bucket, dst_bucket, keys_diff_map, replication_id, rule_id, src_cont_token) {
+    async _execute(src_bucket, dst_bucket, keys_diff_map, replication_id, rule_id, src_cont_token, last_cycle_start) {
         let copy_res = { num_of_objects: 0, size_of_objects: 0 };
         let had_copy_errors = false;
         const has_work = Object.keys(keys_diff_map).length;
@@ -364,9 +379,10 @@ class ReplicationScanner {
             dbg.log0('replication_scanner: scan copy_res:', copy_res);
 
             // update the prometheus metrics from the diff this call copied
-            const { rule_status, bucket_status } = replication_utils.get_rule_and_bucket_status(
+            const { rule_status, bucket_status } = replication_metrics.get_rule_and_bucket_status(
                 rule_id, src_cont_token, keys_diff_map, copy_res);
-            replication_utils.update_replication_prom_report(src_bucket.name, replication_id, rule_status, bucket_status);
+            const metrics_params = { replication_id, rule_id, bucket_name: src_bucket.name, last_cycle_start, rule_status, bucket_status };
+            await replication_metrics.report_rule_metrics(metrics_params, this.bg_workers_rpc_client);
             had_copy_errors = rule_status.last_cycle_error_writes_num > 0;
         }
         return { had_copy_errors };

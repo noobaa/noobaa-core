@@ -69,11 +69,18 @@ function register_rpc() {
  * endpoint) and not via router.bg/BG_ADDR to another bg pod. Called after SystemStore load so the
  * :8445 bind (kube TCP readiness) does not race ahead of init; fcall is set only after register_rpc
  * resolves. Routing is per call.
- * @returns {Promise<void>}
+ * The one exception is update_replication_metrics: it must reach the master bg that owns the aggregated
+ * report. We build and return a dedicated external client addressed to the real bg (BG_ADDR) for the
+ * executor->owner metrics report, before the override below, so the fcall routing applies only to the shared
+ * (internal) client's local copy path and the metrics report reaches the owner instead of looping back here.
+ * @returns {Promise<nb.APIClient>} the external client addressed to the master bg (captured before the fcall
+ *  override) for the executor->owner metrics report
  */
 async function register_rpc_by_executor() {
     await register_rpc();
+    const bg_workers_rpc_client = server_rpc.rpc.new_client({ address: server_rpc.rpc.router.bg });
     server_rpc.rpc.router.bg = 'fcall://fcall';
+    return bg_workers_rpc_client;
 }
 
 const register_bg_worker =
@@ -342,7 +349,7 @@ async function setup_bg_workers_executor() {
 
         // Bind after store load (same readiness contract as default mode), then fcall, before
         // draining queues so handlers are registered when the first message runs.
-        await register_rpc_by_executor();
+        const bg_workers_rpc_client = await register_rpc_by_executor();
 
         // Local copy path (REPLICATION_COPY_USE_LOCAL_ENDPOINT): serve an S3 endpoint in-process so the
         // executor copies replicated objects itself, and hand the endpoint to the replication server (which
@@ -357,7 +364,7 @@ async function setup_bg_workers_executor() {
         }
 
         dbg.log0('BGWorkers executor mode, starting task executor');
-        await bg_task_executor.get_instance(server_rpc.client).init();
+        await bg_task_executor.get_instance(server_rpc.client, bg_workers_rpc_client).init();
     } catch (err) {
         dbg.error('BGWorkers executor: startup failed, exiting for restart', err);
         process.exit(1);

@@ -5,6 +5,7 @@
 
 const dbg = require('../../util/debug_module')(__filename);
 const chance = require('chance')();
+const P = require('../../util/promise');
 const config = require('../../../config.js');
 const message_queue_client = require('../../util/message_queue_client');
 const system_store = require('../system_services/system_store').get_instance();
@@ -12,6 +13,11 @@ const system_utils = require('../utils/system_utils');
 const background_scheduler = require('../../util/background_scheduler').get_instance();
 const bg_queues_utils = require('./bg_queues_utils');
 const { CONSUME_RESULT } = bg_queues_utils;
+const server_rpc = require('../server_rpc');
+const endpoint = require('../../endpoint/endpoint');
+const ObjectIO = require('../../sdk/object_io');
+const auth_server = require('../common_services/auth_server');
+const endpoint_stats_collector = require('../../sdk/endpoint_stats_collector');
 
 
 
@@ -26,7 +32,7 @@ const { CONSUME_RESULT } = bg_queues_utils;
 class BgTaskExecutor {
 
     /**
-     * @param {nb.APIClient} rpc_client Passed to execute on every claim.
+     * @param {nb.APIClient} rpc_client Builds each task's worker.
      */
     constructor(rpc_client) {
         this.rpc_client = rpc_client;
@@ -240,6 +246,37 @@ class BgTaskExecutor {
     }
 }
 
+/**
+ * Serve the real S3 handler on loopback, inside this process, so the executor copies replicated objects
+ * through it. A copy then gets what an endpoint gives (auth, bucket logging, notifications, stats), and its
+ * data path runs here and not in an endpoint pod. start_local_s3_endpoint also serves md in-process when
+ * LOCAL_MD_SERVER is set; otherwise md calls route to an endpoint pod over the network.
+ * Must run after the system store loaded.
+ * @returns {Promise<string>} the loopback S3 endpoint address
+ */
+async function start_executor_local_s3_endpoint() {
+    await P.wait_until(() => Boolean(system_store.data.systems[0]), config.BG_EXECUTOR_SYSTEM_WAIT_TIMEOUT_MS);
+    const system = system_store.data.systems[0];
+    const internal_rpc_client = server_rpc.rpc.new_client({
+        auth_token: auth_server.make_auth_token({
+            system_id: system._id,
+            account_id: system.owner._id,
+            role: 'admin',
+        }),
+    });
+    // The collected stats are sent over md (served in-process with LOCAL_MD_SERVER, else to an endpoint pod).
+    endpoint_stats_collector.instance().set_rpc_client(internal_rpc_client);
+
+    const { endpoint: local_s3_endpoint } = await endpoint.start_local_s3_endpoint({
+        rpc: server_rpc.rpc,
+        internal_rpc_client,
+        object_io: new ObjectIO({ region: process.env.REGION || '' }),
+        ...endpoint.create_endpoint_loggers(),
+    });
+    dbg.log0('BGWorkers executor local S3 endpoint:', local_s3_endpoint);
+    return local_s3_endpoint;
+}
+
 /** @type {BgTaskExecutor | undefined} */
 let _instance;
 
@@ -254,3 +291,4 @@ function get_instance(rpc_client) {
 
 exports.BgTaskExecutor = BgTaskExecutor;
 exports.get_instance = get_instance;
+exports.start_executor_local_s3_endpoint = start_executor_local_s3_endpoint;

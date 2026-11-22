@@ -12,18 +12,21 @@ const replication_store = require('../system_services/replication_store').instan
 const cloud_utils = require('../../util/cloud_utils');
 const replication_utils = require('../utils/replication_utils');
 const { BucketDiff } = require('../../server/utils/bucket_diff');
-
+const { BG_TASK_QUEUES } = require('./bg_queues_utils');
 class ReplicationScanner {
 
     /**
      * @param {{
      *   name: string;
      *   client: nb.APIClient;
+     *   mq_client?: nb.MessageQueueClient;
      * }} params
      */
-    constructor({ name, client }) {
+    constructor({ name, client, mq_client }) {
         this.name = name;
         this.client = client;
+        this.mq_client = mq_client;
+        this.queue_type = BG_TASK_QUEUES.replication.queue_type;
         this.scanner_semaphore = new semaphore.Semaphore(config.REPLICATION_SEMAPHORE_CAP, {
             timeout: config.REPLICATION_SEMAPHORE_TIMEOUT,
             timeout_error_code: 'REPLICATION_ITEM_TIMEOUT',

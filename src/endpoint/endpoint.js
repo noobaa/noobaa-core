@@ -69,10 +69,19 @@ const SERVICES_TYPES_ENUM = Object.freeze({
     FORK_HEALTH: 'FORK_HEALTH',
 });
 
-const new_umask = process.env.NOOBAA_ENDPOINT_UMASK || 0o000;
-const old_umask = process.umask(new_umask);
 let fork_count;
-dbg.log0('endpoint: replacing old umask: ', old_umask.toString(8), 'with new umask: ', new_umask.toString(8));
+
+/**
+ * set_endpoint_umask replaces the process umask so the endpoint creates files/dirs (e.g. on NSFS buckets)
+ * with its own modes. Called when an endpoint actually starts - from main (each fork re-runs main) and from
+ * start_local_s3_endpoint (the bg executor's in-process endpoint) - not at module load, so importing this
+ * module, e.g. from bg_workers via bg_task_executor, does not change the importing process's umask.
+ */
+function set_endpoint_umask() {
+    const new_umask = process.env.NOOBAA_ENDPOINT_UMASK || 0o000;
+    const old_umask = process.umask(new_umask);
+    dbg.log0('endpoint: replacing old umask: ', old_umask.toString(8), 'with new umask: ', new_umask.toString(8));
+}
 
 /**
  * @typedef {import('http').IncomingMessage & {
@@ -116,6 +125,10 @@ async function main(options = {}) {
     let bucket_logger;
     let notification_logger;
     try {
+        // The endpoint manages file/dir modes explicitly, so it runs with its own umask. Set it here (each
+        // fork re-runs main) rather than at module load, so importing this module does not change the caller's umask.
+        set_endpoint_umask();
+
         // setting process title needed for letting GPFS to identify the noobaa endpoint processes see issue #8039.
         if (config.ENDPOINT_PROCESS_TITLE) {
             process.title = config.ENDPOINT_PROCESS_TITLE;
@@ -155,17 +168,7 @@ async function main(options = {}) {
         dbg.log0('Configured Virtual Hosts:', virtual_hosts);
         dbg.log0('Configured Location Info:', location_info);
 
-        const node_name = process.env.NODE_NAME || os.hostname();
-        bucket_logger = config.BUCKET_LOG_TYPE === 'PERSISTENT' &&
-            new PersistentLogger(config.PERSISTENT_BUCKET_LOG_DIR, config.PERSISTENT_BUCKET_LOG_NS + '_' + node_name, {
-                locking: 'SHARED',
-                poll_interval: config.NSFS_GLACIER_LOGS_POLL_INTERVAL,
-            });
-
-        notification_logger = config.NOTIFICATION_LOG_DIR && get_notification_logger(
-            'SHARED', //shared locking for endpoitns
-            undefined, //use default namespace based on hostname
-            config.NSFS_GLACIER_LOGS_POLL_INTERVAL);
+        ({ bucket_logger, notification_logger } = create_endpoint_loggers());
 
         process.on('warning', e => dbg.warn(e.stack));
 
@@ -287,6 +290,68 @@ async function main(options = {}) {
     } finally {
         if (bucket_logger) bucket_logger.close();
     }
+}
+
+/**
+ * create_endpoint_loggers creates the persistent loggers the S3 handler writes to:
+ * bucket_logger for guaranteed (persistent) bucket logging, notification_logger for bucket notifications.
+ * Each is undefined when the matching feature is not configured.
+ * @returns {{ bucket_logger?: PersistentLogger, notification_logger?: PersistentLogger }}
+ */
+function create_endpoint_loggers() {
+    const node_name = process.env.NODE_NAME || os.hostname();
+    const bucket_logger = config.BUCKET_LOG_TYPE === 'PERSISTENT' ?
+        new PersistentLogger(config.PERSISTENT_BUCKET_LOG_DIR, config.PERSISTENT_BUCKET_LOG_NS + '_' + node_name, {
+            locking: 'SHARED',
+            poll_interval: config.NSFS_GLACIER_LOGS_POLL_INTERVAL,
+        }) : undefined;
+
+    const notification_logger = config.NOTIFICATION_LOG_DIR ? get_notification_logger(
+        'SHARED', //shared locking for endpoitns
+        undefined, //use default namespace based on hostname
+        config.NSFS_GLACIER_LOGS_POLL_INTERVAL) : undefined;
+
+    return { bucket_logger, notification_logger };
+}
+
+/**
+ * start_local_s3_endpoint serves the real S3 handler on an ephemeral loopback port, in this process.
+ * It lets a background process (the bg executor) send S3 requests to itself, so a request gets everything
+ * the endpoint does (auth, bucket logging, notifications, stats) while its data path and md calls run here
+ * and not in an endpoint pod.
+ * @param {{
+ *  rpc: nb.RPC,
+ *  internal_rpc_client: nb.APIClient,
+ *  object_io: ObjectIO,
+ *  bucket_logger?: PersistentLogger,
+ *  notification_logger?: PersistentLogger,
+ * }} params
+ * @returns {Promise<{ endpoint: string, close: () => Promise<void> }>}
+ */
+async function start_local_s3_endpoint({ rpc, internal_rpc_client, object_io, bucket_logger, notification_logger }) {
+    // This endpoint serves real S3 requests and creates files/dirs on NSFS buckets (e.g. replication copies),
+    // which rely on the endpoint umask. Set it here too, since this path does not go through main().
+    set_endpoint_umask();
+
+    // Serve md in-process, the way main() does with LOCAL_MD_SERVER, so this endpoint's md calls run here
+    // and not on an endpoint pod. The host process (bg executor) already registered common services, owns
+    // the db connection and loaded the system store, so only the object service is registered.
+    if (process.env.LOCAL_MD_SERVER === 'true') {
+        dbg.log0('start_local_s3_endpoint: serving md in-process');
+        md_server.register_rpc_by_executor();
+    }
+
+    const handler = create_endpoint_handler(
+        SERVICES_TYPES_ENUM.S3,
+        create_init_request_sdk(rpc, internal_rpc_client, object_io),
+        { virtual_hosts: [], bucket_logger, notification_logger },
+    );
+    const server = await http_utils.start_loopback_http_server(SERVICES_TYPES_ENUM.S3, handler);
+    const { port } = /** @type {import('net').AddressInfo} */ (server.address());
+    return {
+        endpoint: `http://localhost:${port}`,
+        close: () => new Promise(resolve => server.close(() => resolve())),
+    };
 }
 
 /**
@@ -663,6 +728,8 @@ async function fork_message_request_handler(msg) {
 exports.main = main;
 exports.create_endpoint_handler = create_endpoint_handler;
 exports.create_init_request_sdk = create_init_request_sdk;
+exports.create_endpoint_loggers = create_endpoint_loggers;
+exports.start_local_s3_endpoint = start_local_s3_endpoint;
 exports.endpoint_fork_id_handler = endpoint_fork_id_handler;
 exports.fork_message_request_handler = fork_message_request_handler;
 

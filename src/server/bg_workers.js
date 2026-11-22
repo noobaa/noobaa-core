@@ -34,6 +34,7 @@ const AgentBlocksReclaimer = require('./bg_services/agent_blocks_reclaimer').Age
 const stats_aggregator = require('./system_services/stats_aggregator');
 const { NamespaceMonitor } = require('./bg_services/namespace_monitor');
 const { ReplicationScanner } = require('./bg_services/replication_scanner');
+const replication_server = require('./bg_services/replication_server');
 const { LogReplicationScanner } = require('./bg_services/log_replication_scanner');
 const { BucketLogUploader } = require('./bg_services/bucket_logs_upload');
 const usage_aggregator = require('./bg_services/usage_aggregator');
@@ -62,6 +63,18 @@ function register_rpc() {
         protocol: u.protocol,
         logging: true,
     });
+}
+
+/**
+ * register_rpc, then route this process's own bg calls in-process (fcall). The executor copies replicated
+ * objects itself for the local copy path, so client.replication.* resolves here (next to the local S3
+ * endpoint) and not via router.bg/BG_ADDR to another bg pod. register_rpc binds the bg http port first
+ * (it reads the port from router.bg), so fcall is set only after it resolves; routing is per call.
+ * @returns {Promise<void>}
+ */
+async function register_rpc_by_executor() {
+    await register_rpc();
+    server_rpc.rpc.router.bg = 'fcall://fcall';
 }
 
 const register_bg_worker =
@@ -277,9 +290,10 @@ async function main() {
     // Applies MGMT_ADDR / MD_ADDR / BG_ADDR / HOSTED_AGENTS_ADDR to the process RPC router.
     server_rpc.rpc.router = api.new_router_from_env(process.env);
 
+    const register_rpc_fn = mode === BG_WORKERS_MODES.EXECUTOR ? register_rpc_by_executor : register_rpc;
     await Promise.all([
         db_client.instance().connect(),
-        register_rpc(),
+        register_rpc_fn(),
     ]);
 
     //Set KeepAlive to all http/https agents in bg_workers
@@ -330,11 +344,30 @@ async function setup_bg_workers_executor() {
         return;
     }
 
-    dbg.log0('BGWorkers executor waiting for SystemStore load...');
-    await system_store.wait_for_load();
+    // Catch startup failures here so they never bubble up as an unhandled rejection (main() is not awaited
+    // by the cmd entry). On failure we log and exit, so the pod restarts and retries cleanly.
+    try {
+        dbg.log0('BGWorkers executor waiting for SystemStore load...');
+        await system_store.wait_for_load();
 
-    dbg.log0('BGWorkers executor mode, starting task executor');
-    await bg_task_executor.get_instance(server_rpc.client).init();
+        // Local copy path (REPLICATION_COPY_USE_LOCAL_ENDPOINT): serve an S3 endpoint in-process so the
+        // executor copies replicated objects itself, and hand the endpoint to the replication server (which
+        // runs in this process) so it copies through it. The endpoint also serves md in-process when
+        // LOCAL_MD_SERVER is set (handled in start_local_s3_endpoint; LOCAL_MD_SERVER also sizes the md
+        // postgres pool via config.POSTGRES_MD_MAX_CLIENTS); otherwise its md calls go to an endpoint pod
+        // over the network. When the whole local path is disabled, copies go to the endpoint pods over RPC,
+        // with no in-process md/S3 endpoint.
+        if (config.REPLICATION_COPY_USE_LOCAL_ENDPOINT) {
+            const local_s3_endpoint = await bg_task_executor.start_executor_local_s3_endpoint();
+            replication_server.set_local_s3_endpoint(local_s3_endpoint);
+        }
+
+        dbg.log0('BGWorkers executor mode, starting task executor');
+        await bg_task_executor.get_instance(server_rpc.client).init();
+    } catch (err) {
+        dbg.error('BGWorkers executor: startup failed, exiting for restart', err);
+        process.exit(1);
+    }
 }
 
 /**

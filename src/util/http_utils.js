@@ -1037,17 +1037,38 @@ async function start_http_server(http_port, server_type, request_handler) {
 }
 
 /**
+ * start_loopback_http_server starts a non-secure http server that is reachable only from this process host,
+ * on an ephemeral port. Used by processes that serve requests only to themselves (bg executors copying
+ * objects through the real S3 handler). Read the chosen port from server.address().
+ * It binds 'localhost' (resolved by the OS to the available loopback family) and not all interfaces
+ * as the other servers do. Clients connect by the same name, like the other internal servers
+ * (see api.new_router_from_env).
+ * @param {('S3'|'IAM'|'STS')} server_type
+ * @param {Object} request_handler
+ * @returns {Promise<http.Server>}
+ */
+async function start_loopback_http_server(server_type, request_handler) {
+    const http_server = http.createServer(request_handler);
+    http_server.on('connection', http_server_connections_logger);
+    dbg.log0(`Starting ${server_type} loopback server on localhost`);
+    await listen_port(0, http_server, server_type, 'localhost');
+    dbg.log0(`Started ${server_type} loopback HTTP server successfully on port`, http_server.address());
+    return http_server;
+}
+
+/**
  * Listen server for http/https ports
  * @param {number} port
  * @param {http.Server} server
  * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES'|'METRICS'|'BG_METRICS'|'FORK_HEALTH')} server_type
+ * @param {string} [host] defaults to LOCAL_IP env
  */
-function listen_port(port, server, server_type) {
+function listen_port(port, server, server_type, host) {
     return new Promise((resolve, reject) => {
         if (server_type !== 'METRICS' && server_type !== 'BG_METRICS' && server_type !== 'FORK_HEALTH') {
             setup_endpoint_server(server);
         }
-        const local_ip = process.env.LOCAL_IP || undefined;
+        const local_ip = host || process.env.LOCAL_IP || undefined;
         server.listen(port, local_ip, err => {
             if (err) {
                 dbg.error('ENDPOINT FAILED to listen', err);
@@ -1225,6 +1246,7 @@ exports.get_agent_by_endpoint = get_agent_by_endpoint;
 exports.validate_server_ip_whitelist = validate_server_ip_whitelist;
 exports.http_get = http_get;
 exports.start_http_server = start_http_server;
+exports.start_loopback_http_server = start_loopback_http_server;
 exports.start_https_server = start_https_server;
 exports.http_server_connections_logger = http_server_connections_logger;
 exports.CONTENT_TYPE_TEXT_PLAIN = CONTENT_TYPE_TEXT_PLAIN;

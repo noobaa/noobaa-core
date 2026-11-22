@@ -22,20 +22,7 @@ const REPLICATION_TASK_TYPE = Object.freeze({
     LOG: 'log',
 });
 
-const PARTIAL_SINGLE_BUCKET_REPLICATION_DEFAULTS = {
-    replication_id: '',
-    last_cycle_rule_id: '',
-    bucket_name: '',
-    last_cycle_writes_num: 0,
-    last_cycle_writes_size: 0,
-    last_cycle_error_writes_num: 0,
-    last_cycle_error_writes_size: 0,
-    bucket_last_cycle_total_objects_num: 0,
-    bucket_last_cycle_replicated_objects_num: 0,
-    bucket_last_cycle_error_objects_num: 0,
-};
-
-//TODO: this function is not being used anymore, commenting out and keeping it as reference 
+//TODO: this function is not being used anymore, commenting out and keeping it as reference
 // function check_data_or_md_changed(src_info, dst_info) {
 //     dbg.log1('replication_utils.check_data_or_md_changed:', src_info, dst_info);
 
@@ -55,70 +42,6 @@ const PARTIAL_SINGLE_BUCKET_REPLICATION_DEFAULTS = {
 //     // nothing to do 
 //     return false;
 // }
-
-function get_rule_and_bucket_status(rule, src_cont_token, keys_diff_map, copy_res) {
-    const { num_keys_to_copy, num_bytes_to_copy } = Object.entries(keys_diff_map).reduce(
-        (acc, [key, value]) => {
-            acc.num_keys_to_copy += value.length;
-            acc.num_bytes_to_copy += value.reduce((key_bytes, obj) => key_bytes + obj.Size, 0);
-            return acc;
-        }, { num_keys_to_copy: 0, num_bytes_to_copy: 0 }
-    );
-
-    const num_keys_moved = (copy_res && copy_res.num_of_objects) || 0;
-    const num_bytes_moved = (copy_res && copy_res.size_of_objects) || 0;
-
-    const rule_status = {
-        last_cycle_rule_id: rule,
-        last_cycle_writes_num: num_keys_moved,
-        last_cycle_writes_size: num_bytes_moved,
-        last_cycle_error_writes_num: num_keys_to_copy - num_keys_moved,
-        last_cycle_error_writes_size: num_bytes_to_copy - num_bytes_moved,
-    };
-    if (src_cont_token) rule_status.last_cycle_src_cont_token = src_cont_token;
-    dbg.log1('get_rule_and_bucket_status:: rule_status: ', rule_status);
-
-    const bucket_status = {
-        bucket_last_cycle_total_objects_num: num_keys_to_copy,
-        bucket_last_cycle_replicated_objects_num: num_keys_moved,
-        bucket_last_cycle_error_objects_num: num_keys_to_copy - num_keys_moved,
-    };
-    dbg.log1('get_rule_and_bucket_status:: bucket_status: ', bucket_status);
-
-    return {rule_status, bucket_status};
-}
-
-function update_replication_prom_report(bucket_name, replication_policy_id, rule_status, bucket_status) {
-    const core_report = prom_reporting.get_core_report();
-    const last_cycle_status = _.defaults({
-        ...rule_status,
-        ...bucket_status,
-        bucket_name: bucket_name.unwrap(),
-        replication_id: replication_policy_id
-    }, PARTIAL_SINGLE_BUCKET_REPLICATION_DEFAULTS);
-
-    core_report.set_replication_status(last_cycle_status);
-}
-
-// used by scan-based replication (only) to update metrics when target is unreachable and diff cannot be computed
-function report_failed_replication_cycle(bucket_name, replication_id, rule_id, total) {
-    const core_report = prom_reporting.get_core_report();
-    if (!core_report._metrics) return;
-    const name = bucket_name instanceof SensitiveString ? bucket_name.unwrap() : bucket_name;
-    // per replication_id metrics
-    delete core_report._metrics.replication_status.hashMap[String(replication_id)];
-    core_report._metrics.replication_status.set({ last_cycle_rule_id: rule_id, bucket_name: name, replication_id }, Date.now());
-    core_report._metrics.replication_last_cycle_writes_size.set({ replication_id }, 0);
-    core_report._metrics.replication_last_cycle_writes_num.set({ replication_id }, 0);
-    core_report._metrics.replication_last_cycle_error_writes_size.set({ replication_id }, 0);
-    core_report._metrics.replication_last_cycle_error_writes_num.inc({ replication_id }, 1);
-    // per bucket metrics
-    core_report._metrics.bucket_last_cycle_total_objects_num.set({ bucket_name: name }, total);
-    core_report._metrics.bucket_last_cycle_replicated_objects_num.set({ bucket_name: name }, 0);
-    core_report._metrics.bucket_last_cycle_error_objects_num.inc({ bucket_name: name }, 1);
-    dbg.log0('report_failed_replication_cycle: updated error metrics bucket:', name,
-        'replication_id:', replication_id, 'rule_id:', rule_id, 'total:', total);
-}
 
 function update_replication_target_status(replication_id, source_bucket, target_bucket, is_reachable) {
     if (!replication_id) return;
@@ -465,12 +388,14 @@ function _denormalize_log_replication_info(stored) {
  *  rule_id: string, 
  *  src_bucket: nb.Bucket,
  *  dst_bucket: nb.Bucket,
- *  keys_diff_map: nb.BucketDiffKeysDiff, 
- *  src_cont_token: string }} params  
+ *  keys_diff_map: nb.BucketDiffKeysDiff,
+ *  src_cont_token: string,
+ *  last_cycle_start?: number }} params
  * @returns {Promise<void>}
  * @throws {Error} when the queue is not configured, or the task type or payload is missing
  */
-async function enqueue_diff(mq_client, { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token }) {
+async function enqueue_diff(mq_client,
+    { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token, last_cycle_start }) {
     if (!Object.keys(keys_diff_map).length) return;
 
     const chunks = chunk_keys_diff_map(
@@ -487,6 +412,7 @@ async function enqueue_diff(mq_client, { replication_id, rule_id, src_bucket, ds
             dst_bucket_id: String(dst_bucket._id),
             keys_diff_map: chunk,
             src_cont_token,
+            last_cycle_start,
         };
         await enqueue_replication_task(mq_client, REPLICATION_TASK_TYPE.SCAN, message_queue);
     }
@@ -573,9 +499,6 @@ function validate_pre_enqueue(mq_client, task_type, payload) {
 
 // EXPORTS
 exports.REPLICATION_TASK_TYPE = REPLICATION_TASK_TYPE;
-exports.get_rule_and_bucket_status = get_rule_and_bucket_status;
-exports.update_replication_prom_report = update_replication_prom_report;
-exports.report_failed_replication_cycle = report_failed_replication_cycle;
 exports.update_replication_target_status = update_replication_target_status;
 exports.reconcile_replication_target_status = reconcile_replication_target_status;
 exports.clear_replication_target_status_for_orphan_policy = clear_replication_target_status_for_orphan_policy;

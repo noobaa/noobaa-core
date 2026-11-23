@@ -376,7 +376,6 @@ class SystemStore extends EventEmitter {
         this.is_finished_initial_load = false;
         this.START_REFRESH_THRESHOLD = 10 * 60 * 1000;
         this.FORCE_REFRESH_THRESHOLD = 60 * 60 * 1000;
-        this.SYSTEM_STORE_LOAD_CONCURRENCY = config.SYSTEM_STORE_LOAD_CONCURRENCY || 5;
         this.source = options.source || config.SYSTEM_STORE_SOURCE;
         this.source = this.source.toUpperCase();
         dbg.log0("system store source is", this.source);
@@ -613,22 +612,23 @@ class SystemStore extends EventEmitter {
 
     async _read_new_data_from_db(target) {
         const now = Date.now();
-        const newly_updated_query = {
-            last_update: {
-                $gte: this.last_update_time,
-            }
-        };
         await db_client.instance().connect();
-        await P.map_with_concurrency(this.SYSTEM_STORE_LOAD_CONCURRENCY, COLLECTIONS, async col => {
-            const res = await db_client.instance().collection(col.name)
-                .find(newly_updated_query, {
-                    projection: { last_update: 0 }
-                });
-            for (const item of res) {
-                this._check_schema(col, item, 'warn');
-            }
-            target[col.name] = res;
-        });
+        // Read every collection in one statement: postgres runs a single statement against a
+        // single snapshot, so a concurrent multi-collection make_changes is seen whole or not at all.
+        // Collection names are constants - a table can't be bound as a parameter.
+        const sql = COLLECTIONS.map(col =>
+            `SELECT '${col.name}' AS col, data #- '{last_update}' AS data FROM ${col.name}` +
+            ` WHERE data->'last_update' >= to_jsonb($1::bigint)`
+        ).join('\nUNION ALL\n');
+        const { rows } = await db_client.instance().executeSQL(sql, [this.last_update_time]);
+
+        for (const col of COLLECTIONS) target[col.name] = [];
+        for (const row of rows) {
+            const col = COLLECTIONS_BY_NAME[row.col];
+            const item = decode_json(col.schema, row.data);
+            this._check_schema(col, item, 'warn');
+            target[col.name].push(item);
+        }
         this.last_update_time = now;
     }
 

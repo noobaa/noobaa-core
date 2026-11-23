@@ -161,6 +161,35 @@ mocha.describe('system_store', function() {
 
     });
 
+    mocha.it('load reads all collections in a single statement', async function() {
+        const client = db_client.instance();
+        const original = client.executeSQL.bind(client);
+        const queries = [];
+        client.executeSQL = async (query, params, options) => {
+            queries.push(query);
+            return original(query, params, options);
+        };
+        try {
+            system_store.clean_system_store();
+            await system_store.load();
+        } finally {
+            client.executeSQL = original;
+        }
+        // a single statement always runs against a single snapshot, so the loaded
+        // view can never be torn across collections
+        const load_queries = queries.filter(q => q.includes('UNION ALL'));
+        assert.strictEqual(load_queries.length, 1, 'load should read the DB with a single statement');
+        for (const name of ['systems', 'accounts', 'buckets', 'tieringpolicies', 'tiers', 'pools']) {
+            assert.ok(load_queries[0].includes(`FROM ${name} `),
+                `load statement should cover the ${name} collection`);
+        }
+        // every branch must tag its rows with the table it selected from, or rows get
+        // decoded against the wrong schema
+        const tagged = [...load_queries[0].matchAll(/SELECT '(\w+)' AS col.*?FROM (\w+) /g)];
+        assert.ok(tagged.length > 1, 'load statement should cover multiple collections');
+        for (const [, tag, table] of tagged) assert.strictEqual(tag, table);
+    });
+
     mocha.it('make_changes multi-collection insert succeeds', async function() {
         const bucket_id = system_store.new_system_store_id();
         const account_id = system_store.new_system_store_id();

@@ -4,6 +4,7 @@
 const _ = require('lodash');
 const { S3 } = require('@aws-sdk/client-s3');
 
+const config = require('../../../config');
 const SensitiveString = require('../../util/sensitive_string');
 const replication_utils = require('../utils/replication_utils');
 const dbg = require('../../util/debug_module')(__filename);
@@ -149,6 +150,8 @@ class BucketDiff {
         }
 
         diff.second_bucket_cont_token = (first_bucket_cont_token && second_bucket_cont_token) ? second_bucket_cont_token : '';
+        // Cap the copy set to the latest versions per key, after the diff was computed from the full histories.
+        if (this.version) this._cap_versions_per_key(diff.keys_diff_map);
         dbg.log2('BucketDiff get_buckets_diff', diff);
         return diff;
     }
@@ -220,6 +223,28 @@ class BucketDiff {
             }
         }
         return grouped_by_key;
+    }
+
+    /**
+     * Keep only the latest REPLICATION_MAX_VERSIONS_PER_OBJECT versions of each key in the diff, in place.
+     * This caps the outgoing copy set only - it must run on the computed diff, not on the listed objects,
+     * so the full version histories of both buckets are still available for comparison (otherwise a shared
+     * base version beyond the window could be hidden and the diff wrongly suppressed). S3 lists versions
+     * newest-first per key, so the first ones are the latest. An object with more versions than the limit is
+     * uncommon; its older versions are intentionally left out of replication.
+     * @param {nb.BucketDiffKeysDiff} keys_diff_map
+     */
+    _cap_versions_per_key(keys_diff_map) {
+        const limit = config.REPLICATION_MAX_VERSIONS_PER_OBJECT;
+        if (!(limit > 0)) return;
+        for (const key of Object.keys(keys_diff_map)) {
+            const versions = keys_diff_map[key];
+            if (versions.length > limit) {
+                dbg.warn('BucketDiff _cap_versions_per_key: key', key, 'has', versions.length,
+                    'versions to replicate, replicating only the latest', limit);
+                keys_diff_map[key] = versions.slice(0, limit);
+            }
+        }
     }
 
     /**

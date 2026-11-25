@@ -198,6 +198,30 @@ class PostgresMessageQueue {
     }
 
     /**
+     * count_live_messages_by_condition returns the number of live messages in the queue whose payload matches every
+     * field in payload_match. Live means not dead-lettered (dead_at IS NULL), which includes
+     * in-flight (locked) messages. An empty match counts all live messages.
+     * Field names must be plain identifiers (they are inlined into the query); values are bound.
+     * @param {string} queue
+     * @param {{ [field: string]: string }} [payload_match]
+     * @returns {Promise<number>}
+     */
+    async count_live_messages_by_condition(queue, payload_match = {}) {
+        const table = this._table(queue);
+        const conditions = [`data->'dead_at' IS NULL`];
+        const values = [];
+        for (const [field, value] of Object.entries(payload_match)) {
+            values.push(value);
+            conditions.push(`data->'payload'->>'${field}' = $${values.length}`);
+        }
+        const res = await this._query(
+            `SELECT count(*)::int AS size FROM ${table.name} WHERE ${conditions.join(' AND ')}`,
+            values,
+        );
+        return Number(res.rows[0].size);
+    }
+
+    /**
      * ack deletes the message from the queue after it has been processed.
      * @param {nb.QueueMessage} message
      * @returns {Promise<void>}

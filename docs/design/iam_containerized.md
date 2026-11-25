@@ -158,6 +158,11 @@ access_keys: {
   - Accounts: ARN should `aws:arn:<account_id>:root`
   - IAM User: ARN should `aws:arn:<account_id>:user/<path>:Username`
 
+### Bucket policy principal
+- PutBucketPolicy accepts a root account id or an IAM ARN (`*` stays `*`). A root principal stores that account's `_id`; an IAM user ARN stores that user's `_id`, not the owner's. A bare IAM user id is rejected.
+- GetBucketPolicy expands a stored id to an IAM ARN only when that identity exists; otherwise the stored value is returned unchanged.
+- Upgrade 6.1.0 rewrites a stored ARN or account email to that id and drops a principal that does not resolve. If no statements remain, the bucket policy is deleted.
+
 ## IAM Inline Policy Validation
 - You can find the design doc [here](./IamUserInlinePolicy.md).  
 - IAM user inline policies are checked for authorization only in S3 operations.  

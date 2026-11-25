@@ -1,11 +1,12 @@
 /* Copyright (C) 2023 NooBaa */
 /* eslint-disable max-lines-per-function */
-/* eslint max-lines: ['error', 2300] */
+/* eslint max-lines: ['error', 2550] */
 'use strict';
 
 // disabling init_rand_seed as it takes longer than the actual test execution
 process.env.DISABLE_INIT_RANDOM_SEED = "true";
 
+const config = require('../../../../config');
 const { BucketDiff } = require('../../../server/utils/bucket_diff.js');
 const replication_utils = require('../../../server/utils/replication_utils.js');
 
@@ -132,6 +133,113 @@ describe('BucketDiff', () => {
 
                     expect(result.bucket_contents_left).toEqual(expected);
                     expect(result.bucket_cont_token).toEqual('');
+                });
+            });
+            describe('caps versions per key to the latest REPLICATION_MAX_VERSIONS_PER_OBJECT', () => {
+                // _cap_versions_per_key caps the computed diff (the copy set), not the listed objects,
+                // so the full histories stay available for comparison.
+                const original_limit = config.REPLICATION_MAX_VERSIONS_PER_OBJECT;
+                afterEach(() => {
+                    config.REPLICATION_MAX_VERSIONS_PER_OBJECT = original_limit;
+                });
+                it('keeps only the latest versions of a key over the limit, others untouched', () => {
+                    config.REPLICATION_MAX_VERSIONS_PER_OBJECT = 2;
+                    // S3 lists versions newest-first per key, so the first ones are the latest.
+                    const keys_diff_map = {
+                        "1": [
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.1', IsLatest: true, },
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.2', IsLatest: false, },
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.3', IsLatest: false, },
+                        ],
+                        "2": [{ ETag: 'etag2', Size: 1, Key: '2', VersionId: 'v2', IsLatest: true, }],
+                    };
+                    bucketDiff._cap_versions_per_key(keys_diff_map);
+
+                    expect(keys_diff_map).toEqual({
+                        "1": [
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.1', IsLatest: true, },
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.2', IsLatest: false, },
+                        ],
+                        "2": [{ ETag: 'etag2', Size: 1, Key: '2', VersionId: 'v2', IsLatest: true, }],
+                    });
+                });
+                it('does not cap when the limit is 0 (disabled)', () => {
+                    config.REPLICATION_MAX_VERSIONS_PER_OBJECT = 0;
+                    const keys_diff_map = {
+                        "1": [
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.1', IsLatest: true, },
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.2', IsLatest: false, },
+                            { ETag: 'etag1', Size: 1, Key: '1', VersionId: 'v1.3', IsLatest: false, },
+                        ],
+                    };
+                    bucketDiff._cap_versions_per_key(keys_diff_map);
+
+                    expect(keys_diff_map['1']).toHaveLength(3);
+                });
+            });
+            describe('latest versions of an object land in a single queue message', () => {
+                const original_limit = config.REPLICATION_MAX_VERSIONS_PER_OBJECT;
+                afterEach(() => {
+                    config.REPLICATION_MAX_VERSIONS_PER_OBJECT = original_limit;
+                });
+                // The destination is empty, so the whole source becomes the diff and the cap applies to it.
+                const diff_params = {
+                    prefix: '', max_keys: 1000, current_first_bucket_cont_token: '', current_second_bucket_cont_token: '',
+                };
+                const with_empty_destination = source_versions => {
+                    const pages = {
+                        'first-bucket': { Versions: source_versions, DeleteMarkers: [], IsTruncated: false },
+                        'second-bucket': { Versions: [], DeleteMarkers: [], IsTruncated: false },
+                    };
+                    bucketDiff._list_objects = async bucket => pages[bucket];
+                };
+                it('caps an object over the limit to its latest versions, all in one chunk', async () => {
+                    const limit = 100;
+                    config.REPLICATION_MAX_VERSIONS_PER_OBJECT = limit;
+                    // 150 versions of one object, newest-first as S3 lists them (v0 is the latest).
+                    const all_versions = Array.from({ length: 150 }, (_unused, i) => (
+                        { ETag: `etag-${i}`, Size: 1, Key: 'obj', VersionId: `v${i}`, IsLatest: i === 0 }
+                    ));
+                    with_empty_destination(all_versions);
+
+                    const { keys_diff_map } = await bucketDiff.get_buckets_diff(diff_params);
+
+                    // Only the latest 100 versions are in the diff, in order (v0..v99).
+                    expect(keys_diff_map.obj).toEqual(all_versions.slice(0, limit));
+
+                    // Chunking keeps the whole object in one message: one chunk, holding exactly those versions.
+                    const chunks = replication_utils.chunk_keys_diff_map(
+                        keys_diff_map,
+                        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE,
+                        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE,
+                    );
+                    expect(chunks).toHaveLength(1);
+                    expect(Object.keys(chunks[0])).toEqual(['obj']);
+                    expect(chunks[0].obj).toEqual(all_versions.slice(0, limit));
+                });
+                it('two objects over the limit each become their own one-object message', async () => {
+                    config.REPLICATION_MAX_VERSIONS_PER_OBJECT = 100;
+                    const versions_of = key => Array.from({ length: 500 }, (_unused, i) => (
+                        { ETag: `${key}-etag-${i}`, Size: 1, Key: key, VersionId: `${key}-v${i}`, IsLatest: i === 0 }
+                    ));
+                    with_empty_destination([...versions_of('a'), ...versions_of('b')]);
+
+                    const { keys_diff_map } = await bucketDiff.get_buckets_diff(diff_params);
+                    expect(keys_diff_map.a).toHaveLength(100);
+                    expect(keys_diff_map.b).toHaveLength(100);
+
+                    const chunks = replication_utils.chunk_keys_diff_map(
+                        keys_diff_map,
+                        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE,
+                        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE,
+                    );
+                    // One object per message (a 100-version key fills a 100-version message on its own).
+                    expect(chunks).toHaveLength(2);
+                    for (const chunk of chunks) {
+                        const keys = Object.keys(chunk);
+                        expect(keys).toHaveLength(1);
+                        expect(chunk[keys[0]]).toHaveLength(100);
+                    }
                 });
             });
         });
@@ -2278,4 +2386,160 @@ describe('BucketDiff get_buckets_diff', () => {
         expect(destination_lists).toEqual([['E']]);
     });
 
+});
+
+describe('BucketDiff get_buckets_diff with objects over the version page size', () => {
+    // These tests simulate objects that have MORE versions than a single list page (max_keys) can hold.
+    // S3 lists versions newest-first and the diff paginates by key only (no VersionIdMarker), so:
+    //   - a single list page returns just the newest max_keys versions of the first key, IsTruncated=true,
+    //   - the per-object cap on the diff then keeps only the latest REPLICATION_MAX_VERSIONS_PER_OBJECT of them,
+    //   - the returned continuation token is the key itself, so the next cycle jumps past it (server uses
+    //     { $gt: key_marker }) and the key's older versions are never listed.
+    // We assert the diff is always exactly the first (newest) N versions, on every cycle including a fresh one.
+    const PAGE = 1000; // max_keys: how many versions a single list page returns
+    let params;
+    let bucketDiff;
+    const original_limit = config.REPLICATION_MAX_VERSIONS_PER_OBJECT;
+
+    // count versions, newest-first: index 0 is the latest (v0), index count-1 is the oldest.
+    const make_versions = (key, count) => Array.from({ length: count }, (_unused, i) => (
+        { ETag: `${key}-etag-${i}`, Size: 1, Key: key, VersionId: `${key}-v${i}`, IsLatest: i === 0 }
+    ));
+    // a truncated page holding just the newest PAGE versions of one key, as S3 would return for a huge object
+    const truncated_page = key => ({ Versions: make_versions(key, PAGE), DeleteMarkers: [], IsTruncated: true });
+    const empty_page = { Versions: [], DeleteMarkers: [], IsTruncated: false };
+
+    beforeEach(() => {
+        config.REPLICATION_MAX_VERSIONS_PER_OBJECT = 100;
+        bucketDiff = new BucketDiff({
+            first_bucket: 'first-bucket',
+            second_bucket: 'second-bucket',
+            version: true,
+            s3_params: { credentials: { accessKeyId: 'YOUR_ACCESS_KEY_ID', secretAccessKey: 'YOUR_SECRET_ACCESS_KEY' } },
+            for_replication: true,
+            for_deletion: false,
+        });
+        params = {
+            prefix: '',
+            max_keys: PAGE,
+            version: true,
+            current_first_bucket_cont_token: '',
+            current_second_bucket_cont_token: '',
+        };
+    });
+    afterEach(() => {
+        config.REPLICATION_MAX_VERSIONS_PER_OBJECT = original_limit;
+    });
+
+    // asserts the diff for `key` is exactly the newest 100 versions (v0..v99) and nothing older.
+    const expect_latest_100 = (keys_diff_map, key) => {
+        const kept = keys_diff_map[key];
+        expect(kept).toEqual(make_versions(key, PAGE).slice(0, 100));
+        expect(kept).toHaveLength(100);
+        expect(kept[0].VersionId).toEqual(`${key}-v0`); // the latest version
+        expect(kept[99].VersionId).toEqual(`${key}-v99`); // the 100th-newest version
+        expect(kept.some(v => v.VersionId === `${key}-v100`)).toBe(false); // the 101st (older) is not replicated
+    };
+
+    it('one object with more than a page of versions: diff is only its latest 100', async () => {
+        // destination empty, so every source key falls out of range and lands whole in the diff.
+        const pages = {
+            'first-bucket': { '': truncated_page('big') },
+            'second-bucket': { '': empty_page },
+        };
+        bucketDiff._list_objects = async (bucket, _prefix, _max_keys, token) => pages[bucket][token || ''];
+
+        const result = await bucketDiff.get_buckets_diff(params);
+
+        expect(Object.keys(result.keys_diff_map)).toEqual(['big']);
+        expect_latest_100(result.keys_diff_map, 'big');
+        // the continuation token is the key, so the next cycle resumes past it (its older versions are skipped).
+        expect(result.first_bucket_cont_token).toEqual('big');
+    });
+
+    it('several objects each over the page size: each cycle yields that object latest 100', async () => {
+        // Each object fills a whole page on its own. The server resumes with { $gt: key_marker }, so after
+        // obj1 the next page starts at obj2, etc. We mirror that by keying the next page on the previous key.
+        const pages = {
+            'first-bucket': {
+                '': truncated_page('obj1'),
+                obj1: truncated_page('obj2'),
+                obj2: truncated_page('obj3'),
+                obj3: empty_page,
+            },
+            'second-bucket': { '': empty_page },
+        };
+        bucketDiff._list_objects = async (bucket, _prefix, _max_keys, token) => pages[bucket][token || ''];
+
+        let token = '';
+        for (const key of ['obj1', 'obj2', 'obj3']) {
+            // eslint-disable-next-line no-await-in-loop
+            const result = await bucketDiff.get_buckets_diff({ ...params, current_first_bucket_cont_token: token });
+            expect(Object.keys(result.keys_diff_map)).toEqual([key]);
+            expect_latest_100(result.keys_diff_map, key);
+            expect(result.first_bucket_cont_token).toEqual(key);
+            token = result.first_bucket_cont_token;
+        }
+    });
+
+    it('a fresh cycle re-sees the same latest 100, never the older versions', async () => {
+        const pages = {
+            'first-bucket': { '': truncated_page('big') },
+            'second-bucket': { '': empty_page },
+        };
+        bucketDiff._list_objects = async (bucket, _prefix, _max_keys, token) => pages[bucket][token || ''];
+
+        const first = await bucketDiff.get_buckets_diff(params);
+        // restart from scratch (empty tokens) as a new full scan would.
+        const restarted = await bucketDiff.get_buckets_diff(params);
+
+        expect_latest_100(first.keys_diff_map, 'big');
+        expect(restarted.keys_diff_map).toEqual(first.keys_diff_map);
+    });
+
+    it('a fresh cycle is empty when the destination already holds the latest 100', async () => {
+        // The destination holds the same latest 100 versions (matching ETags) copied in a previous cycle.
+        // The diff matches on the latest ETag (pos 0) with equal metadata, so nothing is re-replicated and
+        // no older version is pulled on top of what was already copied.
+        const pages = {
+            'first-bucket': { '': truncated_page('big') },
+            'second-bucket': { '': { Versions: make_versions('big', 100), DeleteMarkers: [], IsTruncated: false } },
+        };
+        bucketDiff._list_objects = async (bucket, _prefix, _max_keys, token) => pages[bucket][token || ''];
+        // identical user metadata on both sides, so the matching-ETag latest version is not a diff.
+        replication_utils.get_object_md = jest.fn().mockResolvedValue({ Metadata: { k: 'v' } });
+
+        const result = await bucketDiff.get_buckets_diff(params);
+
+        expect(result.keys_diff_map).toEqual({});
+        // the scan still advances past the key.
+        expect(result.first_bucket_cont_token).toEqual('big');
+    });
+
+    it('does not suppress missing versions when a shared base sits beyond the cap window', async () => {
+        // Regression: the cap must apply to the diff, not to the comparison histories. Source has 100 missing
+        // versions (newest-first) followed by the shared base A at index 100; the destination has a newer
+        // independent write D on top of A. If the cap truncated the source before comparison, A would be gone,
+        // the ETag search would miss, the newer-destination fallback would drop the key, and nothing would
+        // replicate. With the cap on the diff only, A is still found and the 100 missing versions replicate.
+        const missing = Array.from({ length: 100 }, (_unused, i) => (
+            { ETag: `m-${i}`, Size: 1, Key: 'k', VersionId: `m-v${i}`, IsLatest: i === 0, LastModified: new Date(2000 + i) }
+        ));
+        const shared_src = { ETag: 'A', Size: 1, Key: 'k', VersionId: 'A-src', IsLatest: false, LastModified: new Date(1000) };
+        const dest = [
+            { ETag: 'D', Size: 1, Key: 'k', VersionId: 'D-dst', IsLatest: true, LastModified: new Date(5000) },
+            { ETag: 'A', Size: 1, Key: 'k', VersionId: 'A-dst', IsLatest: false, LastModified: new Date(1000) },
+        ];
+        const pages = {
+            'first-bucket': { '': { Versions: [...missing, shared_src], DeleteMarkers: [], IsTruncated: false } },
+            'second-bucket': { '': { Versions: dest, DeleteMarkers: [], IsTruncated: false } },
+        };
+        bucketDiff._list_objects = async (bucket, _prefix, _max_keys, token) => pages[bucket][token || ''];
+        // the shared base A has identical user metadata on both sides.
+        replication_utils.get_object_md = jest.fn().mockResolvedValue({ Metadata: {} });
+
+        const result = await bucketDiff.get_buckets_diff(params);
+
+        expect(result.keys_diff_map.k).toEqual(missing);
+    });
 });

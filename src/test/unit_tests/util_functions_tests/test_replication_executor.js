@@ -230,6 +230,53 @@ mocha.describe('replication scanner queue', function() {
         );
     });
 
+    mocha.it('drops a versioned copy retry instead of re-copying, but keeps retrying non-versioned and first deliveries', async function() {
+        const scanner = new_scan_probe(/** @type {nb.MessageQueueClient} */ ({}));
+        const stubs = stub_replication_deps();
+        const original_get_replication = replication_store.get_replication_by_id;
+        let copied = false;
+        scanner._execute = /** @type {typeof scanner._execute} */ (async () => {
+            copied = true;
+            return { had_copy_errors: false };
+        });
+        // sync_versions is read from the rule in the replication config, not from the message payload.
+        const stub_rule_sync_versions = (/** @type {boolean} */ sync_versions) => {
+            replication_store.get_replication_by_id = /** @type {typeof replication_store.get_replication_by_id} */ (
+                async () => /** @type {any} */ ({ _id: 'rep-1', rules: [{ rule_id: 'rule-1', sync_versions }] }));
+        };
+        const message = (/** @type {number} */ retry_count) => (/** @type {nb.QueueMessage} */ ({
+            _id: 'm1',
+            retry_count,
+            payload: {
+                src_bucket_id: 'src', dst_bucket_id: 'dst',
+                replication_id: 'rep-1', rule_id: 'rule-1',
+                keys_diff_map: { key: [{ VersionId: 'v1' }] },
+                src_cont_token: '',
+            },
+        }));
+        try {
+            // A versioned retry must not replay the diff - the next scan re-diffs by ETag and re-enqueues the rest.
+            stub_rule_sync_versions(true);
+            copied = false;
+            await scanner.execute(message(1));
+            assert.strictEqual(copied, false, 'a versioned retry must not re-copy');
+
+            // First delivery of a versioned task still copies normally.
+            copied = false;
+            await scanner.execute(message(0));
+            assert.strictEqual(copied, true, 'first delivery of a versioned task must copy');
+
+            // Non-versioned re-copies are idempotent, so they keep retrying.
+            stub_rule_sync_versions(false);
+            copied = false;
+            await scanner.execute(message(1));
+            assert.strictEqual(copied, true, 'a non-versioned retry must still copy');
+        } finally {
+            replication_store.get_replication_by_id = original_get_replication;
+            stubs.restore();
+        }
+    });
+
     mocha.it('the executor nacks a task whose task_type has no worker (log is not wired yet)', async function() {
         const queue = await connect_to_test_queue();
         const stubs = stub_replication_deps();
@@ -245,7 +292,172 @@ mocha.describe('replication scanner queue', function() {
             stubs.restore();
         }
     });
+
+    mocha.it('count_live_messages_by_condition counts only live messages matching the rule and excludes dead ones', async function() {
+        const queue = await connect_to_test_queue();
+        const qname = BG_TASK_QUEUES.replication.queue;
+        const SCAN = replication_utils.REPLICATION_TASK_TYPE.SCAN;
+        await replication_utils.enqueue_replication_task(queue, SCAN, { replication_id: 'rep-1', rule_id: 'rule-1' });
+        await replication_utils.enqueue_replication_task(queue, SCAN, { replication_id: 'rep-1', rule_id: 'rule-1' });
+        await replication_utils.enqueue_replication_task(queue, SCAN, { replication_id: 'rep-1', rule_id: 'rule-2' });
+
+        assert.strictEqual(await queue.count_live_messages_by_condition(qname, { replication_id: 'rep-1', rule_id: 'rule-1' }), 2);
+        assert.strictEqual(await queue.count_live_messages_by_condition(qname, { replication_id: 'rep-1', rule_id: 'rule-2' }), 1);
+        assert.strictEqual(await queue.count_live_messages_by_condition(qname), 3); // empty match counts all live
+
+        // Dead-lettered messages must not count (retry_limit 0 dead-letters on the first nack).
+        const claimed = await queue.dequeue(qname);
+        assert.ok(claimed);
+        await queue.nack(claimed, 'boom');
+        assert.strictEqual(await queue.count_live_messages_by_condition(qname, { replication_id: 'rep-1', rule_id: 'rule-1' }), 1);
+        assert.strictEqual(await dead_count(qname), 1);
+    });
+
+    mocha.it('commits the cursor before enqueuing, so a failed enqueue still advances the cursor', async function() {
+        const queue = await connect_to_test_queue();
+        const stubs = stub_replication_deps();
+        const scanner = new_scan_probe(queue);
+        scanner.queue_type = MessageQueueType.POSTGRES;
+        const original_enqueue_diff = replication_utils.enqueue_diff;
+        replication_utils.enqueue_diff = async () => { throw new Error('enqueue boom'); };
+        try {
+            await assert.rejects(() => scanner.scan_rule({
+                replication_id: 'rep-1',
+                rule: { rule_id: 'rule-1', destination_bucket: 'dst-id' },
+            }, { had_work: false, had_errors: false }), /enqueue boom/);
+
+            // The cursor was committed before the failed enqueue, so it advanced to the next page.
+            assert.strictEqual(stubs.updates.length, 1);
+            assert.strictEqual(stubs.updates[0].status.src_cont_token, 'next-src');
+            // Nothing was published, so the page's work is simply re-found on the next full cycle.
+            assert.strictEqual(await queue.size(BG_TASK_QUEUES.replication.queue), 0);
+        } finally {
+            replication_utils.enqueue_diff = original_enqueue_diff;
+            stubs.restore();
+        }
+    });
+
+    mocha.it('holds a new cycle while the rule still has live queued messages', async function() {
+        const queue = await connect_to_test_queue();
+        const stubs = stub_replication_deps();
+        const scanner = new_scan_probe(queue);
+        scanner.queue_type = MessageQueueType.POSTGRES;
+        let diffed = false;
+        scanner.get_rule_diff = async () => {
+            diffed = true;
+            return { keys_diff_map: { key: [{}] }, src_cont_token: 'next-src', dst_cont_token: 'next-dst' };
+        };
+        try {
+            // A message for this rule is already queued from a prior cycle and not yet applied.
+            await replication_utils.enqueue_replication_task(
+                queue, replication_utils.REPLICATION_TASK_TYPE.SCAN, scan_task());
+            assert.strictEqual(await queue.size(BG_TASK_QUEUES.replication.queue), 1);
+
+            const result = { had_work: false, had_errors: false };
+            await scanner.scan_rule({
+                replication_id: 'rep-1',
+                rule: { rule_id: 'rule-1', destination_bucket: 'dst-id', rule_status: { src_cont_token: '' } },
+            }, result);
+
+            // The gate short-circuits before diffing or enqueuing, so no duplicate is queued.
+            assert.strictEqual(diffed, false);
+            assert.strictEqual(await queue.size(BG_TASK_QUEUES.replication.queue), 1);
+            // A skip queues no copies, so it is an idle batch (had_work stays false).
+            assert.strictEqual(result.had_work, false);
+            // The cursor stays at the cycle start so the rule is re-checked next batch.
+            assert.strictEqual(stubs.updates.length, 1);
+            assert.strictEqual(stubs.updates[0].status.src_cont_token, '');
+        } finally {
+            stubs.restore();
+        }
+    });
+
+    mocha.it('does not hold a new cycle when only another rule has queued messages', async function() {
+        const queue = await connect_to_test_queue();
+        const stubs = stub_replication_deps();
+        const scanner = new_scan_probe(queue);
+        scanner.queue_type = MessageQueueType.POSTGRES;
+        try {
+            // Live message belongs to a different rule, so it must not block rule-1.
+            await replication_utils.enqueue_replication_task(queue,
+                replication_utils.REPLICATION_TASK_TYPE.SCAN, { ...scan_task(), rule_id: 'rule-2' });
+
+            const result = { had_work: false, had_errors: false };
+            await scanner.scan_rule({
+                replication_id: 'rep-1',
+                rule: { rule_id: 'rule-1', destination_bucket: 'dst-id', rule_status: { src_cont_token: '' } },
+            }, result);
+
+            // rule-1 proceeds and enqueues its own message (now 2 total: the pre-existing rule-2 plus rule-1).
+            assert.strictEqual(await queue.size(BG_TASK_QUEUES.replication.queue), 2);
+            assert.strictEqual(
+                await queue.count_live_messages_by_condition(BG_TASK_QUEUES.replication.queue, { replication_id: 'rep-1', rule_id: 'rule-1' }), 1);
+            assert.strictEqual(result.had_work, true);
+        } finally {
+            stubs.restore();
+        }
+    });
+
+    register_cycle_gate_tests();
 });
+
+// Unit tests for the cycle gate decision itself (_can_start_fresh_cycle), with a stubbed queue client.
+function register_cycle_gate_tests() {
+    mocha.describe('cycle gate (_can_start_fresh_cycle)', function() {
+        const replication_id = 'rpl-1';
+        const rule_id = 'rule-1';
+        let scanner;
+        let count_live_stub;
+
+        mocha.beforeEach(function() {
+            count_live_stub = sinon.stub();
+            scanner = new ReplicationScanner({ name: 'gate', client: /** @type {nb.APIClient} */ ({}) });
+            scanner.queue_type = MessageQueueType.POSTGRES;
+            scanner.mq_client = /** @type {nb.MessageQueueClient} */ (
+                /** @type {unknown} */ ({ count_live_messages_by_condition: count_live_stub }));
+        });
+
+        mocha.it('cannot start when a fresh cycle begins and the rule still has live messages', async function() {
+            count_live_stub.resolves(3);
+            const rule = { rule_status: { src_cont_token: '' } };
+
+            assert.strictEqual(await scanner._can_start_fresh_cycle(replication_id, rule_id, rule), false);
+            // counts only this rule's live messages.
+            sinon.assert.calledWith(count_live_stub, BG_TASK_QUEUES.replication.queue, { replication_id, rule_id });
+        });
+
+        mocha.it('can start when a fresh cycle begins and the queue is drained', async function() {
+            count_live_stub.resolves(0);
+            const rule = { rule_status: { src_cont_token: '' } };
+
+            assert.strictEqual(await scanner._can_start_fresh_cycle(replication_id, rule_id, rule), true);
+            sinon.assert.calledOnce(count_live_stub);
+        });
+
+        mocha.it('can start and does not query mid-cycle (non-empty cont token)', async function() {
+            const rule = { rule_status: { src_cont_token: 'some-key' } };
+
+            assert.strictEqual(await scanner._can_start_fresh_cycle(replication_id, rule_id, rule), true);
+            // mid-cycle the cursor advances by key, no key is re-visited, so there is nothing to check.
+            sinon.assert.notCalled(count_live_stub);
+        });
+
+        mocha.it('can start when there is no rule_status yet (first ever scan)', async function() {
+            count_live_stub.resolves(0);
+
+            assert.strictEqual(await scanner._can_start_fresh_cycle(replication_id, rule_id, {}), true);
+            sinon.assert.calledOnce(count_live_stub);
+        });
+
+        mocha.it('can start and does not query when the queue type is not Postgres', async function() {
+            scanner.queue_type = MessageQueueType.NONE;
+            const rule = { rule_status: { src_cont_token: '' } };
+
+            assert.strictEqual(await scanner._can_start_fresh_cycle(replication_id, rule_id, rule), true);
+            sinon.assert.notCalled(count_live_stub);
+        });
+    });
+}
 
 /**
  * @returns {object}
@@ -380,11 +592,14 @@ function register_scan_chunking_tests() {
         });
         const chunk_size = config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE;
         try {
+            // Each size is a separate fresh-cycle scan, so give each its own rule_id: a second
+            // fresh cycle on the same rule is held back by _can_start_fresh_cycle while the first
+            // cycle's message is still live in the queue, which is not what this test exercises.
             for (const size of [-1, 0]) {
                 config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = size;
                 await scanner.scan_rule({
                     replication_id: 'rep-1',
-                    rule: { rule_id: 'rule-1', destination_bucket: 'dst-id' },
+                    rule: { rule_id: `rule-chunk-${size}`, destination_bucket: 'dst-id' },
                 }, { had_work: false, had_errors: false });
             }
             assert.strictEqual(await queue.size(BG_TASK_QUEUES.replication.queue), 2);

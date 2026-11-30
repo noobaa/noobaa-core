@@ -260,6 +260,36 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(res.checksum_params.checksum_type, 'COMPOSITE');
     });
 
+    mocha.it('completes an ordinary upload when ListParts is denied', async function() {
+        let request;
+        const ns = namespace_with({
+            async listParts() {
+                const err = new Error('denied');
+                err.code = 'AccessDenied';
+                throw err;
+            },
+            async completeMultipartUpload(req) {
+                request = req;
+                return { ETag: '"etag"' };
+            },
+        });
+        const res = await ns.complete_object_upload({
+            bucket: 'target',
+            key: 'obj',
+            obj_id: 'upload-1',
+            multiparts: [
+                { num: 1, etag: 'aaa' },
+                { num: 2, etag: 'bbb' },
+            ],
+        }, {});
+        assert.deepStrictEqual(request.MultipartUpload.Parts, [
+            { PartNumber: 1, ETag: '"aaa"' },
+            { PartNumber: 2, ETag: '"bbb"' },
+        ]);
+        assert.strictEqual(res.etag, 'etag');
+        assert.strictEqual(res.checksum_params, undefined);
+    });
+
     mocha.it('fills a missing part SHA-512 from the target before complete', async function() {
         let request;
         const ns = namespace_with({

@@ -578,8 +578,13 @@ class NamespaceS3 {
         await this._prepare_sts_client();
 
         try {
-            // A SHA-512 composite upload is rejected by AWS unless each part includes its digest.
-            const part_checksums = params.multiparts.some(p => !p.checksum_value) ?
+            // ListParts is a separate permission from complete. An ordinary upload has no
+            // part checksum, so it must complete without that call. The complete request
+            // does not repeat the upload algorithm. A part ChecksumSHA512 is the signal
+            // that this is a SHA-512 complete and a missing part digest should be filled.
+            const fill_missing_sha512 = params.multiparts.some(p => p.checksum_value) &&
+                params.multiparts.some(p => !p.checksum_value);
+            const part_checksums = fill_missing_sha512 ?
                 await this._sha512_checksums_for_complete(params) :
                 undefined;
             const res = await this.s3.completeMultipartUpload({

@@ -1995,7 +1995,9 @@ class NamespaceFS {
             const { multiparts = [] } = params;
             multiparts.sort((a, b) => a.num - b.num);
             await this._load_multipart(params, fs_context);
-            const checksum_to_store = await this._completed_multipart_checksum(fs_context, params, multiparts);
+            // Read each part once. The composite and the copied bytes use that same metadata.
+            const { checksum_to_store, part_stats } = await this._completed_multipart_checksum(
+                fs_context, params, multiparts);
             const file_path = this._get_file_path(params);
 
             await this._check_path_in_bucket_boundaries(fs_context, file_path);
@@ -2013,13 +2015,9 @@ class NamespaceFS {
             const last_multipart_num = multiparts[multiparts.length - 1]?.num || 0;
             const is_non_continuous_upload = last_multipart_num !== multiparts.length;
             for (const { num, etag } of multiparts) {
-                const md_part_path = this._get_part_md_path({ ...params, num });
-                const md_part_stat = await nb_native().fs.stat(fs_context, md_part_path);
+                const md_part_stat = part_stats.get(num);
                 const part_size = Number(md_part_stat.xattr[XATTR_PART_SIZE]);
                 const part_offset = Number(md_part_stat.xattr[XATTR_PART_OFFSET]);
-                if (etag !== this._get_etag(md_part_stat)) {
-                    throw new RpcError('INVALID_PART', 'mismatch part etag: ' + util.inspect({ num, etag, md_part_path, md_part_stat, params }));
-                }
                 if (MD5Async) await MD5Async.update(Buffer.from(etag, 'hex'));
 
                 const data_part_path = this._get_part_data_path({ ...params, size: part_size });
@@ -2859,18 +2857,27 @@ class NamespaceFS {
     }
 
     /**
-     * Build the composite SHA-512 of the completed parts.
-     * Throws when the upload declared SHA-512 and a part has no digest.
+     * Read each completed part once, check its ETag, and build the composite from that same metadata.
+     * A later read could see a replaced part and store a checksum for different bytes.
+     * Throws when an ETag does not match, or when the upload declared SHA-512 and a part has no digest.
      * @param {nb.NativeFSContext} fs_context
      * @param {object} params
-     * @param {Array<{ num: number }>} multiparts
-     * @returns {Promise<object | undefined>}
+     * @param {Array<{ num: number, etag: string }>} multiparts
+     * @returns {Promise<{ checksum_to_store: object | undefined, part_stats: Map<number, nb.NativeFSStats> }>}
      */
     async _completed_multipart_checksum(fs_context, params, multiparts) {
         const declared = await this._declared_checksum_algorithm(params, fs_context);
         const parts = [];
-        for (const { num } of multiparts) {
-            const stat = await nb_native().fs.stat(fs_context, this._get_part_md_path({ ...params, num }));
+        const part_stats = new Map();
+        for (const { num, etag } of multiparts) {
+            const md_part_path = this._get_part_md_path({ ...params, num });
+            const stat = await nb_native().fs.stat(fs_context, md_part_path);
+            if (etag !== this._get_etag(stat)) {
+                throw new RpcError('INVALID_PART', 'mismatch part etag: ' + util.inspect({
+                    num, etag, md_part_path, md_part_stat: stat, params,
+                }));
+            }
+            part_stats.set(num, stat);
             parts.push({
                 checksum_algorithm: stat.xattr?.[XATTR_CHECKSUM_ALGORITHM],
                 checksum_value: stat.xattr?.[XATTR_CHECKSUM_VALUE],
@@ -2878,7 +2885,7 @@ class NamespaceFS {
         }
         const composite = checksum_utils.composite_checksum_from_parts(parts);
         checksum_utils.assign_multipart_composite(null, declared, composite);
-        return composite;
+        return { checksum_to_store: composite, part_stats };
     }
 
     /**

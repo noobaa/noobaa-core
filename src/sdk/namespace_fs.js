@@ -76,9 +76,10 @@ const XATTR_USER_PREFIX = 'user.';
 const XATTR_NOOBAA_INTERNAL_PREFIX = XATTR_USER_PREFIX + 'noobaa.';
 // TODO: In order to verify validity add content_md5_mtime as well
 const XATTR_MD5_KEY = XATTR_USER_PREFIX + 'content_md5';
-const XATTR_CHECKSUM_ALGORITHM = XATTR_NOOBAA_INTERNAL_PREFIX + 'checksum_algorithm';
-const XATTR_CHECKSUM_VALUE = XATTR_NOOBAA_INTERNAL_PREFIX + 'checksum_value';
-const XATTR_CHECKSUM_TYPE = XATTR_NOOBAA_INTERNAL_PREFIX + 'checksum_type';
+const XATTR_CHECKSUM_PREFIX = XATTR_NOOBAA_INTERNAL_PREFIX + 'checksum';
+const XATTR_CHECKSUM_ALGORITHM = XATTR_CHECKSUM_PREFIX + '_algorithm';
+const XATTR_CHECKSUM_VALUE = XATTR_CHECKSUM_PREFIX + '_value';
+const XATTR_CHECKSUM_TYPE = XATTR_CHECKSUM_PREFIX + '_type';
 const XATTR_CONTENT_TYPE = XATTR_NOOBAA_INTERNAL_PREFIX + 'content_type';
 const XATTR_CONTENT_ENCODING = XATTR_NOOBAA_INTERNAL_PREFIX + 'content_encoding';
 const XATTR_PART_OFFSET = XATTR_NOOBAA_INTERNAL_PREFIX + 'part_offset';
@@ -1468,14 +1469,17 @@ class NamespaceFS {
 
         // when object is a dir, xattr are set on the folder itself and the content is in .folder file
         // we still should put the xattr if copy is link/same inode because we put the xattr on the directory
+        // A linked copy shares the content inode with the source, so the directory xattrs are updated instead.
+        let dir_checksum;
         if (is_disabled_dir_content) {
-            await this._assign_dir_content_to_xattr(fs_context, fs_xattr, { ...params, size: stat.size }, copy_xattr);
+            dir_checksum = await this._assign_dir_content_to_xattr(
+                fs_context, fs_xattr, { ...params, size: stat.size }, copy_xattr, copy_res, stat.xattr);
         }
         stat.xattr = { ...stat.xattr, ...fs_xattr };
         const upload_info = this._get_upload_info(
             stat,
             fs_xattr && fs_xattr[XATTR_VERSION_ID],
-            applied_checksum.stored || this._checksum_from_xattr(stat.xattr),
+            applied_checksum.stored || dir_checksum || this._checksum_from_xattr(stat.xattr),
         );
         return upload_info;
     }
@@ -2777,7 +2781,8 @@ class NamespaceFS {
 
     /**
      * Decide the checksum to store and add it to the xattr set.
-     * Link and same-inode copies keep the existing xattrs, so nothing is added.
+     * Link and same-inode copies keep the content-file xattrs, so nothing is added here.
+     * A linked copy onto a directory object updates the directory xattrs instead, because the content inode is shared with the source.
      * @param {nb.NativeFSXattr} fs_xattr
      * @param {object} params
      * @param {string} [checksum_digest_b64]
@@ -2825,6 +2830,25 @@ class NamespaceFS {
         const part = {};
         checksum_utils.assign_part_checksum(part, checked);
         return part;
+    }
+
+    /**
+     * SHA-512 to put on a directory after a linked copy.
+     * The request value is the source object checksum. A regular file also keeps it on the linked inode.
+     * @param {object} params
+     * @param {nb.NativeFSXattr} [content_xattr]
+     * @returns {object | undefined}
+     */
+    _checksum_carried_on_linked_copy(params, content_xattr) {
+        const from_request = params.checksum_params;
+        if (from_request?.checksum_algorithm === 'SHA512' && from_request.checksum_value) {
+            return {
+                checksum_algorithm: 'SHA512',
+                checksum_value: from_request.checksum_value,
+                checksum_type: from_request.checksum_type,
+            };
+        }
+        return this._checksum_from_xattr(content_xattr);
     }
 
     /**
@@ -3001,15 +3025,28 @@ class NamespaceFS {
      * @returns {Promise<void>}
      * assigns XATTR_DIR_CONTENT xattr to the fs_xattr object of the file and set to the directory
      * existing xattr starting with XATTR_USER_PREFIX will be cleared
+     * A linked copy passes the source content xattrs. The directory then stores that SHA-512, or drops the previous one.
+     * @param {string} [copy_res]
+     * @param {nb.NativeFSXattr} [content_xattr]
+     * @returns {Promise<object | undefined>}
     */
-    async _assign_dir_content_to_xattr(fs_context, fs_xattr, params, copy_xattr) {
+    async _assign_dir_content_to_xattr(fs_context, fs_xattr, params, copy_xattr, copy_res, content_xattr) {
         const dir_path = this._get_directory_path(params);
         fs_xattr = Object.assign(fs_xattr || {}, {
             [XATTR_DIR_CONTENT]: params.size || 0
         });
+        const linked_copy = copy_res === COPY_STATUS_ENUM.LINKED;
+        let carried;
+        if (linked_copy) {
+            carried = this._checksum_carried_on_linked_copy(params, content_xattr);
+            if (carried) fs_xattr = this._assign_checksum_to_fs_xattr(carried, fs_xattr, true);
+        }
         // when copying xattr we shouldn't clear user xattr
-        const clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
+        // a linked copy still has to drop a checksum that belonged to the previous directory content
+        let clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
+        if (linked_copy && !clear_xattr) clear_xattr = XATTR_CHECKSUM_PREFIX;
         await this.set_fs_xattr_op(fs_context, dir_path, fs_xattr, clear_xattr);
+        return carried;
     }
 
     /**

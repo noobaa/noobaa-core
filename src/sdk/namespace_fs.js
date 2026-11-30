@@ -1452,8 +1452,9 @@ class NamespaceFS {
         const applied_checksum = this._apply_checksum_xattr(
             fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr);
         fs_xattr = applied_checksum.fs_xattr;
+        // Clear first. A rewrite keeps xattrs the new set does not include, including a previous SHA-512.
         if (fs_xattr && !is_disabled_dir_content && should_replace_xattr) {
-            await this._replace_upload_xattr(target_file, fs_context, fs_xattr, part_upload);
+            await target_file.replacexattr(fs_context, fs_xattr, XATTR_CHECKSUM_PREFIX);
         }
         // fsync
         if (config.NSFS_TRIGGER_FSYNC) await target_file.fsync(fs_context);
@@ -1873,7 +1874,11 @@ class NamespaceFS {
         let part_md_file;
         try {
             await this._load_multipart(params, fs_context);
-            await this._use_declared_sha512(params, fs_context);
+            // A part of a SHA-512 upload is hashed even when this request did not repeat the algorithm.
+            const declared_algorithm = await this._declared_checksum_algorithm(params, fs_context);
+            if (declared_algorithm === 'SHA512' && params.checksum_params?.checksum_algorithm !== 'SHA512') {
+                params.checksum_params = { checksum_algorithm: 'SHA512' };
+            }
             await this._throw_if_low_space(fs_context, params.size);
 
             const md_upload_path = this._get_part_md_path(params);
@@ -1954,9 +1959,8 @@ class NamespaceFS {
                         etag: this._get_etag(stat),
                         last_modified: new Date(stat.mtime),
                     };
-                    if (stat.xattr?.[XATTR_CHECKSUM_ALGORITHM] === 'SHA512' && stat.xattr[XATTR_CHECKSUM_VALUE]) {
-                        part.checksum_value = stat.xattr[XATTR_CHECKSUM_VALUE];
-                    }
+                    const part_checksum = this._checksum_from_xattr(stat.xattr);
+                    if (part_checksum) part.checksum_value = part_checksum.checksum_value;
                     return part;
                 })
             )).filter(e => !Number.isNaN(e.size));
@@ -2737,19 +2741,6 @@ class NamespaceFS {
         return path.dirname(p);
     }
 
-    /**
-     * A part file keeps its xattrs across a rewrite. Clear a checksum the new bytes do not store.
-     * @param {nb.NativeFSFile} target_file
-     * @param {nb.NativeFSContext} fs_context
-     * @param {nb.NativeFSXattr} fs_xattr
-     * @param {boolean} part_upload
-     * @returns {Promise<void>}
-     */
-    async _replace_upload_xattr(target_file, fs_context, fs_xattr, part_upload) {
-        await target_file.replacexattr(
-            fs_context, fs_xattr, part_upload ? XATTR_CHECKSUM_PREFIX : undefined);
-    }
-
     _assign_md5_to_fs_xattr(md5_digest, fs_xattr) {
         // TODO: Assign content_md5_mtime
         fs_xattr = Object.assign(fs_xattr || {}, {
@@ -2758,12 +2749,7 @@ class NamespaceFS {
         return fs_xattr;
     }
 
-    /**
-     * Read a stored SHA-512 checksum from file xattrs.
-     * Returns undefined when the file has no SHA-512 digest.
-     * @param {nb.NativeFSXattr} [fs_xattr]
-     * @returns {{ checksum_algorithm: 'SHA512', checksum_value: string, checksum_type?: string } | undefined}
-     */
+    /** Stored SHA-512 from file xattrs, or undefined when the file has no digest. */
     _checksum_from_xattr(fs_xattr) {
         if (fs_xattr?.[XATTR_CHECKSUM_ALGORITHM] !== 'SHA512' || !fs_xattr[XATTR_CHECKSUM_VALUE]) return undefined;
         return {
@@ -2773,14 +2759,7 @@ class NamespaceFS {
         };
     }
 
-    /**
-     * Put a SHA-512 checksum onto the xattr set that will be written.
-     * Part files store the digest only. Completed objects also store the type.
-     * @param {object} checksum_params
-     * @param {nb.NativeFSXattr} [fs_xattr]
-     * @param {boolean} include_type
-     * @returns {nb.NativeFSXattr}
-     */
+    /** Add a SHA-512 to the xattr set. Parts store the digest only. Objects also store the type. */
     _assign_checksum_to_fs_xattr(checksum_params, fs_xattr, include_type) {
         fs_xattr = Object.assign(fs_xattr || {}, {
             [XATTR_CHECKSUM_ALGORITHM]: checksum_params.checksum_algorithm,
@@ -2792,17 +2771,7 @@ class NamespaceFS {
         return fs_xattr;
     }
 
-    /**
-     * Decide the checksum to store and add it to the xattr set.
-     * Link and same-inode copies keep the content-file xattrs, so nothing is added here.
-     * A linked copy onto a directory object updates the directory xattrs instead, because the content inode is shared with the source.
-     * @param {nb.NativeFSXattr} fs_xattr
-     * @param {object} params
-     * @param {string} [checksum_digest_b64]
-     * @param {boolean} part_upload
-     * @param {boolean} should_replace_xattr
-     * @returns {{ fs_xattr: nb.NativeFSXattr, stored: object | undefined }}
-     */
+    /** Checksum to write, or nothing for a link or same-inode copy. Those keep the content-file xattrs. */
     _apply_checksum_xattr(fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr) {
         const stored = should_replace_xattr ?
             this._checksum_to_store(params, checksum_digest_b64, part_upload) : undefined;
@@ -2813,14 +2782,7 @@ class NamespaceFS {
         };
     }
 
-    /**
-     * Choose the checksum that should be stored for this upload.
-     * A full copy of a composite keeps that composite. A part stores the hash of its own bytes.
-     * @param {object} params
-     * @param {string} [checksum_digest_b64]
-     * @param {boolean} part_upload
-     * @returns {object | undefined}
-     */
+    /** A full copy of a composite keeps that composite. A part stores the hash of its own bytes. */
     _checksum_to_store(params, checksum_digest_b64, part_upload) {
         if (params.checksum_to_store) return params.checksum_to_store;
         const source = params.checksum_params;
@@ -2828,11 +2790,7 @@ class NamespaceFS {
         if (!part_upload &&
             source?.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE &&
             source.checksum_value) {
-            return {
-                checksum_algorithm: source.checksum_algorithm,
-                checksum_value: source.checksum_value,
-                checksum_type: source.checksum_type,
-            };
+            return checksum_utils.checksum_reply_fields(source);
         }
         if (!checksum_digest_b64) return undefined;
         const expected = part_upload && source?.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE ?
@@ -2845,31 +2803,16 @@ class NamespaceFS {
         return part;
     }
 
-    /**
-     * SHA-512 to put on a directory after a linked copy.
-     * The request value is the source object checksum. A regular file also keeps it on the linked inode.
-     * @param {object} params
-     * @param {nb.NativeFSXattr} [content_xattr]
-     * @returns {object | undefined}
-     */
+    /** Source SHA-512 for a linked directory copy. The shared content inode is not modified. */
     _checksum_carried_on_linked_copy(params, content_xattr) {
         const from_request = params.checksum_params;
         if (from_request?.checksum_algorithm === 'SHA512' && from_request.checksum_value) {
-            return {
-                checksum_algorithm: 'SHA512',
-                checksum_value: from_request.checksum_value,
-                checksum_type: from_request.checksum_type,
-            };
+            return checksum_utils.checksum_reply_fields(from_request);
         }
         return this._checksum_from_xattr(content_xattr);
     }
 
-    /**
-     * Read the checksum algorithm saved when the multipart upload was created.
-     * @param {object} params
-     * @param {nb.NativeFSContext} fs_context
-     * @returns {Promise<string | undefined>}
-     */
+    /** Algorithm saved when the multipart upload was created. */
     async _declared_checksum_algorithm(params, fs_context) {
         const { data } = await nb_native().fs.readFile(
             fs_context,
@@ -2880,27 +2823,8 @@ class NamespaceFS {
     }
 
     /**
-     * A part of a SHA-512 upload is hashed even when this request did not repeat the algorithm.
-     * An existing SHA-512 value on the request is left in place so it can be checked.
-     * @param {object} params
-     * @param {nb.NativeFSContext} fs_context
-     * @returns {Promise<void>}
-     */
-    async _use_declared_sha512(params, fs_context) {
-        const declared = await this._declared_checksum_algorithm(params, fs_context);
-        if (declared !== 'SHA512') return;
-        if (params.checksum_params?.checksum_algorithm === 'SHA512') return;
-        params.checksum_params = { checksum_algorithm: 'SHA512' };
-    }
-
-    /**
-     * Read each completed part once, check its ETag, and build the composite from that same metadata.
-     * A later read could see a replaced part and store a checksum for different bytes.
-     * Throws when an ETag does not match, when a submitted part SHA-512 does not match the stored digest, or when the upload declared SHA-512 and a part has no digest.
-     * @param {nb.NativeFSContext} fs_context
-     * @param {object} params
-     * @param {Array<{ num: number, etag: string }>} multiparts
-     * @returns {Promise<{ checksum_to_store: object | undefined, part_stats: Map<number, nb.NativeFSStats> }>}
+     * Read each part once. The ETag check and the composite use that same metadata.
+     * A mismatch on the submitted part SHA-512 fails before the object is assembled.
      */
     async _completed_multipart_checksum(fs_context, params, multiparts) {
         const declared = await this._declared_checksum_algorithm(params, fs_context);
@@ -2920,10 +2844,7 @@ class NamespaceFS {
                     'The checksum you specified did not match what we received.');
             }
             part_stats.set(num, stat);
-            parts.push({
-                checksum_algorithm: stat.xattr?.[XATTR_CHECKSUM_ALGORITHM],
-                checksum_value: stat.xattr?.[XATTR_CHECKSUM_VALUE],
-            });
+            parts.push(this._checksum_from_xattr(stat.xattr) || {});
         }
         const composite = checksum_utils.composite_checksum_from_parts(parts);
         checksum_utils.assign_multipart_composite(null, declared, composite);
@@ -3044,9 +2965,6 @@ class NamespaceFS {
      * assigns XATTR_DIR_CONTENT xattr to the fs_xattr object of the file and set to the directory
      * existing xattr starting with XATTR_USER_PREFIX will be cleared
      * A linked copy passes the source content xattrs. The directory then stores that SHA-512, or drops the previous one.
-     * @param {string} [copy_res]
-     * @param {nb.NativeFSXattr} [content_xattr]
-     * @returns {Promise<object | undefined>}
     */
     async _assign_dir_content_to_xattr(fs_context, fs_xattr, params, copy_xattr, copy_res, content_xattr) {
         const dir_path = this._get_directory_path(params);
@@ -3059,11 +2977,11 @@ class NamespaceFS {
             carried = this._checksum_carried_on_linked_copy(params, content_xattr);
             if (carried) fs_xattr = this._assign_checksum_to_fs_xattr(carried, fs_xattr, true);
         }
-        // when copying xattr we shouldn't clear user xattr
-        // a linked copy still has to drop a checksum that belonged to the previous directory content
+        // Copying xattrs keeps the caller's keys. A linked or fallback copy still drops the previous directory checksum.
         let clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
-        const streamed_copy = linked_copy || copy_res === COPY_STATUS_ENUM.FALLBACK;
-        if (streamed_copy && !clear_xattr) clear_xattr = XATTR_CHECKSUM_PREFIX;
+        if (copy_xattr && (linked_copy || copy_res === COPY_STATUS_ENUM.FALLBACK)) {
+            clear_xattr = XATTR_CHECKSUM_PREFIX;
+        }
         await this.set_fs_xattr_op(fs_context, dir_path, fs_xattr, clear_xattr);
         return carried;
     }

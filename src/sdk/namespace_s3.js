@@ -1029,12 +1029,7 @@ class NamespaceS3 {
         }
     }
 
-    /**
-     * Read SHA-512 part digests already stored by the target.
-     * CompleteMultipartUpload must send these again for a composite SHA-512 upload.
-     * @param {object} params
-     * @returns {Promise<Map<number, string>>}
-     */
+    /** Part SHA-512 values already stored by the target. Complete has to send them again. */
     async _sha512_checksums_for_complete(params) {
         const by_num = new Map();
         let part_number_marker;
@@ -1055,12 +1050,7 @@ class NamespaceS3 {
 
 }
 
-/**
- * Fields for a normal SHA-512 upload.
- * A composite value is a hash of part digests, so it is not sent as this body's digest.
- * @param {object} [checksum_params]
- * @returns {object}
- */
+/** SHA-512 fields for one body. A composite is not that body's digest, so it is left out. */
 function checksum_request_fields(checksum_params) {
     if (checksum_params?.checksum_algorithm !== 'SHA512') return {};
     if (checksum_params.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE) return {};
@@ -1069,26 +1059,14 @@ function checksum_request_fields(checksum_params) {
     return fields;
 }
 
-/**
- * Hasher for a streamed SHA-512 body.
- * Composite values are skipped because they are not the hash of these bytes.
- * @param {object} [checksum_params]
- * @returns {import('crypto').Hash | undefined}
- */
+/** Hasher for a streamed SHA-512 body. A composite is not the hash of these bytes. */
 function stream_checksum_hasher(checksum_params) {
     if (checksum_params?.checksum_algorithm !== 'SHA512') return undefined;
     if (checksum_params.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE) return undefined;
     return checksum_utils.create_checksum_hasher('SHA512');
 }
 
-/**
- * Compare the streamed SHA-512 with the caller value and with the target reply.
- * A mismatch is BadDigest. When there is no hasher, the target reply is returned as-is.
- * @param {import('crypto').Hash | undefined} hasher
- * @param {object} [checksum_params]
- * @param {object} [from_target]
- * @returns {object | undefined}
- */
+/** Compare the streamed SHA-512 with the caller and the target. No hasher means return the target reply. */
 function verified_stream_checksum(hasher, checksum_params, from_target) {
     if (!hasher) return from_target;
     const checked = checksum_utils.sha512_checksum_params(hasher.digest('base64'), checksum_params);
@@ -1099,23 +1077,13 @@ function verified_stream_checksum(hasher, checksum_params, from_target) {
     return checked;
 }
 
-/**
- * CreateMultipartUpload fields for SHA-512.
- * The part checksums are combined later, so the type is COMPOSITE.
- * @param {object} [checksum_params]
- * @returns {object}
- */
+/** CreateMultipartUpload fields. Part checksums are combined later, so the type is COMPOSITE. */
 function checksum_multipart_create_fields(checksum_params) {
     if (checksum_params?.checksum_algorithm !== 'SHA512') return {};
     return { ChecksumAlgorithm: 'SHA512', ChecksumType: 'COMPOSITE' };
 }
 
-/**
- * Read a SHA-512 checksum from an S3 response.
- * Checks the top-level field, the nested Checksum object, and copy results.
- * @param {object} [res]
- * @returns {{ checksum_algorithm: 'SHA512', checksum_value: string, checksum_type?: string } | undefined}
- */
+/** SHA-512 from an S3 response: top-level, nested Checksum, or a copy result. */
 function checksum_params_from_s3(res) {
     if (!res) return undefined;
     const nested = res.Checksum || {};

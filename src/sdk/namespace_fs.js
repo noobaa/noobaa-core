@@ -1414,14 +1414,7 @@ class NamespaceFS {
             fs_xattr[XATTR_CONTENT_ENCODING] = params.content_encoding;
         }
         if (digest) {
-            const { md5_b64, key, bucket, upload_id } = params;
-            if (md5_b64) {
-                const md5_hex = Buffer.from(md5_b64, 'base64').toString('hex');
-                if (md5_hex !== digest) {
-                    dbg.error('_upload_stream mismatch etag:', util.inspect({ key, bucket, upload_id, md5_hex, digest }));
-                    throw new S3Error(S3Error.BadDigest);
-                }
-            }
+            this._throw_if_md5_mismatch(params, digest);
             fs_xattr = this._assign_md5_to_fs_xattr(digest, fs_xattr);
         }
         if (part_upload) {
@@ -1851,75 +1844,82 @@ class NamespaceFS {
         return path.join(params.mpu_path, `part-${params.num}`);
     }
 
-    // optimized version of upload_multipart -
-    // 1. if size is pre known -
-    //    1.1. calc offset
-    //    1.2. upload data to by_size file in offset position
-    //    1.3. set on the part_md_file size, offset and etag xattr
-    // 2. else -
-    //    2.1. upload data to part_md_file
-    //    2.2. calc offset
-    //    2.3. copy the bytes to by_size file
-    //    2.4. set on the part_md_file size, offset and etag xattr
+    // Hash the part before changing a part that is already stored.
+    // A temp file is used only when the new bytes would overwrite that part's slot.
+    // A normal upload writes straight into the shared size file.
     async upload_multipart(params, object_sdk) {
         const data_open_mode = 'w*';
         const md_open_mode = 'w+';
         const fs_context = this.prepare_fs_context(object_sdk);
         let target_file;
         let part_md_file;
+        let staging_file;
+        let staging_path;
         try {
             await this._load_multipart(params, fs_context);
             await this._use_declared_sha512(params, fs_context);
             await this._throw_if_low_space(fs_context, params.size);
 
             const md_upload_path = this._get_part_md_path(params);
-            part_md_file = await native_fs_utils.open_file(fs_context, this.bucket_path, md_upload_path, md_open_mode);
-            let md_upload_params = {
-                fs_context, params, object_sdk, upload_path: md_upload_path, open_mode: md_open_mode,
-                target_file: part_md_file, file_path: md_upload_path
-            };
-
-            let upload_res;
             const pre_known_size = (params.size >= 0);
-            if (!pre_known_size) {
-                // 2.1
-                const bp = multi_buffer_pool.get_buffers_pool(undefined);
-                upload_res = await bp.sem.surround_count(bp.buf_size,
-                    async () => this._upload_stream(md_upload_params));
-                params.size = upload_res.total_bytes;
+            const saved_size = params.copy_source ? undefined :
+                await this._saved_part_size(fs_context, md_upload_path);
+            // Same size means the new bytes land on top of the bytes ListParts already exposes.
+            const overwrite_saved_slot = saved_size !== undefined && pre_known_size && saved_size === params.size;
+            const written = await this._write_part_bytes(fs_context, params, object_sdk, {
+                md_upload_path, md_open_mode, data_open_mode, pre_known_size, overwrite_saved_slot,
+            });
+            staging_file = written.staging_file;
+            staging_path = written.staging_path;
+            part_md_file = written.part_md_file;
+            target_file = written.target_file;
+            const upload_res = written.upload_res;
+            if (!pre_known_size) params.size = upload_res.total_bytes;
+            // Same checks as _finish_upload. A mismatch leaves the saved part untouched.
+            this._throw_if_md5_mismatch(params, upload_res.digest);
+            this._checksum_to_store(params, upload_res.checksum_digest_b64, true);
+
+            if (!part_md_file) {
+                part_md_file = await native_fs_utils.open_file(
+                    fs_context, this.bucket_path, md_upload_path, md_open_mode);
             }
             const offset = params.size * (params.num - 1);
             const upload_path = this._get_part_data_path(params);
-            dbg.log1(`NamespaceFS: upload_multipart, data path=${upload_path} offset=${offset} data_open_mode=${data_open_mode}`);
-
-            target_file = await native_fs_utils.open_file(fs_context, this.bucket_path, upload_path, data_open_mode);
-            const data_upload_params = {
-                fs_context, params, object_sdk, upload_path, data_open_mode, target_file,
-                file_path: upload_path, offset
-            };
-
-            if (pre_known_size) {
-                const bp = multi_buffer_pool.get_buffers_pool(params.size);
-                upload_res = await bp.sem.surround_count(bp.buf_size,
-                    async () => this._upload_stream(data_upload_params));
-            } else {
-                // 2.3 if size was not pre known, copy data from part_md_file to by_size file
-                await native_fs_utils.copy_bytes(multi_buffer_pool, fs_context, part_md_file, target_file, params.size, offset, 0);
+            dbg.log1(`NamespaceFS: upload_multipart, data path=${upload_path} offset=${offset}`);
+            if (!target_file) {
+                target_file = await native_fs_utils.open_file(
+                    fs_context, this.bucket_path, upload_path, data_open_mode);
+            }
+            const bytes_already_in_place = pre_known_size && !overwrite_saved_slot;
+            // w+ does not remove xattrs. Drop them only after the checks pass.
+            if (!params.copy_source) {
+                await part_md_file.replacexattr(fs_context, undefined, XATTR_USER_PREFIX);
+            }
+            if (!bytes_already_in_place) {
+                await native_fs_utils.copy_bytes(
+                    multi_buffer_pool, fs_context, staging_file || part_md_file,
+                    target_file, params.size, offset, 0);
             }
 
-            md_upload_params = {
-                ...md_upload_params,
+            const upload_info = await this._finish_upload({
+                fs_context,
+                params,
+                object_sdk,
+                upload_path: md_upload_path,
+                open_mode: md_open_mode,
+                target_file: part_md_file,
+                file_path: md_upload_path,
                 offset,
                 digest: upload_res.digest,
                 checksum_digest_b64: upload_res.checksum_digest_b64,
-            };
-            const upload_info = await this._finish_upload(md_upload_params);
+            });
             return { ...upload_info, rdma_reply: upload_res.rdma_reply };
         } catch (err) {
             this.run_update_issues_report(object_sdk, err);
             throw native_fs_utils.translate_error_codes(err, native_fs_utils.entity_enum.OBJECT);
         } finally {
-            await native_fs_utils.finally_close_files(fs_context, [target_file, part_md_file]);
+            await native_fs_utils.finally_close_files(fs_context, [target_file, part_md_file, staging_file]);
+            if (staging_path) await native_fs_utils.unlink_ignore_enoent(fs_context, staging_path);
         }
     }
 
@@ -2741,6 +2741,101 @@ class NamespaceFS {
             [XATTR_MD5_KEY]: md5_digest
         });
         return fs_xattr;
+    }
+
+    /**
+     * Size already stored for this part.
+     * No file, or no size on it, means there is no committed part to protect.
+     * @param {nb.NativeFSContext} fs_context
+     * @param {string} md_upload_path
+     * @returns {Promise<number | undefined>}
+     */
+    async _saved_part_size(fs_context, md_upload_path) {
+        try {
+            const stat = await nb_native().fs.stat(fs_context, md_upload_path);
+            const size = Number(stat.xattr?.[XATTR_PART_SIZE]);
+            return Number.isFinite(size) ? size : undefined;
+        } catch (err) {
+            if (err.code === 'ENOENT') return undefined;
+            throw err;
+        }
+    }
+
+    /**
+     * Write the part bytes without covering a saved part of the same size.
+     * The temp file exists only for that overwrite. Other uploads use the size file or the part file.
+     * @param {nb.NativeFSContext} fs_context
+     * @param {object} params
+     * @param {nb.ObjectSDK} object_sdk
+     * @param {object} target
+     * @returns {Promise<object>}
+     */
+    async _write_part_bytes(fs_context, params, object_sdk, target) {
+        if (target.overwrite_saved_slot) {
+            const staging_path = path.join(params.mpu_path, `incoming-${params.num}-${crypto.randomUUID()}`);
+            // w+ so copy_bytes can read this handle back.
+            const staging_file = await native_fs_utils.open_file(fs_context, this.bucket_path, staging_path, 'w+');
+            try {
+                const bp = multi_buffer_pool.get_buffers_pool(params.size);
+                const upload_res = await bp.sem.surround_count(bp.buf_size, async () => this._upload_stream({
+                    fs_context, params, object_sdk, target_file: staging_file, offset: 0,
+                }));
+                return { upload_res, staging_file, staging_path };
+            } catch (err) {
+                await native_fs_utils.finally_close_files(fs_context, [staging_file]);
+                await native_fs_utils.unlink_ignore_enoent(fs_context, staging_path);
+                throw err;
+            }
+        }
+        if (!target.pre_known_size) {
+            // The part file is the staging area until the size is known. w+ keeps existing xattrs.
+            const part_md_file = await native_fs_utils.open_file(
+                fs_context, this.bucket_path, target.md_upload_path, target.md_open_mode);
+            try {
+                const bp = multi_buffer_pool.get_buffers_pool(undefined);
+                const upload_res = await bp.sem.surround_count(bp.buf_size, async () => this._upload_stream({
+                    fs_context, params, object_sdk, target_file: part_md_file, offset: 0,
+                }));
+                return { upload_res, part_md_file };
+            } catch (err) {
+                await native_fs_utils.finally_close_files(fs_context, [part_md_file]);
+                throw err;
+            }
+        }
+        const offset = params.size * (params.num - 1);
+        const upload_path = this._get_part_data_path(params);
+        const target_file = await native_fs_utils.open_file(
+            fs_context, this.bucket_path, upload_path, target.data_open_mode);
+        try {
+            const bp = multi_buffer_pool.get_buffers_pool(params.size);
+            const upload_res = await bp.sem.surround_count(bp.buf_size, async () => this._upload_stream({
+                fs_context, params, object_sdk, target_file, offset,
+            }));
+            return { upload_res, target_file };
+        } catch (err) {
+            await native_fs_utils.finally_close_files(fs_context, [target_file]);
+            throw err;
+        }
+    }
+
+    /**
+     * Reject the upload when the client MD5 does not match the bytes just written.
+     * The same check runs again in _finish_upload before the new xattrs are saved.
+     * @param {object} params
+     * @param {string} [digest]
+     */
+    _throw_if_md5_mismatch(params, digest) {
+        if (!digest || !params.md5_b64) return;
+        const md5_hex = Buffer.from(params.md5_b64, 'base64').toString('hex');
+        if (md5_hex === digest) return;
+        dbg.error('_upload_stream mismatch etag:', util.inspect({
+            key: params.key,
+            bucket: params.bucket,
+            upload_id: params.upload_id,
+            md5_hex,
+            digest,
+        }));
+        throw new S3Error(S3Error.BadDigest);
     }
 
     /**

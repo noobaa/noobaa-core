@@ -1453,7 +1453,7 @@ class NamespaceFS {
             fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr);
         fs_xattr = applied_checksum.fs_xattr;
         if (fs_xattr && !is_disabled_dir_content && should_replace_xattr) {
-            await target_file.replacexattr(fs_context, fs_xattr);
+            await this._replace_upload_xattr(target_file, fs_context, fs_xattr, part_upload);
         }
         // fsync
         if (config.NSFS_TRIGGER_FSYNC) await target_file.fsync(fs_context);
@@ -2737,6 +2737,19 @@ class NamespaceFS {
         return path.dirname(p);
     }
 
+    /**
+     * A part file keeps its xattrs across a rewrite. Clear a checksum the new bytes do not store.
+     * @param {nb.NativeFSFile} target_file
+     * @param {nb.NativeFSContext} fs_context
+     * @param {nb.NativeFSXattr} fs_xattr
+     * @param {boolean} part_upload
+     * @returns {Promise<void>}
+     */
+    async _replace_upload_xattr(target_file, fs_context, fs_xattr, part_upload) {
+        await target_file.replacexattr(
+            fs_context, fs_xattr, part_upload ? XATTR_CHECKSUM_PREFIX : undefined);
+    }
+
     _assign_md5_to_fs_xattr(md5_digest, fs_xattr) {
         // TODO: Assign content_md5_mtime
         fs_xattr = Object.assign(fs_xattr || {}, {
@@ -2883,7 +2896,7 @@ class NamespaceFS {
     /**
      * Read each completed part once, check its ETag, and build the composite from that same metadata.
      * A later read could see a replaced part and store a checksum for different bytes.
-     * Throws when an ETag does not match, or when the upload declared SHA-512 and a part has no digest.
+     * Throws when an ETag does not match, when a submitted part SHA-512 does not match the stored digest, or when the upload declared SHA-512 and a part has no digest.
      * @param {nb.NativeFSContext} fs_context
      * @param {object} params
      * @param {Array<{ num: number, etag: string }>} multiparts
@@ -2893,13 +2906,18 @@ class NamespaceFS {
         const declared = await this._declared_checksum_algorithm(params, fs_context);
         const parts = [];
         const part_stats = new Map();
-        for (const { num, etag } of multiparts) {
+        for (const { num, etag, checksum_value } of multiparts) {
             const md_part_path = this._get_part_md_path({ ...params, num });
             const stat = await nb_native().fs.stat(fs_context, md_part_path);
             if (etag !== this._get_etag(stat)) {
                 throw new RpcError('INVALID_PART', 'mismatch part etag: ' + util.inspect({
                     num, etag, md_part_path, md_part_stat: stat, params,
                 }));
+            }
+            const stored_checksum = stat.xattr?.[XATTR_CHECKSUM_VALUE];
+            if (checksum_value && checksum_value !== stored_checksum) {
+                throw new RpcError('BAD_DIGEST_CHECKSUM',
+                    'The checksum you specified did not match what we received.');
             }
             part_stats.set(num, stat);
             parts.push({
@@ -3044,7 +3062,8 @@ class NamespaceFS {
         // when copying xattr we shouldn't clear user xattr
         // a linked copy still has to drop a checksum that belonged to the previous directory content
         let clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
-        if (linked_copy && !clear_xattr) clear_xattr = XATTR_CHECKSUM_PREFIX;
+        const streamed_copy = linked_copy || copy_res === COPY_STATUS_ENUM.FALLBACK;
+        if (streamed_copy && !clear_xattr) clear_xattr = XATTR_CHECKSUM_PREFIX;
         await this.set_fs_xattr_op(fs_context, dir_path, fs_xattr, clear_xattr);
         return carried;
     }

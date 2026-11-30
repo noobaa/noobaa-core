@@ -189,4 +189,121 @@ mocha.describe('namespace_fs SHA-512', function() {
         assert.strictEqual(part_res.checksum_params.checksum_value, sha512_b64(part));
         assert.strictEqual(part_res.checksum_params.checksum_type, undefined);
     });
+
+    mocha.it('replaces a directory checksum on a linked copy and leaves the source inode', async function() {
+        const old_body = Buffer.from('directory-old');
+        const new_body = Buffer.from('directory-new-bytes');
+        const old_digest = sha512_b64(old_body);
+        const new_digest = sha512_b64(new_body);
+        await ns.upload_object({
+            bucket,
+            key: 'folder/',
+            size: old_body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(old_body),
+            xattr: { keep: 'yes' },
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: old_digest,
+                checksum_type: 'FULL_OBJECT',
+            },
+        }, object_sdk);
+        await ns.upload_object({
+            bucket,
+            key: 'source-file',
+            size: new_body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(new_body),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: new_digest,
+                checksum_type: 'FULL_OBJECT',
+            },
+        }, object_sdk);
+
+        await ns.upload_object({
+            bucket,
+            key: 'folder/',
+            copy_source: { bucket, key: 'source-file' },
+            xattr_copy: true,
+            size: new_body.length,
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: new_digest,
+                checksum_type: 'FULL_OBJECT',
+            },
+        }, object_sdk);
+
+        const dir_md = await ns.read_object_md({ bucket, key: 'folder/' }, object_sdk);
+        assert.strictEqual(dir_md.size, new_body.length);
+        assert.strictEqual(dir_md.checksum_value, new_digest);
+        assert.strictEqual(dir_md.checksum_type, 'FULL_OBJECT');
+        assert.strictEqual(dir_md.xattr.keep, 'yes');
+        const source_md = await ns.read_object_md({ bucket, key: 'source-file' }, object_sdk);
+        assert.strictEqual(source_md.checksum_value, new_digest);
+        assert.strictEqual(source_md.size, new_body.length);
+    });
+
+    mocha.it('drops a directory checksum when the linked source has none', async function() {
+        const old_body = Buffer.from('directory-old');
+        const new_body = Buffer.from('plain-source');
+        await ns.upload_object({
+            bucket,
+            key: 'folder/',
+            size: old_body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(old_body),
+            xattr: { keep: 'yes' },
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: sha512_b64(old_body),
+                checksum_type: 'FULL_OBJECT',
+            },
+        }, object_sdk);
+        await ns.upload_object({
+            bucket,
+            key: 'plain-source',
+            size: new_body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(new_body),
+        }, object_sdk);
+
+        await ns.upload_object({
+            bucket,
+            key: 'folder/',
+            copy_source: { bucket, key: 'plain-source' },
+            xattr_copy: true,
+            size: new_body.length,
+        }, object_sdk);
+
+        const dir_md = await ns.read_object_md({ bucket, key: 'folder/' }, object_sdk);
+        assert.strictEqual(dir_md.size, new_body.length);
+        assert.strictEqual(dir_md.checksum_value, undefined);
+        assert.strictEqual(dir_md.xattr.keep, 'yes');
+        const source_md = await ns.read_object_md({ bucket, key: 'plain-source' }, object_sdk);
+        assert.strictEqual(source_md.checksum_value, undefined);
+    });
+
+    mocha.it('keeps the checksum on an ordinary linked file copy', async function() {
+        const body = Buffer.from('linked-file');
+        const digest = sha512_b64(body);
+        await ns.upload_object({
+            bucket,
+            key: 'file-a',
+            size: body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(body),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: digest,
+                checksum_type: 'FULL_OBJECT',
+            },
+        }, object_sdk);
+        await ns.upload_object({
+            bucket,
+            key: 'file-b',
+            copy_source: { bucket, key: 'file-a' },
+            xattr_copy: true,
+            size: body.length,
+        }, object_sdk);
+        const copied = await ns.read_object_md({ bucket, key: 'file-b' }, object_sdk);
+        const source = await ns.read_object_md({ bucket, key: 'file-a' }, object_sdk);
+        assert.strictEqual(copied.checksum_value, digest);
+        assert.strictEqual(source.checksum_value, digest);
+    });
 });

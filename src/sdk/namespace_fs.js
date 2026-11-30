@@ -2743,6 +2743,12 @@ class NamespaceFS {
         return fs_xattr;
     }
 
+    /**
+     * Read a stored SHA-512 checksum from file xattrs.
+     * Returns undefined when the file has no SHA-512 digest.
+     * @param {nb.NativeFSXattr} [fs_xattr]
+     * @returns {{ checksum_algorithm: 'SHA512', checksum_value: string, checksum_type?: string } | undefined}
+     */
     _checksum_from_xattr(fs_xattr) {
         if (fs_xattr?.[XATTR_CHECKSUM_ALGORITHM] !== 'SHA512' || !fs_xattr[XATTR_CHECKSUM_VALUE]) return undefined;
         return {
@@ -2752,6 +2758,14 @@ class NamespaceFS {
         };
     }
 
+    /**
+     * Put a SHA-512 checksum onto the xattr set that will be written.
+     * Part files store the digest only. Completed objects also store the type.
+     * @param {object} checksum_params
+     * @param {nb.NativeFSXattr} [fs_xattr]
+     * @param {boolean} include_type
+     * @returns {nb.NativeFSXattr}
+     */
     _assign_checksum_to_fs_xattr(checksum_params, fs_xattr, include_type) {
         fs_xattr = Object.assign(fs_xattr || {}, {
             [XATTR_CHECKSUM_ALGORITHM]: checksum_params.checksum_algorithm,
@@ -2763,6 +2777,16 @@ class NamespaceFS {
         return fs_xattr;
     }
 
+    /**
+     * Decide the checksum to store and add it to the xattr set.
+     * Link and same-inode copies keep the existing xattrs, so nothing is added.
+     * @param {nb.NativeFSXattr} fs_xattr
+     * @param {object} params
+     * @param {string} [checksum_digest_b64]
+     * @param {boolean} part_upload
+     * @param {boolean} should_replace_xattr
+     * @returns {{ fs_xattr: nb.NativeFSXattr, stored: object | undefined }}
+     */
     _apply_checksum_xattr(fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr) {
         const stored = should_replace_xattr ?
             this._checksum_to_store(params, checksum_digest_b64, part_upload) : undefined;
@@ -2773,6 +2797,14 @@ class NamespaceFS {
         };
     }
 
+    /**
+     * Choose the checksum that should be stored for this upload.
+     * A full copy of a composite keeps that composite. A part stores the hash of its own bytes.
+     * @param {object} params
+     * @param {string} [checksum_digest_b64]
+     * @param {boolean} part_upload
+     * @returns {object | undefined}
+     */
     _checksum_to_store(params, checksum_digest_b64, part_upload) {
         if (params.checksum_to_store) return params.checksum_to_store;
         const source = params.checksum_params;
@@ -2797,6 +2829,12 @@ class NamespaceFS {
         return part;
     }
 
+    /**
+     * Read the checksum algorithm saved when the multipart upload was created.
+     * @param {object} params
+     * @param {nb.NativeFSContext} fs_context
+     * @returns {Promise<string | undefined>}
+     */
     async _declared_checksum_algorithm(params, fs_context) {
         const { data } = await nb_native().fs.readFile(
             fs_context,
@@ -2806,6 +2844,13 @@ class NamespaceFS {
         return create_params.checksum_params?.checksum_algorithm;
     }
 
+    /**
+     * A part of a SHA-512 upload is hashed even when this request did not repeat the algorithm.
+     * An existing SHA-512 value on the request is left in place so it can be checked.
+     * @param {object} params
+     * @param {nb.NativeFSContext} fs_context
+     * @returns {Promise<void>}
+     */
     async _use_declared_sha512(params, fs_context) {
         const declared = await this._declared_checksum_algorithm(params, fs_context);
         if (declared !== 'SHA512') return;
@@ -2813,6 +2858,14 @@ class NamespaceFS {
         params.checksum_params = { checksum_algorithm: 'SHA512' };
     }
 
+    /**
+     * Build the composite SHA-512 of the completed parts.
+     * Throws when the upload declared SHA-512 and a part has no digest.
+     * @param {nb.NativeFSContext} fs_context
+     * @param {object} params
+     * @param {Array<{ num: number }>} multiparts
+     * @returns {Promise<object | undefined>}
+     */
     async _completed_multipart_checksum(fs_context, params, multiparts) {
         const declared = await this._declared_checksum_algorithm(params, fs_context);
         const parts = [];

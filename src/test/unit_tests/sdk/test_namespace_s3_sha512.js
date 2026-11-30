@@ -229,6 +229,69 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(parts[1].ChecksumSHA512, undefined);
     });
 
+    mocha.it('sends each part SHA-512 on complete', async function() {
+        let request;
+        let listed = false;
+        const ns = namespace_with({
+            async listParts() {
+                listed = true;
+                return { Parts: [] };
+            },
+            async completeMultipartUpload(req) {
+                request = req;
+                return { ETag: '"etag"', ChecksumSHA512: 'composite', ChecksumType: 'COMPOSITE' };
+            },
+        });
+        const res = await ns.complete_object_upload({
+            bucket: 'target',
+            key: 'obj',
+            obj_id: 'upload-1',
+            multiparts: [
+                { num: 1, etag: 'aaa', checksum_value: 'digest-1' },
+                { num: 2, etag: 'bbb', checksum_value: 'digest-2' },
+            ],
+        }, {});
+        assert.strictEqual(listed, false);
+        assert.deepStrictEqual(request.MultipartUpload.Parts, [
+            { PartNumber: 1, ETag: '"aaa"', ChecksumSHA512: 'digest-1' },
+            { PartNumber: 2, ETag: '"bbb"', ChecksumSHA512: 'digest-2' },
+        ]);
+        assert.strictEqual(res.checksum_params.checksum_value, 'composite');
+        assert.strictEqual(res.checksum_params.checksum_type, 'COMPOSITE');
+    });
+
+    mocha.it('fills a missing part SHA-512 from the target before complete', async function() {
+        let request;
+        const ns = namespace_with({
+            async listParts() {
+                return {
+                    IsTruncated: false,
+                    Parts: [
+                        { PartNumber: 1, ChecksumSHA512: 'digest-1' },
+                        { PartNumber: 2 },
+                    ],
+                };
+            },
+            async completeMultipartUpload(req) {
+                request = req;
+                return { ETag: '"etag"', ChecksumSHA512: 'composite', ChecksumType: 'COMPOSITE' };
+            },
+        });
+        await ns.complete_object_upload({
+            bucket: 'target',
+            key: 'obj',
+            obj_id: 'upload-1',
+            multiparts: [
+                { num: 1, etag: 'aaa' },
+                { num: 2, etag: 'bbb', checksum_value: 'from-client' },
+            ],
+        }, {});
+        assert.deepStrictEqual(request.MultipartUpload.Parts, [
+            { PartNumber: 1, ETag: '"aaa"', ChecksumSHA512: 'digest-1' },
+            { PartNumber: 2, ETag: '"bbb"', ChecksumSHA512: 'from-client' },
+        ]);
+    });
+
     mocha.it('rejects a trailing SHA-512 that does not match on UploadPart', async function() {
         const data = Buffer.from('part-body');
         const ns = namespace_with({

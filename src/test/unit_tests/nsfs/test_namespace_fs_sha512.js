@@ -306,4 +306,92 @@ mocha.describe('namespace_fs SHA-512', function() {
         assert.strictEqual(copied.checksum_value, digest);
         assert.strictEqual(source.checksum_value, digest);
     });
+
+    mocha.it('drops a part checksum when the replacement has none', async function() {
+        const first = Buffer.from('aaaa');
+        const second = Buffer.from('bbbb');
+        const create_res = await ns.create_object_upload({
+            bucket,
+            key: 'part-clear',
+        }, object_sdk);
+        await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'part-clear',
+            num: 1,
+            size: first.length,
+            source_stream: buffer_utils.buffer_to_read_stream(first),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: sha512_b64(first),
+            },
+        }, object_sdk);
+        await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'part-clear',
+            num: 1,
+            size: second.length,
+            source_stream: buffer_utils.buffer_to_read_stream(second),
+        }, object_sdk);
+        const listed = await ns.list_multiparts({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'part-clear',
+        }, object_sdk);
+        assert.strictEqual(listed.multiparts.length, 1);
+        assert.strictEqual(listed.multiparts[0].checksum_value, undefined);
+    });
+
+    mocha.it('rejects a complete part checksum that does not match the stored digest', async function() {
+        const part = Buffer.from('aaaa');
+        const create_res = await ns.create_object_upload({
+            bucket,
+            key: 'complete-mismatch',
+            checksum_params: { checksum_algorithm: 'SHA512' },
+        }, object_sdk);
+        const part_res = await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'complete-mismatch',
+            num: 1,
+            size: part.length,
+            source_stream: buffer_utils.buffer_to_read_stream(part),
+        }, object_sdk);
+        await assert.rejects(
+            ns.complete_object_upload({
+                obj_id: create_res.obj_id,
+                bucket,
+                key: 'complete-mismatch',
+                multiparts: [{ num: 1, etag: part_res.etag, checksum_value: sha512_b64('nope') }],
+            }, object_sdk),
+            err => err.rpc_code === 'BAD_DIGEST_CHECKSUM',
+        );
+    });
+
+    mocha.it('drops a directory checksum when a fallback copy has none', async function() {
+        const body = Buffer.from('directory-old');
+        await ns.upload_object({
+            bucket,
+            key: 'folder/',
+            size: body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(body),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: sha512_b64(body),
+                checksum_type: 'FULL_OBJECT',
+            },
+        }, object_sdk);
+        await ns._assign_dir_content_to_xattr(
+            ns.prepare_fs_context(object_sdk),
+            {},
+            { key: 'folder/', size: 3 },
+            true,
+            'FALLBACK',
+            {},
+        );
+        const md = await ns.read_object_md({ bucket, key: 'folder/' }, object_sdk);
+        assert.strictEqual(md.size, 3);
+        assert.strictEqual(md.checksum_value, undefined);
+    });
 });

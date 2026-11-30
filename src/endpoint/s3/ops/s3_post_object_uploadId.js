@@ -16,10 +16,16 @@ async function post_object_uploadId(req, res) {
 
     const multiparts = _.map(
         _.get(req.body, 'CompleteMultipartUpload.Part'),
-        multipart => ({
-            num: s3_utils.parse_part_number(multipart.PartNumber[0], S3Error.MalformedXML),
-            etag: s3_utils.parse_etag(multipart.ETag[0], S3Error.MalformedXML),
-        }));
+        multipart => {
+            const part = {
+                num: s3_utils.parse_part_number(multipart.PartNumber[0], S3Error.MalformedXML),
+                etag: s3_utils.parse_etag(multipart.ETag[0], S3Error.MalformedXML),
+            };
+            // AWS requires this on complete when the upload was created with SHA-512.
+            const checksum_value = multipart.ChecksumSHA512 && multipart.ChecksumSHA512[0];
+            if (checksum_value) part.checksum_value = checksum_value;
+            return part;
+        });
     if (!multiparts.length) {
         dbg.warn('Missing multiparts', req.body);
         throw new S3Error(S3Error.MalformedXML);

@@ -154,103 +154,6 @@ function unauthorized_error(reason) {
 
 /**
  *
- * CREATE_ACCESS_KEY_AUTH
- *
- * Access and Secret key authentication.
- *
- * We use it to authenticate requests from S3 REST server and Agents.
- *
- * S3 REST requests
- *
- * The authorization header or query params includes the access key and
- * a signature.The signature uses the secret key and a string that includes
- * part of the request headers (string_to_sign).
- * The REST server forwards this authorization information to the web server.
- * The Server simply validate (by signing the string_to_sign and comparing
- * to the provided signature).
- * This allows us to avoid saving access key and secret key on the s3 rest.
- * It also allows s3 rest server to serve more than one system.
- *
- * Agent
- *
- * The agent sends authorization information, we identify the system and
- * returns token that will be used from now on (exactly like we used it before)
- *
- */
-function create_access_key_auth(req) {
-    const access_key = req.rpc_params.access_key;
-    const string_to_sign = req.rpc_params.string_to_sign;
-    const signature = req.rpc_params.signature;
-
-    if (_.isUndefined(string_to_sign) || _.isUndefined(signature)) {
-        throw new RpcError('UNAUTHORIZED', 'signature error');
-    }
-
-    const account = system_store.get_account_by_access_key(access_key);
-
-    if (!account || account.deleted) {
-        throw new RpcError('UNAUTHORIZED', 'account not found');
-    }
-
-    const key_pair = account.access_keys.find(key =>
-        key.access_key.unwrap() === access_key.unwrap()
-    );
-
-    const secret = key_pair.secret_key.unwrap();
-    const signature_test = signature_utils.get_signature_from_auth_token({ string_to_sign: string_to_sign }, secret);
-    if (signature_test !== signature) {
-        throw new RpcError('UNAUTHORIZED', 'signature error');
-    }
-
-
-    dbg.log0('create_access_key_auth:',
-        'account.name', account.email,
-        'access_key', access_key,
-        'string_to_sign', string_to_sign,
-        'signature', signature);
-
-    const role = _.find(system_store.data.roles, function(r) {
-        return r.account._id.toString() === account._id.toString();
-    });
-
-    if (!role || role.deleted) {
-        throw new RpcError('UNAUTHORIZED', 'role not found');
-    }
-
-    const system = role.system;
-
-    if (!system) {
-        throw new RpcError('UNAUTHORIZED', 'system not found');
-    }
-
-    let auth_extra;
-    if (req.rpc_params.extra) {
-        auth_extra = req.rpc_params.extra;
-        auth_extra.signature = req.rpc_params.signature;
-        auth_extra.string_to_sign = req.rpc_params.string_to_sign;
-    } else {
-        auth_extra = {
-            signature: req.rpc_params.signature,
-            string_to_sign: req.rpc_params.string_to_sign
-        };
-    }
-
-    const token = make_auth_token({
-        system_id: system._id,
-        account_id: account._id,
-        role: 'admin',
-        s3_auth: auth_extra,
-    });
-    dbg.log0('ACCESS TOKEN:', token);
-    return {
-        token: token
-    };
-}
-
-
-
-/**
- *
  * READ_AUTH
  *
  */
@@ -768,7 +671,6 @@ function make_auth_token(options) {
 // EXPORTS
 exports.read_auth = read_auth;
 exports.create_k8s_auth = create_k8s_auth;
-exports.create_access_key_auth = create_access_key_auth;
 // authorize is exported to be used as an express middleware
 // it reads and prepares the authorized info on the request (req.auth).
 exports.authorize = authorize;

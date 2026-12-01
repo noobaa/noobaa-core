@@ -43,8 +43,7 @@ RPCShell.prototype.init = function() {
     const ignore_keys = [
         'options',
         'common',
-        'create_auth_token',
-        'create_access_key_auth'
+        'create_auth_token'
     ];
 
     return P.fcall(function() {

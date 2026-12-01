@@ -12,10 +12,8 @@ const util = require('util');
 const repl = require('repl');
 const crypto = require('crypto');
 const argv = require('minimist')(process.argv);
-const S3Auth = require('aws-sdk/lib/signers/s3');
 
 const P = require('../util/promise');
-const api = require('../api');
 const dbg = require('../util/debug_module')(__filename);
 const Agent = require('./agent');
 const fs_utils = require('../util/fs_utils');
@@ -31,8 +29,6 @@ if (process.env.NOOBAA_LOG_LEVEL) {
     dbg_conf.core.map(module => dbg.set_module_level(dbg_conf.level, module));
 }
 
-const CREATE_TOKEN_RESPONSE_TIMEOUT = 30 * 1000; // 30s timeout for master to respond to HB
-const CREATE_TOKEN_RETRY_INTERVAL = 10 * 1000;
 const DETECT_NEW_DRIVES_INTERVAL = 60 * 1000;
 
 const hosts = {};
@@ -50,9 +46,6 @@ const hosts = {};
 class AgentCLI {
     constructor(params) {
         this.params = params;
-        const rpc = api.new_rpc();
-        this.client = rpc.new_client();
-        this.s3 = new S3Auth();
         this.agents = {};
         this.params.hostname = this.params.test_hostname || os.hostname();
         const agent_conf_name = this.params.test_hostname ? 'agent_conf_' + this.params.test_hostname + '.json' : 'agent_conf.json';
@@ -110,9 +103,6 @@ class AgentCLI {
                     bucket: 'first.bucket',
                     routing_hint: 'EXTERNAL'
                 });
-                if (self.params.address) {
-                    self.client.options.address = self.params.address;
-                }
                 if (!self.params.host_id) {
                     self.params.host_id = crypto.randomUUID();
                     return self.agent_conf.update({
@@ -385,37 +375,10 @@ class AgentCLI {
             dbg.log0('create new node for node name', node_name, ' path:', node_path, ' token path:', token_path);
             return fs_utils.file_must_not_exist(token_path)
                 .then(function() {
-                    if (self.params.create_node_token) return;
-                    // authenticate and create a token for new nodes
-                    const basic_auth_params = _.pick(self.params, 'system', 'role');
-                    if (_.isEmpty(basic_auth_params)) {
-                        throw new Error("No credentials");
-                    } else {
-                        const secret_key = self.params.secret_key;
-                        const auth_params_str = JSON.stringify(basic_auth_params);
-                        const signature = self.s3.sign(secret_key, auth_params_str);
-                        const auth_params = {
-                            access_key: self.params.access_key,
-                            string_to_sign: auth_params_str,
-                            signature: signature,
-                        };
-                        dbg.log0('create_access_key_auth', auth_params);
-                        return self.create_auth_token(auth_params);
+                    if (!self.params.create_node_token) {
+                        throw new Error('missing create_node_token');
                     }
-                })
-                .then(function(res) {
-                    if (res) {
-                        dbg.log0('result create:', res, 'node path:', node_path);
-                        self.params.create_node_token = res.token;
-                        // replace access_key\secret_key with create_node_token in agent_conf
-                        return self.agent_conf.update({
-                            access_key: undefined,
-                            secret_key: undefined,
-                            create_node_token: self.params.create_node_token
-                        });
-                    } else {
-                        dbg.log0('has token', self.params.create_node_token);
-                    }
+                    dbg.log0('has token', self.params.create_node_token);
                 })
                 .then(() => fs_utils.create_path(node_path, fs_utils.PRIVATE_DIR_PERMISSIONS))
                 .then(function() {
@@ -622,20 +585,6 @@ class AgentCLI {
             dbg.log0(helper);
         } else {
             dbg.log0('help not found for function', func_name);
-        }
-    }
-
-    async create_auth_token(auth_params) {
-        for (;;) {
-            try {
-                const res = await P.timeout(CREATE_TOKEN_RESPONSE_TIMEOUT,
-                    this.client.create_access_key_auth(auth_params)
-                );
-                return res;
-            } catch (err) {
-                dbg.error('create_auth_token failed', err);
-                await P.delay(CREATE_TOKEN_RETRY_INTERVAL);
-            }
         }
     }
 

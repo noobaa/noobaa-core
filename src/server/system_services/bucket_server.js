@@ -1042,6 +1042,29 @@ function _validate_not_namespace_bucket(bucket) {
     }
 }
 
+/**
+ * Builds the config used to construct the new Quota from the requested quota_config
+ * and the previously stored quota.
+ * - { mode: 'async' } keeps the stored size and quantity.
+ * - { mode: 'strict' } alone is suspended strict (no size and no quantity).
+ * - Any other update uses the requested values, with the previous mode as default.
+ * @param {Quota} prev_quota
+ * @param {Record<string, any>} quota_config - non null quota config from the update request
+ * @returns {Record<string, any>}
+ */
+function _resolve_quota_input(prev_quota, quota_config) {
+    const mode = _.isUndefined(quota_config.mode) ? prev_quota.mode : quota_config.mode;
+    const is_mode_only_update = !_.isUndefined(quota_config.mode) &&
+        !quota_config.size && !quota_config.quantity;
+    if (is_mode_only_update && mode === 'strict') {
+        return { mode: 'strict' };
+    }
+    if (is_mode_only_update) {
+        return { ...prev_quota.get_config(), mode };
+    }
+    return { ...quota_config, mode };
+}
+
 async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket_update, changes) {
     const quota_event = {
         event: 'bucket.quota',
@@ -1051,13 +1074,15 @@ async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket
         bucket: bucket._id,
     };
 
+    if (_.isNull(quota_config)) {
+        single_bucket_update.$unset = { quota: 1 };
+        quota_event.desc = `Bucket quota was removed from ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
+        changes.events.push(quota_event);
+        return;
+    }
+
     const prev_quota = new Quota(bucket.quota);
-    const mode = quota_config && !_.isUndefined(quota_config.mode) ? quota_config.mode : prev_quota.mode;
-    // When only the mode is provided, keep the previously configured size and quantity
-    const is_mode_only_update = quota_config && !_.isUndefined(quota_config.mode) &&
-        !quota_config.size && !quota_config.quantity;
-    const base_config = is_mode_only_update ? prev_quota.get_config() : quota_config;
-    const quota = new Quota({ ...base_config, mode });
+    const quota = new Quota(_resolve_quota_input(prev_quota, quota_config));
     if (quota.is_empty_quota()) {
         single_bucket_update.$unset = { quota: 1 };
         quota_event.desc = `Bucket quota was removed from ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
@@ -1067,9 +1092,10 @@ async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket
             if (bucket.namespace) {
                 throw new RpcError('BAD_REQUEST', 'Strict quota is not supported on namespace buckets');
             }
+            // Entering strict from async or no quota requires an empty bucket,
+            // including suspended strict. Enabled strict to suspended, and
+            // resuming with size and quantity, keep the counter as it is.
             if (!prev_quota.is_strict()) {
-                // First time enabling strict: require an empty bucket so we start the
-                // live counter at 0 and skip a full size aggregation.
                 const has_objects = await MDStore.instance().has_any_objects_for_bucket(bucket._id);
                 if (has_objects) {
                     throw new RpcError('INVALID_BUCKET_STATE',
@@ -1082,7 +1108,10 @@ async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket
         //Make event description
         const quota_size_raw_value = quota.get_quota_by_size();
         const quota_quantity_raw_data = quota.get_quota_by_quantity();
-        const mode_desc = quota.is_strict() ? ' (strict)' : '';
+        let mode_desc = '';
+        if (quota.is_strict()) {
+            mode_desc = quota.is_strict_enabled() ? ' (strict)' : ' (strict suspended)';
+        }
         quota_event.desc = `Quota of ${quota_size_raw_value > 0 ? size_utils.human_size(quota_size_raw_value) : 'unlimited'} size
         and ${quota_quantity_raw_data > 0 ? size_utils.human_size(quota_quantity_raw_data) : 'unlimited'} quantity ${mode_desc}
         was set on ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;

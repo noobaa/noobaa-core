@@ -183,6 +183,7 @@ DECLARE
     fn text := regexp_replace(objectmds_table, '^objectmds', 'objectmds_quota_usage_fn');
 BEGIN
     SET LOCAL lock_timeout = '2s';
+    RAISE LOG 'install_objectmds_quota_trigger: installing quota triggers on % using %', objectmds_table, fn;
 
     IF NOT EXISTS (
         SELECT 1

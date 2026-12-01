@@ -12,10 +12,12 @@
 -- Completing the object clears upload_started and sets multipart_upload.
 -- The part rows are left in place, so the bytes stay in quotausages.
 -- Unused parts are soft-deleted at completion and release their size.
--- Aborting an in-progress upload soft-deletes the part rows later, and that
--- update releases those bytes. Deleting a completed multipart object releases
--- data.size from the objectmds trigger; part deletes after that do not
--- release the same bytes again.
+-- Aborting an in-progress upload soft-deletes these rows in that same
+-- transaction, while the parent still has upload_started, and this trigger
+-- releases those bytes. The recliner skips rows that are already deleted,
+-- so it does not release them again. Deleting a completed multipart object
+-- releases data.size from the objectmds trigger; part deletes after that do
+-- not release the same bytes again.
 -- Soft delete is an UPDATE that sets data.deleted, not a SQL DELETE.
 --
 -- The trigger function is created by install_quota_functions, with the sibling
@@ -61,7 +63,7 @@ BEGIN
     END IF;
 
     SET LOCAL lock_timeout = '2s';
-
+    RAISE LOG 'install_objectmultiparts_quota_trigger: installing quota triggers on % using %', objectmultiparts_table, fn;
     IF NOT EXISTS (
         SELECT 1
         FROM pg_trigger

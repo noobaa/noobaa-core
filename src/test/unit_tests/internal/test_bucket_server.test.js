@@ -380,7 +380,8 @@ describe('update_bucket quota mode', () => {
             size: { value: 20, unit: 'G' },
             mode: 'strict',
         });
-        expect(server_rpc.client.object.create_quota_trigger).toHaveBeenCalledTimes(1);
+        // The trigger is installed when the bucket enters strict mode.
+        expect(server_rpc.client.object.create_quota_trigger).not.toHaveBeenCalled();
     });
 
     it('changes mode to async when mode is explicitly set to async on strict quota bucket', async () => {
@@ -512,7 +513,7 @@ describe('update_bucket quota mode', () => {
             size: { value: 30, unit: 'G' },
             mode: 'strict',
         });
-        expect(server_rpc.client.object.create_quota_trigger).toHaveBeenCalledTimes(1);
+        expect(server_rpc.client.object.create_quota_trigger).not.toHaveBeenCalled();
     });
 
     it('sets strict quota with quantity limit', async () => {
@@ -561,5 +562,106 @@ describe('update_bucket quota mode', () => {
             message: 'quota config values must be positive',
         });
         expect(system_store.make_changes).not.toHaveBeenCalled();
+    });
+
+    const strict_with_limits = {
+        size: { value: 10, unit: 'G' },
+        quantity: { value: 1000 },
+        mode: 'strict',
+    };
+
+    it('sets suspended strict quota on an empty bucket when only mode strict is sent', async () => {
+        mock_has_any_objects_for_bucket.mockResolvedValue(false);
+        server_rpc.client.object.delete_quota_usage.mockClear();
+        const cases = [
+            undefined,
+            { size: { value: 10, unit: 'G' }, quantity: { value: 1000 } },
+        ];
+        for (const existing_quota of cases) {
+            system_store.make_changes.mockClear();
+            mock_has_any_objects_for_bucket.mockClear();
+            const req = make_req(existing_quota, { mode: 'strict' });
+
+            await bucket_server.update_bucket(req);
+
+            expect(mock_has_any_objects_for_bucket).toHaveBeenCalledWith(bucket_id);
+            const changes = system_store.make_changes.mock.calls[0][0];
+            expect(changes.update.buckets[0].quota).toEqual({ mode: 'strict' });
+        }
+        expect(server_rpc.client.object.delete_quota_usage).not.toHaveBeenCalled();
+    });
+
+    it('suspends enabled strict quota when the bucket is not empty', async () => {
+        mock_has_any_objects_for_bucket.mockResolvedValue(true);
+        server_rpc.client.object.delete_quota_usage.mockClear();
+        const cases = [
+            { size: { value: 10, unit: 'G' }, mode: 'strict' },
+            { quantity: { value: 1000 }, mode: 'strict' },
+            strict_with_limits,
+        ];
+        for (const existing_quota of cases) {
+            system_store.make_changes.mockClear();
+            mock_has_any_objects_for_bucket.mockClear();
+            const req = make_req(existing_quota, { mode: 'strict' });
+
+            await bucket_server.update_bucket(req);
+
+            expect(mock_has_any_objects_for_bucket).not.toHaveBeenCalled();
+            const changes = system_store.make_changes.mock.calls[0][0];
+            expect(changes.update.buckets[0].quota).toEqual({ mode: 'strict' });
+        }
+        expect(server_rpc.client.object.delete_quota_usage).not.toHaveBeenCalled();
+    });
+
+    it('rejects mode-only strict when the bucket is not empty and strict is not already enabled', async () => {
+        mock_has_any_objects_for_bucket.mockResolvedValue(true);
+        const cases = [
+            undefined,
+            { size: { value: 10, unit: 'G' }, quantity: { value: 1000 } },
+        ];
+        for (const existing_quota of cases) {
+            system_store.make_changes.mockClear();
+            const req = make_req(existing_quota, { mode: 'strict' });
+            await expect(bucket_server.update_bucket(req)).rejects.toMatchObject({
+                rpc_code: 'INVALID_BUCKET_STATE',
+                message: 'Strict quota can only be set on an empty bucket',
+            });
+        }
+        expect(system_store.make_changes).not.toHaveBeenCalled();
+    });
+
+    it('resumes strict enforcement when size and quantity are set again', async () => {
+        const existing_quota = {
+            mode: 'strict',
+        };
+        const update_quota = {
+            size: { value: 20, unit: 'G' },
+            quantity: { value: 50 },
+            mode: 'strict',
+        };
+        const req = make_req(existing_quota, update_quota);
+
+        await bucket_server.update_bucket(req);
+
+        expect(mock_has_any_objects_for_bucket).not.toHaveBeenCalled();
+        const changes = system_store.make_changes.mock.calls[0][0];
+        expect(changes.update.buckets[0].quota).toEqual({
+            size: { value: 20, unit: 'G' },
+            quantity: { value: 50 },
+            mode: 'strict',
+        });
+    });
+
+    it('keeps size and quantity when only mode async is sent', async () => {
+        const req = make_req(strict_with_limits, { mode: 'async' });
+
+        await bucket_server.update_bucket(req);
+
+        const changes = system_store.make_changes.mock.calls[0][0];
+        expect(changes.update.buckets[0].quota).toEqual({
+            size: { value: 10, unit: 'G' },
+            quantity: { value: 1000 },
+        });
+        expect(server_rpc.client.object.create_quota_trigger).not.toHaveBeenCalled();
     });
 });

@@ -194,22 +194,48 @@ class MDStore {
         );
     }
 
+    /**
+     * Returns true only if every trigger in trigger_names exists on the given table.
+     * @param {any} table PostgresTable
+     * @param {string[]} trigger_names
+     * @returns {Promise<boolean>}
+     */
+    async _quota_triggers_exist(table, trigger_names) {
+        const res = await table.single_query(
+            'SELECT tgname FROM pg_trigger WHERE tgrelid = $1::regclass AND tgname = ANY($2::text[])',
+            [table.name, trigger_names],
+            undefined,
+            true,
+        );
+        return res.rowCount === trigger_names.length;
+    }
+
     async create_quota_trigger() {
         try {
+            const objects_triggers = ['objectmds_quota_ins', 'objectmds_quota_upd', 'objectmds_quota_del'];
+            const multiparts_triggers = ['objectmultiparts_quota_ins', 'objectmultiparts_quota_upd'];
+            const objs_ok = await this._quota_triggers_exist(this._objects, objects_triggers);
+            const mps_ok = await this._quota_triggers_exist(this._multiparts, multiparts_triggers);
+            // Return when both objectmds and objectmultiparts triggers already exist.
+            if (objs_ok && mps_ok) return;
             // The functions must exist before CREATE TRIGGER references them.
             await this._install_quota_functions();
-            await this._objects.single_query(
-                'SELECT install_objectmds_quota_trigger($1)',
-                [this._objects.name],
-                undefined,
-                true,
-            );
-            await this._multiparts.single_query(
-                'SELECT install_objectmultiparts_quota_trigger($1)',
-                [this._multiparts.name],
-                undefined,
-                true,
-            );
+            if (!objs_ok) {
+                await this._objects.single_query(
+                    'SELECT install_objectmds_quota_trigger($1)',
+                    [this._objects.name],
+                    undefined,
+                    true,
+                );
+            }
+            if (!mps_ok) {
+                await this._multiparts.single_query(
+                    'SELECT install_objectmultiparts_quota_trigger($1)',
+                    [this._multiparts.name],
+                    undefined,
+                    true,
+                );
+            }
         } catch (err) {
             dbg.error('create_quota_trigger failed', err);
             throw err;
@@ -2261,6 +2287,34 @@ class MDStore {
                 deleted: new Date(),
             },
         });
+    }
+
+    /**
+     * Soft-delete an upload and its live multipart rows in one transaction.
+     * Abort uses this when the upload is tagged for strict quota, so part bytes
+     * are released before the reclaimer runs.
+     * @param {nb.ID} object_id
+     * @returns {Promise<void>}
+     */
+    async delete_object_and_multiparts_by_id(object_id) {
+        if (!object_id) return;
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        bulk.findAndUpdateOne(this._objects, {_id: object_id, deleted: null}, { $set: { deleted: new Date()}});
+        const obj_lit = escapeLiteral(String(object_id));
+        const deleted_lit = escapeLiteral(JSON.stringify({ deleted: new Date().toISOString() }));
+        // Soft-delete every live multipart of this upload. The quota trigger runs per row.
+        bulk.add_query(
+            `UPDATE ${this._multiparts.name} SET data = data || ${deleted_lit}::jsonb` +
+            ` WHERE data->>'obj' = ${obj_lit}` +
+            ` AND data ? 'obj'` +
+            ` AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)`
+        );
+        const res = await bulk.execute();
+        if (!res.ok) {
+            dbg.error('delete_object_and_multiparts_by_id: partial bulk update',
+                _.clone(res), object_id);
+            throw res.err || new Error('delete_object_and_multiparts_by_id: partial bulk update');
+        }
     }
 
     get_dedup_index_size() {

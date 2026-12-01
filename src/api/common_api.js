@@ -1687,6 +1687,9 @@ module.exports = {
                 },
                 // 'async' (default, omitted): md_aggregator based enforcement.
                 // 'strict': synchronous per-request reservation; opt-in, empty bucket only.
+                // 'strict' with no size and no quantity is suspended enforcement.
+                //  From enabled strict, the bucket may already have objects. Writes are still
+                //  counted until size and quantity are set again.
                 mode: {
                     type: 'string',
                     enum: ['async', 'strict']

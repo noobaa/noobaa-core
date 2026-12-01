@@ -1042,6 +1042,29 @@ function _validate_not_namespace_bucket(bucket) {
     }
 }
 
+/**
+ * Builds the config used to construct the new Quota from the requested quota_config
+ * and the previously stored quota.
+ * - { mode: 'async' } keeps the stored size and quantity.
+ * - { mode: 'strict' } alone is suspended strict (no size and no quantity).
+ * - Any other update uses the requested values, with the previous mode as default.
+ * @param {Quota} prev_quota
+ * @param {Record<string, any>} quota_config - non null quota config from the update request
+ * @returns {Record<string, any>}
+ */
+function _resolve_quota_input(prev_quota, quota_config) {
+    const mode = _.isUndefined(quota_config.mode) ? prev_quota.mode : quota_config.mode;
+    const is_mode_only_update = !_.isUndefined(quota_config.mode) &&
+        !quota_config.size && !quota_config.quantity;
+    if (is_mode_only_update && mode === 'strict') {
+        return { mode: 'strict' };
+    }
+    if (is_mode_only_update) {
+        return { ...prev_quota.get_config(), mode };
+    }
+    return { ...quota_config, mode };
+}
+
 async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket_update, changes) {
     const quota_event = {
         event: 'bucket.quota',
@@ -1051,13 +1074,15 @@ async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket
         bucket: bucket._id,
     };
 
+    if (_.isNull(quota_config)) {
+        single_bucket_update.$unset = { quota: 1 };
+        quota_event.desc = `Bucket quota was removed from ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
+        changes.events.push(quota_event);
+        return;
+    }
+
     const prev_quota = new Quota(bucket.quota);
-    const mode = quota_config && !_.isUndefined(quota_config.mode) ? quota_config.mode : prev_quota.mode;
-    // When only the mode is provided, keep the previously configured size and quantity
-    const is_mode_only_update = quota_config && !_.isUndefined(quota_config.mode) &&
-        !quota_config.size && !quota_config.quantity;
-    const base_config = is_mode_only_update ? prev_quota.get_config() : quota_config;
-    const quota = new Quota({ ...base_config, mode });
+    const quota = new Quota(_resolve_quota_input(prev_quota, quota_config));
     if (quota.is_empty_quota()) {
         single_bucket_update.$unset = { quota: 1 };
         quota_event.desc = `Bucket quota was removed from ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
@@ -1067,22 +1092,27 @@ async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket
             if (bucket.namespace) {
                 throw new RpcError('BAD_REQUEST', 'Strict quota is not supported on namespace buckets');
             }
+            // Entering strict from async or no quota requires an empty bucket,
+            // including suspended strict. Enabled strict to suspended, and
+            // resuming with size and quantity, keep the counter as it is.
             if (!prev_quota.is_strict()) {
-                // First time enabling strict: require an empty bucket so we start the
-                // live counter at 0 and skip a full size aggregation.
                 const has_objects = await MDStore.instance().has_any_objects_for_bucket(bucket._id);
                 if (has_objects) {
                     throw new RpcError('INVALID_BUCKET_STATE',
                         'Strict quota can only be set on an empty bucket');
                 }
             }
+            if (quota.is_strict() && !prev_quota.is_strict()) changes.enable_strict = true;
         }
         quota.add_quota_alerts(system_store.data.systems[0]._id, bucket, changes.alerts);
 
         //Make event description
         const quota_size_raw_value = quota.get_quota_by_size();
         const quota_quantity_raw_data = quota.get_quota_by_quantity();
-        const mode_desc = quota.is_strict() ? ' (strict)' : '';
+        let mode_desc = '';
+        if (quota.is_strict()) {
+            mode_desc = quota.is_strict_enabled() ? ' (strict)' : ' (strict suspended)';
+        }
         quota_event.desc = `Quota of ${quota_size_raw_value > 0 ? size_utils.human_size(quota_size_raw_value) : 'unlimited'} size
         and ${quota_quantity_raw_data > 0 ? size_utils.human_size(quota_quantity_raw_data) : 'unlimited'} quantity ${mode_desc}
         was set on ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
@@ -1147,20 +1177,22 @@ async function update_buckets(req) {
     };
     let update_events = [];
     let update_alerts = [];
+    let enable_strict = false;
     dbg.log0(`update buckets: updating with params:`, req.rpc_params);
     for (const update_request of req.rpc_params) {
         const bucket = find_bucket(req, update_request.name);
         const tiering_policy = update_request.tiering &&
             resolve_tiering_policy(req, update_request.tiering);
-        const { updates, inserts, events, alerts } = await get_bucket_changes(
+        const bucket_changes = await get_bucket_changes(
             req, update_request, bucket, tiering_policy);
+        const { updates, inserts, events, alerts } = bucket_changes;
+        enable_strict = enable_strict || Boolean(bucket_changes.enable_strict);
         _.mergeWith(insert_changes, inserts, (existing_inserts, new_inserts) => (existing_inserts || []).concat(new_inserts));
         _.mergeWith(update_changes, updates, (existing_inserts, new_inserts) => (existing_inserts || []).concat(new_inserts));
         update_events = update_events.concat(events);
         update_alerts = update_alerts.concat(alerts);
     }
-
-    await create_bucket_quota_trigger(req.system._id, update_changes.buckets);
+    if (enable_strict) await create_bucket_quota_trigger(req.system._id);
     await system_store.make_changes({
         insert: insert_changes,
         update: update_changes
@@ -1202,21 +1234,15 @@ async function create_quota_trigger_once(system_id) {
 /**
  * Create quota trigger if the bucket update command enable strict mode for bucket
  * @param {string} system_id - system id
- * @param {Object[]} buckets - the existing bucket document from system_store
  */
 
-async function create_bucket_quota_trigger(system_id, buckets) {
-    for (const bucket of buckets) {
-        if (bucket.quota && bucket.quota.mode === 'strict') {
-            const start_time = Date.now();
-            dbg.log0(`update_buckets: create_quota_trigger called started at ${start_time} for bucket id ${bucket._id}`);
-            await create_quota_trigger_once(system_id);
-            const end_time = Date.now();
-            const took_ms = end_time - start_time;
-            dbg.log0(`update_buckets: create_quota_trigger called ended at ${end_time} 
-                for bucket id ${bucket._id}, took ${took_ms} ms`);
-        }
-    }
+async function create_bucket_quota_trigger(system_id) {
+    const start_time = Date.now();
+    dbg.log0(`update_buckets: create_quota_trigger called started at ${start_time}.`);
+    await create_quota_trigger_once(system_id);
+    const end_time = Date.now();
+    const took_ms = end_time - start_time;
+    dbg.log0(`update_buckets: create_quota_trigger called ended at ${end_time}, took ${took_ms} ms`);
 }
 
 // Same idea as can_delete_bucket: return an RPC code when wipe must be refused.

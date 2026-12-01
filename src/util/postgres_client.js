@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 2300]*/
+/*eslint max-lines: ["error", 2400]*/
 /*eslint no-use-before-define: ["error", { "classes": false }]*/
 'use strict';
 

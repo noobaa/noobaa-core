@@ -73,7 +73,12 @@ class Semaphore {
                 warning_timer = setTimeout(() => dbg.error(warning_err.stack), this._warning_timeout).unref();
             }
             // May lead to unaccounted work in the background on timeout
-            return this._work_timeout ? Promise.race([func(), this._work_cap()]) : await func();
+            // NOTE: the await is required and must not be dropped as redundant - `return promise`
+            // inside try/finally runs the finally, and therefore release(), immediately when the
+            // return statement executes, before the work settles. Without it the semaphore is
+            // released as the work starts rather than when it ends, so mutual exclusion is lost
+            // entirely whenever work_timeout is set.
+            return this._work_timeout ? await Promise.race([func(), this._work_cap()]) : await func();
         } finally {
             if (warning_timer) clearTimeout(warning_timer);
             // Release should be called only when the wait was successful
@@ -101,7 +106,8 @@ class Semaphore {
                 warning_timer = setTimeout(() => dbg.error(warning_err.stack), this._warning_timeout).unref();
             }
             // May lead to unaccounted work in the background on timeout
-            return this._work_timeout ? Promise.race([func(), this._work_cap()]) : await func();
+            // NOTE: see the note about the required await in surround() above.
+            return this._work_timeout ? await Promise.race([func(), this._work_cap()]) : await func();
         } finally {
             if (warning_timer) clearTimeout(warning_timer);
             // Release should be called only when the wait was successful

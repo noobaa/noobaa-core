@@ -381,6 +381,8 @@ class SystemStore extends EventEmitter {
         this.source = this.source.toUpperCase();
         dbg.log0("system store source is", this.source);
         this._load_serial = new semaphore.Semaphore(1, { warning_timeout: this.START_REFRESH_THRESHOLD });
+        // the single in-flight background load started by refresh(), see _start_background_load()
+        this._background_load = undefined;
         if (options.skip_define_for_tests !== true) {
             for (const col of COLLECTIONS) {
                 db_client.instance().define_collection(col);
@@ -438,12 +440,43 @@ class SystemStore extends EventEmitter {
             return this.data;
         } else if (since_load < this.FORCE_REFRESH_THRESHOLD) {
             dbg.warn(`system_store.refresh: system_store.data.time > START_REFRESH_THRESHOLD, since_load = ${since_load}, START_REFRESH_THRESHOLD = ${this.START_REFRESH_THRESHOLD}`);
-            this.load().catch(_.noop);
+            this._start_background_load();
             return this.data;
         } else {
             dbg.warn(`system_store.refresh: system_store.data.time > FORCE_REFRESH_THRESHOLD, since_load = ${since_load}, FORCE_REFRESH_THRESHOLD = ${this.FORCE_REFRESH_THRESHOLD}`);
             return this.load();
         }
+    }
+
+    /**
+     * Start a background load, reusing the one already in flight if there is one.
+     *
+     * refresh() runs as RPC middleware on every request, so without this guard the
+     * START_REFRESH_THRESHOLD tier starts a brand new load on every request and each one queues on
+     * _load_serial behind the first - 1,391 of them in a single incident before the data aged past
+     * FORCE_REFRESH_THRESHOLD.
+     *
+     * NOTE this bounds the START_REFRESH_THRESHOLD tier only. Past FORCE_REFRESH_THRESHOLD
+     * refresh() calls load() directly, because it must block on a real load rather than serve
+     * stale data, and those calls still queue on _load_serial.
+     *
+     * The latch is cleared in finally and not then, so that a load which rejects still allows the
+     * next attempt to start.
+     * @returns {Promise<void>}
+     */
+    _start_background_load() {
+        if (!this._background_load) {
+            // call load() synchronously, as the previous `this.load().catch(_.noop)` did - deferring
+            // it would let several refresh() calls slip past the latch before the first one is set
+            this._background_load = this.load()
+                .catch(err => {
+                    dbg.warn('system_store._start_background_load: background load failed', err);
+                })
+                .finally(() => {
+                    this._background_load = undefined;
+                });
+        }
+        return this._background_load;
     }
 
     async load(since, load_source) {

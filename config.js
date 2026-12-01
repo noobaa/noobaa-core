@@ -326,6 +326,14 @@ config.REPLICATION_EXECUTOR_WEIGHT = 100;
 config.POSTGRES_DEFAULT_MAX_CLIENTS = 10;
 config.POSTGRES_MD_MAX_CLIENTS = (process.env.LOCAL_MD_SERVER === 'true') ? 70 : 10;
 config.POSTGRES_CONNECTION_TIMEOUT_MS = 10 * 1000;
+// Idle time before the first TCP keepalive probe on a pooled connection. Keepalive is the only
+// way to notice a peer that vanished while we are waiting to read a query result - there is no
+// unacknowledged data for the kernel to retransmit, so no TCP timer expires on its own.
+// Node's setKeepAlive goes through uv_tcp_keepalive, which hardcodes TCP_KEEPINTVL=1s and
+// TCP_KEEPCNT=10 rather than using net.ipv4.tcp_keepalive_intvl/_probes, so a dead peer is
+// detected about 10s after this idle delay - ~40s in total at the current value.
+// 0 does not disable it, it means "leave TCP_KEEPIDLE at the OS default" (typically 2h).
+config.POSTGRES_TCP_KEEPALIVE_DELAY_MS = 30 * 1000;
 // Bounds waits for MultiTableBulkOp advisory locks (e.g. system_store.make_changes)
 config.POSTGRES_LOCK_TIMEOUT_MS = 10 * 1000;
 

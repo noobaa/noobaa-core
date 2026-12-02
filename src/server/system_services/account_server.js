@@ -37,9 +37,12 @@ const check_connection_timeout = 15 * 1000;
 const check_new_azure_connection_timeout = 20 * 1000;
 
 /**
- *
- * CREATE_ACCOUNT
- *
+ * Creates an account.
+ * new_system_parameters is internal only. It is set only by system_server._create_owner_account
+ * when the first owner account is created for a system that was just written.
+ * It is not part of the public account_api schema.
+ * @param {Object} req
+ * @returns {Promise<{token: string, access_keys: Array}>}
  */
 async function create_account(req) {
     const account = {
@@ -58,7 +61,11 @@ async function create_account(req) {
 
     const { roles: account_roles = ['admin'] } = req.rpc_params;
 
-    validate_create_account_permissions(req);
+    // Owner creation during create_system sets new_system_parameters in process.
+    // That path is not an RPC call, so there is no caller account to authorize.
+    if (!req.rpc_params.new_system_parameters) {
+        validate_create_account_permissions(req);
+    }
     validate_create_account_params(req);
 
     if (account.name.unwrap() === 'demo' && account.email.unwrap() === 'demo@noobaa.com') {
@@ -1326,12 +1333,14 @@ function is_support_or_admin_or_me(system, account, target_account) {
         );
 }
 
+/**
+ * Rejects account creation unless the caller is support, has login, or is admin or operator.
+ * @param {Object} req
+ */
 function validate_create_account_permissions(req) {
     const account = req.account;
-    //For new system creation, nothing to be checked
-    if (req.rpc_params.new_system_parameters) return;
 
-    //Only allow support, admin/operator roles and UI login enabled accounts to create new accounts
+    // Only allow support, admin/operator roles and UI login enabled accounts to create new accounts
     if (!account.is_support &&
         !account.has_login &&
         !(account.roles_by_system[req.system._id].some(
@@ -1341,6 +1350,12 @@ function validate_create_account_permissions(req) {
     }
 }
 
+/**
+ * Checks name, email, and default resource before an account is created.
+ * new_system_parameters, when present, is the internal owner-creation path and skips
+ * lookups against a system that is not loaded yet.
+ * @param {Object} req
+ */
 function validate_create_account_params(req) {
     // find none-internal pools
     const has_non_internal_resources = (req.system && req.system.pools_by_name) ?

@@ -2,6 +2,7 @@
 'use strict';
 
 const _ = require('lodash');
+const http = require('http');
 const https = require('https');
 const tls = require('tls');
 const { once } = require('events');
@@ -44,11 +45,17 @@ const PENDING_SESSION_TIMEOUT_MS = config.RPC_CONNECT_TIMEOUT;
 let global_tcp_permanent_passive;
 
 /**
- * Process-wide shared HTTPS+WSS listen for N2N.
+ * The HTTP(S) server under the shared N2N WebSocket listen.
+ * https.Server when N2N runs over TLS, http.Server when config.N2N_TLS_DISABLED is set.
+ * @typedef {import('http').Server | import('https').Server} N2NListenServer
+ */
+
+/**
+ * Process-wide shared HTTP(S)+WS listen for N2N.
  * Hosted agents in one process all join the same port (avoids EADDRINUSE on AGENT_RPC_PORT).
  * @type {{
  *   port: number,
- *   https_server: import('https').Server | null,
+ *   listen_server: N2NListenServer | null,
  *   ws_server: * | null,
  *   agents: Set<RpcN2NAgent>,
  *   listen_promise: Promise<number>,
@@ -111,7 +118,8 @@ class RpcN2NAgent extends EventEmitter {
             },
             tcp_transient_passive: false,
             tcp_simultaneous_open: false,
-            tcp_tls: true,
+            // Legacy ICE peers independently decide whether to upgrade their TCP sockets.
+            tcp_tls: !(config.ROLLBACK_N2N_TO_ICE && config.N2N_TLS_DISABLED),
 
             // udp options (used by ICE when ENABLE_N2N_UDP, ignored by WSS)
             udp_port: true,
@@ -158,7 +166,8 @@ class RpcN2NAgent extends EventEmitter {
             })
         };
 
-        dbg.log0('N2N AGENT ROLLBACK_N2N_TO_ICE', config.ROLLBACK_N2N_TO_ICE);
+        dbg.log0('N2N AGENT ROLLBACK_N2N_TO_ICE', config.ROLLBACK_N2N_TO_ICE,
+            'N2N_TLS_DISABLED', config.N2N_TLS_DISABLED);
     }
 
     /**
@@ -201,6 +210,12 @@ class RpcN2NAgent extends EventEmitter {
      */
     update_n2n_config(n2n_config) {
         dbg.log0('UPDATE N2N CONFIG', n2n_config);
+        if (config.ROLLBACK_N2N_TO_ICE && config.N2N_TLS_DISABLED && _.get(n2n_config, 'tcp_tls') === true) {
+            // An older core can push its persisted tcp_tls=true with otherwise unchanged settings.
+            n2n_config = _.omit(n2n_config, ['tcp_tls', 'wss_port']);
+            const current = _.pick(this.get_plain_n2n_config(), Object.keys(n2n_config));
+            if (_.isEqual(n2n_config, current)) return;
+        }
         _.each(n2n_config, (val, key) => {
             if (key === 'wss_port') return;
             if (config.ROLLBACK_N2N_TO_ICE && key === 'tcp_permanent_passive') {
@@ -248,7 +263,7 @@ class RpcN2NAgent extends EventEmitter {
     }
 
     /**
-     * Join the process-wide shared HTTPS+WSS listen on port.
+     * Join the process-wide shared HTTP(S)+WS listen on port.
      * First joiner creates the listen (with EADDRINUSE fallback in the PV-pool range).
      * Later joiners only add themselves so inbound dials can be matched by session_id.
      * Used by Agent for n2n:// so multiple hosted agents share one listen port.
@@ -307,7 +322,7 @@ class RpcN2NAgent extends EventEmitter {
         const listen = make_shared_wss_listen_control();
         shared_wss = {
             port: port_num,
-            https_server: null,
+            listen_server: null,
             ws_server: null,
             agents: new Set([this]),
             listen_promise: listen.promise,
@@ -371,8 +386,8 @@ class RpcN2NAgent extends EventEmitter {
         dbg.log0('N2N WSS LEFT SHARED listen on port', shared_wss.port, 'agents', shared_wss.agents.size);
         if (shared_wss.agents.size > 0) return;
 
-        const { https_server, ws_server, port, reject_listen } = shared_wss;
-        const still_binding = !https_server;
+        const { listen_server, ws_server, port, reject_listen } = shared_wss;
+        const still_binding = !listen_server;
         shared_wss = null;
         if (still_binding) {
             // Cancel in-flight bind so listen_promise does not hang
@@ -382,7 +397,7 @@ class RpcN2NAgent extends EventEmitter {
             dbg.log0('N2N WSS SHARED LISTEN CANCELLED on port', port);
             return;
         }
-        force_close_shared_wss_servers(https_server, ws_server);
+        force_close_shared_wss_servers(listen_server, ws_server);
         dbg.log0('N2N WSS SHARED SERVER CLOSED on port', port);
     }
 
@@ -543,19 +558,19 @@ function is_active_shared_wss_listen(listen_promise) {
 /**
  * Close servers from a bind that is no longer the active shared listen
  * @param {{
- *   https_server: import('https').Server,
+ *   listen_server: N2NListenServer,
  *   ws_server: *,
  * }} bound
  */
 function discard_bound_shared_wss(bound) {
-    force_close_shared_wss_servers(bound.https_server, bound.ws_server);
+    force_close_shared_wss_servers(bound.listen_server, bound.ws_server);
 }
 
 /**
  * Install bound servers on shared_wss and resolve joiners.
  * Caller must ensure this listen is still active.
  * @param {{
- *   https_server: import('https').Server,
+ *   listen_server: N2NListenServer,
  *   ws_server: *,
  *   actual_port: number,
  * }} bound
@@ -567,14 +582,15 @@ function activate_shared_wss_listen(bound) {
         discard_bound_shared_wss(bound);
         throw stackless_error('N2N WSS SHARED LISTEN GONE');
     }
-    const { https_server, ws_server, actual_port } = bound;
-    shared_wss.https_server = https_server;
+    const { listen_server, ws_server, actual_port } = bound;
+    shared_wss.listen_server = listen_server;
     shared_wss.ws_server = ws_server;
     shared_wss.port = actual_port;
     for (const agent of shared_wss.agents) {
         agent.n2n_config.wss_port = actual_port;
     }
-    dbg.log0('N2N WSS SHARED SERVER STARTED on port', actual_port);
+    dbg.log0('N2N WSS SHARED SERVER STARTED on port', actual_port,
+        'transport', listen_server instanceof https.Server ? 'wss' : 'ws');
     shared_wss.resolve_listen(actual_port);
     return actual_port;
 }
@@ -616,25 +632,28 @@ function can_join_shared_wss_port(want_port, have_port) {
 }
 
 /**
- * Bind HTTPS+WSS on one port
+ * Bind the shared N2N listen (HTTPS+WSS, or HTTP+WS when N2N_TLS_DISABLED) on one port
  * @param {number} port
  * @param {import('https').ServerOptions} ssl_context
  * @returns {Promise<{
- *   https_server: import('https').Server,
+ *   listen_server: N2NListenServer,
  *   ws_server: *,
  *   actual_port: number,
  * }>}
  */
 async function try_listen_shared_wss(port, ssl_context) {
-    const https_server = https.createServer(ssl_context, (req, res) => {
+    /** @type {import('http').RequestListener} */
+    const reject_http = (req, res) => {
         res.writeHead(400, { Connection: 'close' });
         res.end();
-    });
+    };
+    const listen_server = config.N2N_TLS_DISABLED ?
+        http.createServer(reject_http) : https.createServer(ssl_context, reject_http);
     const ws_server = new WS.Server({
         noServer: true,
         perMessageDeflate: false,
     });
-    https_server.on('upgrade', (req, socket, head) => {
+    listen_server.on('upgrade', (req, socket, head) => {
         // Ignore socket errors during rejection to prevent unhandled error events.
         socket.on('error', _.noop);
         if (!has_pending_shared_wss_session(req)) {
@@ -649,24 +668,24 @@ async function try_listen_shared_wss(port, ssl_context) {
         ws_server.handleUpgrade(req, socket, head, (/** @type {*} */ ws) => ws_server.emit('connection', ws, req));
     });
     ws_server.on('connection', on_shared_wss_connection);
-    register_shared_wss_server_events(https_server, ws_server);
+    register_shared_wss_server_events(listen_server, ws_server);
     try {
-        const actual_port = await listen_https_port(https_server, port);
-        return { https_server, ws_server, actual_port };
+        const actual_port = await listen_on_port(listen_server, port);
+        return { listen_server, ws_server, actual_port };
     } catch (err) {
         close_silent(ws_server);
-        close_silent(https_server);
+        close_silent(listen_server);
         throw err;
     }
 }
 
 /**
- * Bind HTTPS+WSS, trying the next port in AGENT_RPC_PORT_RANGE on EADDRINUSE.
+ * Bind the shared N2N listen, trying the next port in AGENT_RPC_PORT_RANGE on EADDRINUSE.
  * Outside that range (e.g. hosted 60100) or port 0, a single attempt only.
  * @param {number} start_port
  * @param {import('https').ServerOptions} ssl_context
  * @returns {Promise<{
- *   https_server: import('https').Server,
+ *   listen_server: N2NListenServer,
  *   ws_server: *,
  *   actual_port: number,
  * }>}
@@ -696,57 +715,57 @@ async function bind_shared_wss_with_port_fallback(start_port, ssl_context) {
 
 /**
  * Listen on one port and resolve with the bound port number
- * @param {import('https').Server} https_server
+ * @param {N2NListenServer} listen_server
  * @param {number} port
  * @returns {Promise<number>}
  */
-async function listen_https_port(https_server, port) {
-    https_server.listen(port);
+async function listen_on_port(listen_server, port) {
+    listen_server.listen(port);
     try {
-        await once(https_server, 'listening');
+        await once(listen_server, 'listening');
     } catch (err) {
-        await /** @type {Promise<void>} */ (new Promise(resolve => https_server.close(() => resolve())));
+        await /** @type {Promise<void>} */ (new Promise(resolve => listen_server.close(() => resolve())));
         throw err;
     }
-    const addr = https_server.address();
+    const addr = listen_server.address();
     return (addr && typeof addr === 'object') ? addr.port : port;
 }
 
 /**
  * Recover the shared listener without dropping established peer connections
- * @param {import('https').Server} https_server
+ * @param {N2NListenServer} listen_server
  * @param {*} ws_server
  */
-function register_shared_wss_server_events(https_server, ws_server) {
+function register_shared_wss_server_events(listen_server, ws_server) {
     ws_server.on('error', (/** @type {Error} */ err) => {
         dbg.error('N2N WSS SHARED SERVER ERROR', err.stack || err);
     });
-    https_server.on('error', (/** @type {Error} */ err) => {
-        dbg.error('N2N WSS SHARED HTTPS ERROR', err.stack || err);
+    listen_server.on('error', (/** @type {Error} */ err) => {
+        dbg.error('N2N WSS SHARED LISTEN ERROR', err.stack || err);
         // Accept errors do not necessarily stop the listener. Keep its clients and
         // pending sessions intact while it can still accept new connections.
-        if (https_server.listening) return;
+        if (listen_server.listening) return;
         // During initial bind, the caller handles failures and rejects joiners.
         // An installed listener that stopped listening must notify agents to retry.
-        clear_shared_wss_for_server(https_server);
-        close_silent(https_server);
+        clear_shared_wss_for_server(listen_server);
+        close_silent(listen_server);
     });
-    https_server.on('close', () => {
+    listen_server.on('close', () => {
         // Intentional last-leave already cleared shared_wss before close
-        if (!shared_wss || shared_wss.https_server !== https_server) return;
-        dbg.warn('N2N WSS SHARED HTTPS CLOSED unexpectedly');
-        clear_shared_wss_for_server(https_server);
+        if (!shared_wss || shared_wss.listen_server !== listen_server) return;
+        dbg.warn('N2N WSS SHARED LISTEN CLOSED unexpectedly');
+        clear_shared_wss_for_server(listen_server);
     });
 }
 
 /**
- * Clear shared_wss if it still points at https_server.
+ * Clear shared_wss if it still points at listen_server.
  * Stop accepting upgrades on the old WebSocket server before notifying agents,
  * but let established peer sockets live until their own connections close.
- * @param {import('https').Server} https_server
+ * @param {N2NListenServer} listen_server
  */
-function clear_shared_wss_for_server(https_server) {
-    if (!shared_wss || shared_wss.https_server !== https_server) return;
+function clear_shared_wss_for_server(listen_server) {
+    if (!shared_wss || shared_wss.listen_server !== listen_server) return;
     const agents = [...shared_wss.agents];
     const { ws_server } = shared_wss;
     shared_wss = null;
@@ -822,10 +841,10 @@ function close_silent(server) {
 
 /**
  * Terminate WS clients and close shared servers so sockets do not keep the process alive
- * @param {import('https').Server | null | undefined} https_server
+ * @param {N2NListenServer | null | undefined} listen_server
  * @param {*} ws_server
  */
-function force_close_shared_wss_servers(https_server, ws_server) {
+function force_close_shared_wss_servers(listen_server, ws_server) {
     if (ws_server) {
         try {
             for (const ws of ws_server.clients) {
@@ -841,14 +860,14 @@ function force_close_shared_wss_servers(https_server, ws_server) {
         }
         close_silent(ws_server);
     }
-    if (https_server) {
+    if (listen_server) {
         try {
-            https_server.closeAllConnections();
+            listen_server.closeAllConnections();
         } catch (err) {
             const e = /** @type {Error} */ (err);
             dbg.warn('N2N WSS SHARED closeAllConnections ERROR', e.message || e);
         }
-        close_silent(https_server);
+        close_silent(listen_server);
     }
 }
 

@@ -45,6 +45,7 @@ const url_utils = require('../../util/url_utils');
 const ssl_utils = require('../../util/ssl_utils');
 const yaml_utils = require('../../util/yaml_utils');
 const js_utils = require('../../util/js_utils');
+const SensitiveString = require('../../util/sensitive_string');
 const { KubeStore } = require('../kube-store.js');
 
 const SYSLOG_INFO_LEVEL = 5;
@@ -424,6 +425,20 @@ async function _get_cluster_info() {
     return cluster_info;
 }
 
+/**
+ * Creates the owner account of a new system.
+ * This calls account_server directly and not the account.create_account RPC on purpose.
+ * The new_system_parameters are not part of the public RPC API, so that no external caller
+ * can use them to create an admin account with a caller supplied account and system ids.
+ * @param {*} name
+ * @param {*} email
+ * @param {*} password
+ * @param {boolean} must_change_password
+ * @param {*} account_id
+ * @param {*} system_id
+ * @param {*} default_resource
+ * @returns {Promise<{auth_token: string}>}
+ */
 async function _create_owner_account(
     name,
     email,
@@ -434,19 +449,28 @@ async function _create_owner_account(
     default_resource
 ) {
     dbg.log0(`create_system: creating account for ${name}, ${email}`);
-    const { token: auth_token } = await server_rpc.client.account.create_account({
-        name,
-        email,
-        password,
-        has_login: true,
-        s3_access: true,
-        must_change_password,
-        new_system_parameters: {
-            account_id: account_id.toString(),
-            new_system_id: system_id.toString(),
-            default_resource: default_resource.toString(),
+    // Build the req by hand, as the RPC layer would. create_system takes name as a plain string
+    // while the account API expects a SensitiveString.
+    const req = {
+        rpc_params: {
+            name: new SensitiveString(name),
+            email,
+            password,
+            has_login: true,
+            s3_access: true,
+            must_change_password,
+            // INTERNAL ONLY, not part of the account_api schema.
+            // The system and its default pool are already written to the DB, but the owner account
+            // does not exist yet. These pre generated ids tell account_server to link the new account
+            // to that system, and to skip the existing system lookups.
+            new_system_parameters: {
+                account_id: account_id.toString(),
+                new_system_id: system_id.toString(),
+                default_resource: default_resource.toString(),
+            },
         },
-    });
+    };
+    const { token: auth_token } = await account_server.create_account(req);
     return { auth_token };
 }
 

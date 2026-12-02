@@ -32,6 +32,8 @@ const config = require('../../../../config');
 
 const BKT = 'test-bucket';
 const BKT1 = 'test-bucket1';
+// Single-statement Deny NotPrincipal. Upgrade must rewrite it, not delete the policy.
+const BKT_DENY_NOT_PRINCIPAL = 'test-bucket-deny-not-principal';
 const iam_username = 'iam_username';
 /** @type {S3} */
 let s3;
@@ -399,13 +401,16 @@ mocha.describe('test upgrade scripts', async function() {
         });
         const path_user = system_store.data.accounts.find(acc => acc.email.unwrap() === path_email);
         const path_user_id = path_user._id.toString();
-        const keep = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT);
-        const drop = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT1);
+        await s3.createBucket({ Bucket: BKT_DENY_NOT_PRINCIPAL });
+        const keep_bucket = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT);
+        const drop_bucket = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT1);
+        const deny_not_principal_bucket = system_store.data.buckets.find(
+            bucket => bucket.name.unwrap() === BKT_DENY_NOT_PRINCIPAL);
 
         await system_store.make_changes({
             update: {
                 buckets: [{
-                    _id: keep._id,
+                    _id: keep_bucket._id,
                     s3_policy: {
                         Version: '2012-10-17',
                         Statement: [{
@@ -444,10 +449,25 @@ mocha.describe('test upgrade scripts', async function() {
                             Principal: { AWS: 'missing-user' },
                             Action: 's3:DeleteObject',
                             Resource: `arn:aws:s3:::${BKT}/*`,
+                        }, {
+                            Effect: 'Deny',
+                            NotPrincipal: { AWS: 'missing-not-principal' },
+                            Action: 's3:GetObject',
+                            Resource: `arn:aws:s3:::${BKT}/*`,
+                        }, {
+                            Effect: 'Deny',
+                            NotPrincipal: { AWS: [EMAIL, 'missing-not-principal'] },
+                            Action: 's3:PutObject',
+                            Resource: `arn:aws:s3:::${BKT}/*`,
+                        }, {
+                            Effect: 'Deny',
+                            NotPrincipal: { AWS: ['*', 'missing-not-principal'] },
+                            Action: 's3:DeleteObject',
+                            Resource: `arn:aws:s3:::${BKT}/*`,
                         }],
                     },
                 }, {
-                    _id: drop._id,
+                    _id: drop_bucket._id,
                     s3_policy: {
                         Version: '2012-10-17',
                         Statement: [{
@@ -457,32 +477,59 @@ mocha.describe('test upgrade scripts', async function() {
                             Resource: '*',
                         }],
                     },
+                }, {
+                    _id: deny_not_principal_bucket._id,
+                    s3_policy: {
+                        Version: '2012-10-17',
+                        Statement: [{
+                            Effect: 'Deny',
+                            NotPrincipal: { AWS: 'missing-not-principal' },
+                            Action: 's3:GetObject',
+                            Resource: `arn:aws:s3:::${BKT_DENY_NOT_PRINCIPAL}/*`,
+                        }],
+                    },
                 }],
             },
         });
 
         await upgrade_bucket_policy_principal_to_id.run({ dbg, system_store });
 
-        const updated_keep = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT);
-        const updated_drop = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT1);
-        const statements = updated_keep.s3_policy.Statement;
+        const updated_keep_bucket = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT);
+        const updated_drop_bucket = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT1);
+        const statements = updated_keep_bucket.s3_policy.Statement;
         assert.deepStrictEqual(statements[0].Principal.AWS, [root_id, user_id, user_id, path_user_id, '*', user_id]);
         assert.strictEqual(statements[1].NotPrincipal.AWS, root_id);
         assert.strictEqual(statements[2].Principal, '*');
         assert.strictEqual(statements[3].Principal.AWS, root_id);
-        assert.strictEqual(statements.length, 4);
-        assert.strictEqual(updated_drop.s3_policy, undefined);
+        assert.deepStrictEqual(statements[4].Principal, { AWS: '*' });
+        assert.strictEqual(statements[5].NotPrincipal.AWS, root_id);
+        assert.strictEqual(statements[6].NotPrincipal.AWS, '*');
+        assert.strictEqual(statements.length, 7);
+        assert.strictEqual(updated_drop_bucket.s3_policy, undefined);
+        const updated_deny_not_principal_bucket = system_store.data.buckets.find(
+            bucket => bucket.name.unwrap() === BKT_DENY_NOT_PRINCIPAL);
+        assert.strictEqual(updated_deny_not_principal_bucket.s3_policy.Statement.length, 1);
+        assert.strictEqual(updated_deny_not_principal_bucket.s3_policy.Statement[0].Effect, 'Deny');
+        assert.deepStrictEqual(updated_deny_not_principal_bucket.s3_policy.Statement[0].Principal, { AWS: '*' });
+        assert.strictEqual(updated_deny_not_principal_bucket.s3_policy.Statement[0].NotPrincipal, undefined);
 
         // rerun the upgrade script to ensure it works on updated policies
         await upgrade_bucket_policy_principal_to_id.run({ dbg, system_store });
-        const rerun = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT);
-        assert.deepStrictEqual(rerun.s3_policy.Statement[0].Principal.AWS, [root_id, user_id, user_id, path_user_id, '*', user_id]);
-        assert.strictEqual(rerun.s3_policy.Statement[3].Principal.AWS, root_id);
+        const rerun_keep_bucket = system_store.data.buckets.find(bucket => bucket.name.unwrap() === BKT);
+        assert.deepStrictEqual(rerun_keep_bucket.s3_policy.Statement[0].Principal.AWS, [root_id, user_id, user_id, path_user_id, '*', user_id]);
+        assert.strictEqual(rerun_keep_bucket.s3_policy.Statement[3].Principal.AWS, root_id);
+        assert.deepStrictEqual(rerun_keep_bucket.s3_policy.Statement[4].Principal, { AWS: '*' });
+        assert.strictEqual(rerun_keep_bucket.s3_policy.Statement[5].NotPrincipal.AWS, root_id);
+        assert.strictEqual(rerun_keep_bucket.s3_policy.Statement[6].NotPrincipal.AWS, '*');
+        const rerun_deny_not_principal_bucket = system_store.data.buckets.find(
+            bucket => bucket.name.unwrap() === BKT_DENY_NOT_PRINCIPAL);
+        assert.deepStrictEqual(rerun_deny_not_principal_bucket.s3_policy.Statement[0].Principal, { AWS: '*' });
     });
 
     mocha.after(async function() {
         await s3.deleteBucket({ Bucket: BKT });
         await s3.deleteBucket({ Bucket: BKT1 });
+        await s3.deleteBucket({ Bucket: BKT_DENY_NOT_PRINCIPAL }).catch(() => undefined);
         const iam_acc = system_store.data.accounts.find(acc => acc.email.unwrap() === iam_username);
         if (iam_acc) await rpc_client.account.delete_account({ email: iam_username });
         const upgrade_user = system_store.data.accounts.find(acc => acc.name && acc.name.unwrap() === 'upgrade61user');

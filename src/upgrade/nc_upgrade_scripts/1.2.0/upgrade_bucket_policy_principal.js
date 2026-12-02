@@ -14,7 +14,8 @@ const PRINCIPAL_KEYS = ['Principal', 'NotPrincipal'];
 
 // Flow: run() -> upgrade_buckets_policy_principal() -> upgrade_bucket_policy_principal_config() per bucket.
 // Legacy on-disk policies store Principal.AWS as ARN or account name; after upgrade they store identity _id (or '*').
-// Unresolvable principals are dropped; when no statements remain the bucket policy is deleted.
+// Unresolvable principals are dropped. Deny + empty NotPrincipal becomes Principal *.
+// When no statements remain the bucket policy is deleted.
 
 /**
  * collect_aws_principals lists AWS principal strings from a statement Principal / NotPrincipal value.
@@ -75,6 +76,7 @@ async function normalize_bucket_policy_principals_for_upgrade(policy, config_fs,
     const normalized = _.cloneDeep(policy);
     const valid_statements = [];
     for (const statement of normalized.Statement) {
+        const had_only_not_principal = statement.NotPrincipal && !statement.Principal;
         for (const principal_key of PRINCIPAL_KEYS) {
             if (!statement[principal_key]) continue;
             const original = statement[principal_key];
@@ -96,6 +98,13 @@ async function normalize_bucket_policy_principals_for_upgrade(policy, config_fs,
                     delete statement[principal_key];
                 }
             }
+        }
+        // Deny + empty NotPrincipal means deny every caller, hence rewrite to Principal *.
+        // check if the statement is a Deny statement and has no Principal or NotPrincipal (after normalization)
+        if (had_only_not_principal && statement.Effect === 'Deny' &&
+                !statement.Principal && !statement.NotPrincipal) {
+            statement.Principal = { AWS: '*' };
+            dbg.warn('upgrade_bucket_policy_principal: Deny + NotPrincipal had no resolvable entities, rewriting to Principal *');
         }
         if (statement.Principal || statement.NotPrincipal) valid_statements.push(statement);
     }

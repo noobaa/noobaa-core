@@ -188,6 +188,60 @@ describe('upgrade_bucket_policy_principal NC upgrade script', () => {
                 policy: generate_bucket_policy_statement([invalid_arn, invalid_arn]),
                 expect_no_policy: true,
             },
+            'bucket-deny-not-principal-unresolved': {
+                policy: {
+                    Version: '2012-10-17',
+                    Statement: [{
+                        Effect: 'Deny',
+                        NotPrincipal: { AWS: invalid_arn },
+                        Action: ['s3:GetObject'],
+                        Resource: ['arn:aws:s3:::bucket/*'],
+                    }],
+                },
+                expect_aws: '*',
+            },
+            'bucket-deny-not-principal-partial': {
+                policy: {
+                    Version: '2012-10-17',
+                    Statement: [{
+                        Effect: 'Deny',
+                        NotPrincipal: { AWS: [other_arn, invalid_arn] },
+                        Action: ['s3:GetObject'],
+                        Resource: ['arn:aws:s3:::bucket/*'],
+                    }],
+                },
+                expect_aws: account_other._id,
+                not_principal: true,
+            },
+            'bucket-deny-not-principal-star': {
+                policy: {
+                    Version: '2012-10-17',
+                    Statement: [{
+                        Effect: 'Deny',
+                        NotPrincipal: { AWS: ['*', invalid_arn] },
+                        Action: ['s3:GetObject'],
+                        Resource: ['arn:aws:s3:::bucket/*'],
+                    }],
+                },
+                expect_aws: '*',
+                not_principal: true,
+            },
+            'bucket-deny-not-principal-with-allow': {
+                policy: {
+                    Version: '2012-10-17',
+                    Statement: [
+                        ...generate_bucket_policy_statement(other_arn).Statement,
+                        {
+                            Effect: 'Deny',
+                            NotPrincipal: { AWS: invalid_arn },
+                            Action: ['s3:GetObject'],
+                            Resource: ['arn:aws:s3:::bucket/*'],
+                        },
+                    ],
+                },
+                expect_statement_count: 2,
+                expect_aws: [account_other._id, '*'],
+            },
             'bucket-multi-statement-drop-one': {
                 policy: {
                     Version: '2012-10-17',

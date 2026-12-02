@@ -129,6 +129,7 @@ function upgrade_policy(policy, system_store, dbg) {
     const updated_statements = [];
     let changed = false;
     for (const statement of upgraded.Statement || []) {
+        const had_only_not_principal = statement.NotPrincipal && !statement.Principal;
         for (const key of ['Principal', 'NotPrincipal']) {
             if (!statement[key]) continue;
             const remapped = remap_principals(statement[key], system_store, dbg);
@@ -139,6 +140,14 @@ function upgrade_policy(policy, system_store, dbg) {
                 statement[key] = remapped.new_principal;
                 changed = changed || remapped.changed;
             }
+        }
+        // Deny + empty NotPrincipal means deny every caller, hence rewrite to Principal *.
+        // check if the statement is a Deny statement and has no Principal or NotPrincipal (after normalization)
+        if (had_only_not_principal && statement.Effect === 'Deny' &&
+                !statement.Principal && !statement.NotPrincipal) {
+            statement.Principal = { AWS: '*' };
+            changed = true;
+            dbg.warn('upgrade_bucket_policy_principal: Deny + NotPrincipal had no resolvable entities, rewriting to Principal *');
         }
         if (statement.Principal || statement.NotPrincipal) {
             updated_statements.push(statement);

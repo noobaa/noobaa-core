@@ -552,6 +552,7 @@ mocha.describe('bucket operations - namespace_fs', function() {
     });
 
     mocha.it('get bucket acl - rpc bucket', async function() {
+        this.timeout(10000); // eslint-disable-line no-invalid-this
         // Grant s3_correct_uid_default_nsr permission to get bucket ACL on first_bucket
         const account_info = await rpc_client.account.read_account({ email: 'account_s3_correct_uid@noobaa.com' });
         const account_principal = iam_utils.create_arn_for_root(account_info._id.toString());

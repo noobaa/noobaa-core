@@ -121,6 +121,21 @@ class MapBuilder {
         /** @type {nb.Chunk[] } */
         const chunks_to_delete = [];
 
+        /**
+         * Partless chunks the scrubber found. They are queued rather than
+         * deleted, like every other chunk that loses its last part, so that an
+         * upload which has already checked one of them still has
+         * config.RECLAIM_GRACE to commit its part. The reclaimer's sweep
+         * rechecks them and either deletes them or hands them back.
+         *
+         * This is also the backstop for a reclaim batch that died after deleting
+         * an object's parts but before queuing their chunks: nothing else
+         * records that link, so without this pass those chunks would sit
+         * partless forever.
+         * @type {nb.Chunk[] }
+         */
+        const chunks_to_stamp = [];
+
         /** @type {nb.Chunk[] } */
         const chunks_to_build = [];
 
@@ -139,10 +154,12 @@ class MapBuilder {
                     return;
                 }
                 if (!chunk.parts || !chunk.parts.length || !chunk.bucket) {
+                    // already queued - the reclaimer's sweep owns it from here
+                    if (chunk.pending_delete) return;
                     const last_hour = this.start_run - (60 * 60 * 1000); // chunks that were created in the last hour will not be deleted
-                    dbg.log0('unreferenced chunk to delete', chunk);
+                    dbg.log0('unreferenced chunk to queue for deletion', chunk);
                     if (chunk._id.getTimestamp().getTime() > last_hour) return;
-                    chunks_to_delete.push(chunk);
+                    chunks_to_stamp.push(chunk);
                     return;
                 }
                 const rotate_checked_chunk = await this.handle_chunk_master_keys(chunk);
@@ -154,17 +171,20 @@ class MapBuilder {
         });
 
         const chunks_to_delete_uniq = _.uniqBy(chunks_to_delete, chunk => chunk._id.toHexString());
+        const chunk_ids_to_stamp = _.uniqBy(chunks_to_stamp, chunk => chunk._id.toHexString())
+            .map(chunk => chunk._id);
 
         dbg.log1('MapBuilder.update_db:',
             'chunks_to_build', chunks_to_build.length,
             'chunks_to_delete_uniq', chunks_to_delete_uniq.length,
+            'chunk_ids_to_stamp', chunk_ids_to_stamp.length,
             'blocks_to_delete', blocks_to_delete.length);
 
         await Promise.all([
             this.evict && map_deleter.delete_parts_by_chunks(chunks_to_delete_uniq),
             map_deleter.delete_blocks(blocks_to_delete),
             map_deleter.delete_chunks(chunks_to_delete_uniq),
-
+            MDStore.instance().stamp_chunks_pending_delete(chunk_ids_to_stamp),
         ]);
 
         // Deleting objects with no parts here as the delete_parts_by_chunks need to finish before

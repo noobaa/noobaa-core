@@ -676,6 +676,12 @@ class MultiTableBulkOp extends BulkOp {
         this.add_query(build_update_one_sql(table.name, table.schema, selector, update));
         return this;
     }
+
+    /** DELETE every row the selector matches (as findAndRemoveOne, despite its name) */
+    delete_many(table, selector) {
+        this.add_query(build_remove_one_sql(table.name, table.schema, selector));
+        return this;
+    }
 }
 
 class PostgresSequence {

@@ -348,11 +348,11 @@ mocha.describe('test upgrade scripts', async function() {
         bucket_for_upgrade.s3_policy = _rewrap_bucket_policy_principals_for_legacy_upgrade(bucket_for_upgrade.s3_policy);
 
         await upgrade_bucket_policy_principal.run({ dbg, system_store, system_server: null });
-        const res = await s3.getBucketPolicy({ // should work - bucket policy should fit current schema
-            Bucket: BKT,
-        });
-        const new_policy = JSON.parse(res.Policy);
 
+        // schema updated in 6.1.0, hence getBucketPolicy will fail on these ARNs
+        // assert the stored document directly
+        const updated_bucket = system_store.data.buckets.find(bucket_obj => bucket_obj.name.unwrap() === BKT);
+        const new_policy = updated_bucket.s3_policy;
         assert.strictEqual(new_policy.Statement.length, old_policy.Statement.length);
         assert.strictEqual(new_policy.Version, old_policy.Version);
         assert.strictEqual(new_policy.Statement[0].Sid, old_policy.Statement[0].Sid);
@@ -370,6 +370,10 @@ mocha.describe('test upgrade scripts', async function() {
         assert.strictEqual(new_policy.Statement[4].Principal.AWS, '*');
         assert.strictEqual(new_policy.Statement[5].Principal.AWS[0], 'invalid');
         assert.strictEqual(new_policy.Statement[6].Principal.AWS, 'invalid_second');
+
+        // Drop the ARN policy so later S3 calls (suite cleanup deleteBucket) do not
+        // load it through read_bucket_sdk_info. The 6.1.0 test writes its own policy.
+        await _clean_all_bucket_policies();
     });
 
     mocha.it('test upgrade bucket policy principal to account id 6.1.0', async function() {

@@ -233,7 +233,7 @@ module.exports = {
             $ref: 'common_api#/definitions/bucket_website',
         },
         s3_policy: {
-            $ref: 'common_api#/definitions/bucket_policy',
+            $ref: 'common_api#/definitions/bucket_policy_stored',
         },
         stats: {
             type: 'object',

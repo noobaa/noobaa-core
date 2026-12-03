@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3200]*/
+/*eslint max-lines: ["error", 3500]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */
@@ -1093,15 +1093,73 @@ class MDStore {
         return return_results ? result.rows : [];
     }
 
-    async find_unreclaimed_objects(limit) {
+    /**
+     * Step 1 of the batch reclaim flow (see OBJECT RECLAIMER - BATCH below):
+     * deleted objects the reclaimer has not finished with yet.
+     *
+     * Only objects deleted longer than config.RECLAIM_GRACE ago are returned.
+     * That delay is what makes find_objects_not_writable safe without a row
+     * lock: an upload that reads its object as live knows the reclaimer will not
+     * come for it until the grace has passed, which is far longer than the
+     * upload needs to commit its parts. Without the delay the two would have to
+     * be serialized by the database instead.
+     *
+     * @param {number} limit
+     * @param {Date} [now]
+     * @returns {Promise<nb.ObjectMD[]>}
+     */
+    async find_unreclaimed_objects(limit, now = new Date()) {
         const results = await this._objects.find({
-            deleted: { $exists: true },
+            // Two details here are about hitting deleted_unreclaimed_index
+            // rather than scanning:
+            //
+            // 1. $exists and $lt are separate terms rather than two keys of one
+            //    object. The combined form makes the translator compare against
+            //    the whole row instead of the field, and $exists is also what
+            //    lets postgres match the index's partial predicate.
+            // 2. the bound is an ISO string, not a Date. A Date is translated
+            //    into a jsonb comparison, which the index - built over
+            //    data->>'deleted' - cannot answer. ISO-8601 text sorts
+            //    chronologically, so the text comparison means the same thing.
+            $and: [
+                { deleted: { $exists: true } },
+                { deleted: { $lt: new Date(now.getTime() - config.RECLAIM_GRACE).toISOString() } },
+            ],
             reclaimed: null
         }, {
             limit: Math.min(limit, 1000),
             preferred_pool: 'read_only',
         });
         return results;
+    }
+
+    /**
+     * Which of these objects may no longer be given new parts or multiparts -
+     * the ones that are deleted, or gone from the table entirely.
+     *
+     * This is the exact negation of what find_unreclaimed_objects picks up, and
+     * it is the only thing standing between an in-flight upload and a permanent
+     * leak: once the reclaimer has marked an object reclaimed it never looks at
+     * it again, so a mapping that lands afterwards is unreachable - the chunk
+     * sweep sees a live part and keeps the chunk, the scrubber only stamps
+     * chunks with no parts at all, and db_cleaner only removes mappings that are
+     * already deleted. Finding such a mapping after the fact would mean scanning
+     * every part row in the system; refusing to write it costs one index lookup.
+     *
+     * @param {nb.ID[]} obj_ids
+     * @returns {Promise<nb.ID[]>} the subset that must not be written to
+     */
+    async find_objects_not_writable(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return [];
+        const live = await this._objects.find({
+            _id: { $in: obj_ids },
+            deleted: null,
+        }, {
+            projection: { _id: 1 },
+            preferred_pool: 'read_only',
+        });
+        const live_ids = new Set(live.map(obj => String(obj._id)));
+        return obj_ids.filter(obj_id => !live_ids.has(String(obj_id)));
     }
 
     /**
@@ -1886,25 +1944,33 @@ class MDStore {
      * @returns {Promise<nb.ID[]>}
      */
     async find_parts_unreferenced_chunk_ids(chunk_ids) {
-        return this._parts.find({
-                chunk: { $in: chunk_ids, $exists: true },
-                deleted: null,
-            }, {
-                projection: {
-                    _id: 0,
-                    chunk: 1
-                }
-            })
+        if (!chunk_ids || !chunk_ids.length) return [];
+        const referenced_chunks_ids = await this.find_parts_referenced_chunk_ids(chunk_ids);
+        const unreferenced_chunks_ids = db_client.instance().obj_ids_difference(chunk_ids, referenced_chunks_ids);
+        dbg.log0('find_parts_unreferenced_chunk_ids:',
+            'chunk_ids', chunk_ids.length,
+            'referenced_chunks_ids', referenced_chunks_ids.length,
+            'unreferenced_chunks_ids', unreferenced_chunks_ids.length);
+        return unreferenced_chunks_ids;
+    }
 
-            .then(parts => {
-                const referenced_chunks_ids = db_client.instance().uniq_ids(parts, 'chunk');
-                const unreferenced_chunks_ids = db_client.instance().obj_ids_difference(chunk_ids, referenced_chunks_ids);
-                dbg.log0('find_object_parts_unreferenced_chunk_ids:',
-                    'chunk_ids', chunk_ids.length,
-                    'referenced_chunks_ids', referenced_chunks_ids.length,
-                    'unreferenced_chunks_ids', unreferenced_chunks_ids.length);
-                return unreferenced_chunks_ids;
-            });
+    /**
+     * Which of these chunks still have at least one live part pointing at them.
+     * The other half of find_parts_unreferenced_chunk_ids - the chunk sweep
+     * wants the referenced set, the delete paths want its complement.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @returns {Promise<nb.ID[]>}
+     */
+    async find_parts_referenced_chunk_ids(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return [];
+        const parts = await this._parts.find({
+            chunk: { $in: chunk_ids, $exists: true },
+            deleted: null,
+        }, {
+            projection: { _id: 0, chunk: 1 },
+        });
+        return db_client.instance().uniq_ids(parts, 'chunk');
     }
 
     find_parts_chunks_references(chunk_ids) {
@@ -1965,6 +2031,103 @@ class MDStore {
             deleted: { $exists: true }
         });
         dbg.warn(`Removed ${res.result.n} parts of object ${id} from DB`);
+    }
+
+    ///////////////////////////////
+    // OBJECT RECLAIMER - BATCH  //
+    ///////////////////////////////
+    //
+    // The reclaimer works on a whole batch of objects per statement rather than
+    // per object. The flow is:
+    //
+    //   1. find_unreclaimed_objects      objects deleted longer than the grace
+    //   2. find_parts_chunk_ids_of_objects   which chunks they point at - read
+    //                                    this before deleting the parts, it is
+    //                                    the only place the link is recorded
+    //   3. delete_mappings_of_objects    hard-delete their parts and multiparts
+    //   4. find_parts_unreferenced_chunk_ids + stamp_chunks_pending_delete
+    //                                    queue the chunks that just lost their
+    //                                    last part
+    //   5. update_objects_by_ids         mark the objects reclaimed. The one
+    //                                    step with no method of its own - it is
+    //                                    a plain field update, shared with
+    //                                    every other caller that sets a field
+    //                                    on a list of objects
+    //
+    // and then, independently of any batch, the chunk sweep:
+    //
+    //   6. find_chunks_pending_delete    a page of queued chunks, oldest first
+    //   7. unstamp_chunks                any of them that has a part again
+    //   8. delete_stamped_chunks_and_blocks  the rest, once past the grace
+    //
+    // If the process dies between 2 and 4 the chunks are left with no parts and
+    // nothing queuing them. That is not a leak: the scrubber already stamps
+    // partless chunks (see map_builder), so they are picked up on its next pass.
+
+    /**
+     * Step 2: the chunks referenced by these objects' live parts.
+     *
+     * Must run before delete_mappings_of_objects - once the part rows are gone
+     * there is nothing left that names the chunks.
+     *
+     * @param {nb.ID[]} obj_ids
+     * @returns {Promise<nb.ID[]>}
+     */
+    async find_parts_chunk_ids_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return [];
+        const parts = await this._parts.find({
+            obj: { $in: obj_ids, $exists: true },
+            deleted: null,
+        }, {
+            projection: { _id: 0, chunk: 1 },
+        });
+        return db_client.instance().uniq_ids(parts, 'chunk');
+    }
+
+    /**
+     * Step 3: hard-delete the parts and multiparts of a batch of objects.
+     *
+     * These rows are deleted outright rather than soft-deleted. Their object is
+     * already gone, so there is nothing left that could read them, and leaving
+     * tombstones would only mean db_cleaner has to come back for them later.
+     *
+     * @param {nb.ID[]} obj_ids
+     */
+    async delete_mappings_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return;
+        dbg.log2('delete_mappings_of_objects: obj_ids', obj_ids.length);
+        await Promise.all([
+            this._delete_rows_of_objects(this._parts, obj_ids),
+            this._delete_rows_of_objects(this._multiparts, obj_ids),
+        ]);
+    }
+
+    /**
+     * Step 3, multiparts only. Used for remote-archive objects that never had a
+     * local copy, where the parts (and their chunks) must stay untouched.
+     * @param {nb.ID[]} obj_ids
+     */
+    async delete_multiparts_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return;
+        await this._delete_rows_of_objects(this._multiparts, obj_ids);
+    }
+
+    /**
+     * Delete every row of these objects from a mapping table, live or already
+     * soft-deleted.
+     *
+     * Both parts and multiparts are indexed on obj by two *partial* indexes:
+     * one over the live rows and one over the soft-deleted ones. A single
+     * delete spanning both states implies neither index predicate, so postgres
+     * would have to scan the whole table. Splitting it in two gives each half
+     * a predicate that matches one index exactly.
+     *
+     * @param {nb.DBCollection} table
+     * @param {nb.ID[]} obj_ids
+     */
+    async _delete_rows_of_objects(table, obj_ids) {
+        await table.deleteMany({ obj: { $in: obj_ids, $exists: true }, deleted: null });
+        await table.deleteMany({ obj: { $in: obj_ids, $exists: true }, deleted: { $exists: true } });
     }
 
 
@@ -2235,9 +2398,184 @@ class MDStore {
                 deleted: delete_date
             },
             $unset: {
-                dedup_key: true
+                dedup_key: true,
+                // a chunk deleted through this path must not keep a stale stamp,
+                // or the sweep will keep finding it in the pending index
+                pending_delete: true
             }
         });
+    }
+
+    /////////////////////////////////
+    // CHUNK RECLAIM - STAMP/SWEEP //
+    /////////////////////////////////
+
+    /**
+     * Which of these chunks may no longer be given new parts - the ones that are
+     * deleted, gone, or already queued for deletion.
+     *
+     * The dedup path needs no such check: stamping a chunk unsets its dedup_key,
+     * and find_chunks_by_dedup_key requires that field, so a queued chunk simply
+     * stops being offered as a dedup target. Server-side copy is the path that
+     * does need it - it reads a source object's parts and points new parts at the
+     * same chunks without ever consulting the chunk rows.
+     *
+     * Like find_objects_not_writable this is a plain read, made safe by the grace
+     * period rather than by a lock: the sweep only deletes a chunk that has been
+     * stamped for longer than config.RECLAIM_GRACE, so a chunk that reads
+     * unstamped here cannot be deleted for at least that long.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @returns {Promise<nb.ID[]>} the subset that must not be referenced
+     */
+    async find_chunks_not_referenceable(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return [];
+        const usable = await this._chunks.find({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: null,
+        }, {
+            projection: { _id: 1 },
+            preferred_pool: 'read_only',
+        });
+        const usable_ids = new Set(usable.map(chunk => String(chunk._id)));
+        return chunk_ids.filter(chunk_id => !usable_ids.has(String(chunk_id)));
+    }
+
+    /**
+     * Step 4: queue chunks that lost their last part.
+     *
+     * The chunk is not deleted here and its blocks stay readable - only
+     * dedup_key is unset, which takes it out of find_chunks_by_dedup_key so no
+     * new upload can pick it as a dedup target. The delete happens in the sweep,
+     * config.RECLAIM_GRACE later.
+     *
+     * pending_delete is only set when it is not already set, so re-running a
+     * batch cannot push the stamp forward and starve the chunk out of the sweep.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @param {Date} [now]
+     */
+    async stamp_chunks_pending_delete(chunk_ids, now = new Date()) {
+        if (!chunk_ids || !chunk_ids.length) return;
+        dbg.log2('stamp_chunks_pending_delete: chunk_ids', chunk_ids.length);
+        return this._chunks.updateMany({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: null,
+        }, {
+            $set: { pending_delete: now },
+            $unset: { dedup_key: true },
+        });
+    }
+
+    /**
+     * Step 6: a page of queued chunks, oldest stamp first.
+     *
+     * Reads the partial pending_delete index, which holds only the queued chunks,
+     * so the sweep never looks at the live ones however big the table grows.
+     *
+     * @param {number} limit
+     * @returns {Promise<{_id: nb.ID, pending_delete: Date}[]>}
+     */
+    async find_chunks_pending_delete(/** @type {number} */ limit) {
+        const chunks = await this._chunks.find({
+            pending_delete: { $exists: true },
+            deleted: null,
+        }, {
+            projection: { _id: 1, pending_delete: 1 },
+            sort: { pending_delete: 1 },
+            limit,
+            preferred_pool: 'read_only',
+        });
+        return chunks.map(chunk => ({ _id: chunk._id, pending_delete: chunk.pending_delete }));
+    }
+
+    /**
+     * Step 7: a chunk that has a part again leaves the queue, or every later
+     * sweep would keep rescanning it. dedup_key is restored from digest, which
+     * is what set it in the first place (see map_api_types), so the chunk can be
+     * deduped against again.
+     *
+     * This should be a rare path. A chunk is only stamped once it has no parts,
+     * and the upload paths refuse to reference a stamped chunk, so the queue is
+     * not supposed to gain references at all. It exists as the self-healing half
+     * of the design: whatever stamped a chunk that turns out to be in use - a
+     * racing writer, a scrubber pass that read a stale view - is corrected here
+     * before the sweep can act on it.
+     *
+     * Each chunk needs its own dedup_key, so this is one statement per chunk,
+     * batched into a single round trip.
+     *
+     * @param {nb.ID[]} chunk_ids
+     */
+    async unstamp_chunks(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return;
+        // no projection: a projection makes an absent binary field come back as
+        // SQL NULL, and the driver's decoder cannot turn that into a Buffer.
+        // This path is rare (see above), so reading the full rows is fine.
+        const chunks = await this._chunks.find({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: { $exists: true },
+        });
+        if (!chunks.length) return;
+        dbg.log0('unstamp_chunks: chunks that gained a part again', chunks.length);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        for (const chunk of chunks) {
+            bulk.update_many(this._chunks, { _id: { $in: [chunk._id] } }, {
+                ...(chunk.digest ? { $set: { dedup_key: chunk.digest } } : undefined),
+                $unset: { pending_delete: true },
+            });
+        }
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('unstamp_chunks: bulk operation failed');
+    }
+
+    /**
+     * Step 8: delete the chunks whose grace has passed, and their blocks.
+     *
+     * Both statements go in one transaction so a crash can never leave live
+     * blocks hanging under a deleted chunk. The blocks are only marked here -
+     * agent_blocks_reclaimer removes them from storage later.
+     *
+     * The caller has already established that these chunks have no parts and are
+     * past the grace. Nothing can contradict that in between: the upload paths
+     * refuse to reference a stamped chunk (find_chunks_not_referenceable), and a
+     * chunk stamped after an upload's check cannot become ripe until long after
+     * that upload has committed. So there is no need to re-read the rows here,
+     * and no need to lock them.
+     *
+     * On deadlocks: this is the only transaction in the system that writes both
+     * datachunks and datablocks, and only the single reclaimer worker runs it,
+     * so it never races a transaction holding the same rows in the other order.
+     * Everything else that writes a chunk (stamp_chunks_pending_delete) is a
+     * lone auto-committing statement, which cannot be a link in a wait cycle.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @param {Date} [now]
+     * @returns {Promise<number>} rows marked deleted, chunks and blocks together
+     */
+    async delete_stamped_chunks_and_blocks(chunk_ids, now = new Date()) {
+        if (!chunk_ids || !chunk_ids.length) return 0;
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        bulk.update_many(this._chunks, {
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: { $exists: true },
+        }, {
+            $set: { deleted: now },
+            $unset: { dedup_key: true, pending_delete: true },
+        });
+        bulk.update_many(this._blocks, {
+            chunk: { $in: chunk_ids, $exists: true },
+            deleted: null,
+        }, {
+            $set: { deleted: now },
+        });
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('delete_stamped_chunks_and_blocks: bulk operation failed');
+        return res.nModified;
     }
 
     // Only for clean up in testing - Don't use unless you are sure!!!!

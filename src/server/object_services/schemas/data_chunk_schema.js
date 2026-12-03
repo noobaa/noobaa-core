@@ -41,6 +41,16 @@ module.exports = {
         system: { objectid: true },
         deleted: { date: true },
 
+        // When the chunk lost its last part and became a candidate for deletion.
+        // It is not deleted right away: it stays readable for config.RECLAIM_GRACE
+        // so that an upload which already checked this chunk and is still writing
+        // its part cannot have the data pulled out from under it. The reclaimer's
+        // chunk sweep either deletes it once the grace has passed, or clears this
+        // field if the chunk gained a part again.
+        // Stamping also unsets dedup_key, which takes the chunk out of
+        // find_chunks_by_dedup_key so no new upload can dedup against it.
+        pending_delete: { date: true },
+
         // every chunk belongs exclusively to a bucket for data placement and storage accounting
         bucket: { objectid: true },
         // tiering

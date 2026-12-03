@@ -1,0 +1,548 @@
+/* Copyright (C) 2016 NooBaa */
+/* eslint max-lines-per-function: ["error", 1000] */
+'use strict';
+
+// setup coretest first to prepare the env
+const coretest = require('../../utils/coretest/coretest');
+coretest.setup();
+
+const mocha = require('mocha');
+const assert = require('assert');
+
+const config = require('../../../../config');
+const MDStore = require('../../../server/object_services/md_store').MDStore;
+const map_deleter = require('../../../server/object_services/map_deleter');
+const { ObjectsReclaimer } = require('../../../server/bg_services/objects_reclaimer');
+
+/**
+ * Covers the batched object reclaim path and the grace period it rests on.
+ *
+ * The design has three moving parts and they only make sense together:
+ *
+ *  - the reclaimer releases a whole batch of objects' mappings per statement,
+ *    and queues the chunks that lost their last part instead of deleting them;
+ *  - a queued chunk is deleted only once config.RECLAIM_GRACE has passed, and a
+ *    deleted object is only picked up once the same grace has passed;
+ *  - because of that delay, every liveness check on the upload path can be a
+ *    plain read. There are no row locks anywhere in this flow.
+ *
+ * The tests below are grouped the same way, and the last group is the one that
+ * matters most: it drives real uploads against a reclaim in progress.
+ *
+ * Most of it runs against a private set of tables so the assertions do not
+ * depend on anything else in the database. The tests that exercise map_deleter
+ * or ObjectsReclaimer have to use MDStore.instance(), since those modules reach
+ * for the singleton.
+ */
+mocha.describe('objects reclaimer - batch', function() {
+    this.timeout(300000); // eslint-disable-line no-invalid-this
+
+    const md_store = new MDStore(`_test_reclaim_batch_${Date.now().toString(36)}`);
+    const system_id = md_store.make_md_id();
+    const bucket_id = md_store.make_md_id();
+
+    let saved_grace;
+    mocha.before(function() {
+        saved_grace = config.RECLAIM_GRACE;
+    });
+    mocha.afterEach(function() {
+        config.RECLAIM_GRACE = saved_grace;
+    });
+
+    //////////////////////
+    // fixture builders //
+    //////////////////////
+
+    /**
+     * An object with one part, one chunk and one block - the smallest thing the
+     * reclaimer can be asked to release. The object is created live and deleted
+     * afterwards, the way a real one is: the upload guards refuse to attach a
+     * mapping to an already-deleted object, so a fixture cannot shortcut that.
+     *
+     * @param {Object} [opts]
+     * @param {MDStore} [opts.store] which table set to write to
+     * @param {number} [opts.deleted_millis_ago] how long ago the object was deleted
+     * @param {nb.ID} [opts.chunk_id] attach to an existing chunk instead of a new one
+     */
+    async function make_deleted_object({ store = md_store, deleted_millis_ago = 0, chunk_id } = {}) {
+        const obj = await make_live_object({ store });
+        const chunk = chunk_id ? { _id: chunk_id } : await make_chunk({ store });
+        await store.insert_parts([make_part(store, obj._id, chunk._id)]);
+        const deleted = new Date(Date.now() - deleted_millis_ago);
+        await store.update_object_by_id(obj._id, { deleted });
+        return { obj: { ...obj, deleted }, chunk };
+    }
+
+    async function make_live_object({ store = md_store, key_suffix = '' } = {}) {
+        const obj = {
+            _id: store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id,
+            key: `reclaim_${key_suffix}${Date.now().toString(36)}_${store.make_md_id()}`,
+            create_time: new Date(),
+            content_type: 'application/octet-stream',
+            size: 100,
+        };
+        await store.insert_object(obj);
+        return obj;
+    }
+
+    /** a chunk with one block, and a dedup_key so dedup eligibility can be observed */
+    async function make_chunk({ store = md_store } = {}) {
+        const frag_id = store.make_md_id();
+        const digest = Buffer.from(`digest-${store.make_md_id()}`);
+        const chunk = {
+            _id: store.make_md_id(), system: system_id, bucket: bucket_id,
+            size: 100, frag_size: 100, digest, dedup_key: digest,
+            frags: [{ _id: frag_id }],
+        };
+        await store.insert_chunks([chunk]);
+        await store.insert_blocks([{
+            _id: store.make_md_id(), system: system_id, bucket: bucket_id,
+            node: store.make_md_id(), chunk: chunk._id, frag: frag_id, size: 100,
+        }]);
+        return chunk;
+    }
+
+    function make_part(store, obj_id, chunk_id, seq = 0) {
+        return {
+            _id: store.make_md_id(), system: system_id, bucket: bucket_id,
+            obj: obj_id, chunk: chunk_id, start: seq * 100, end: (seq + 1) * 100, seq,
+        };
+    }
+
+    /**
+     * The reclaimer's per-batch mapping work, against the private tables.
+     * Mirrors ObjectsReclaimer#_reclaim_mappings, which cannot be called here
+     * because it uses the singleton.
+     */
+    async function reclaim_mappings(store, obj_ids) {
+        const chunk_ids = await store.find_parts_chunk_ids_of_objects(obj_ids);
+        await store.delete_mappings_of_objects(obj_ids);
+        const unreferenced = await store.find_parts_unreferenced_chunk_ids(chunk_ids);
+        await store.stamp_chunks_pending_delete(unreferenced);
+        return { chunk_ids, unreferenced };
+    }
+
+    async function read_chunk(chunk_id, store = md_store) {
+        const [row] = await store.find_chunks_by_ids([chunk_id]);
+        return row;
+    }
+
+    ////////////////////////////////////////////////////////////////////////
+    mocha.describe('releasing a batch of objects', function() {
+
+        mocha.it('hard-deletes the parts and multiparts of the whole batch', async function() {
+            const a = await make_deleted_object();
+            const b = await make_deleted_object();
+            const multipart_id = md_store.make_md_id();
+            await md_store.insert_multipart({
+                _id: multipart_id, system: system_id, bucket: bucket_id,
+                obj: a.obj._id, num: 1, size: 100,
+            });
+
+            await reclaim_mappings(md_store, [a.obj._id, b.obj._id]);
+
+            // hard-deleted, not tombstoned - nothing has to come back for these
+            assert.strictEqual((await md_store.find_all_parts_of_object(a.obj)).length, 0);
+            assert.strictEqual((await md_store.find_all_parts_of_object(b.obj)).length, 0);
+            await assert.rejects(md_store.find_multipart_by_id(multipart_id),
+                'the multipart row is gone, not left as a tombstone');
+        });
+
+        mocha.it('queues the chunks instead of deleting them, and keeps the blocks readable',
+            async function() {
+                const { obj, chunk } = await make_deleted_object();
+
+                await reclaim_mappings(md_store, [obj._id]);
+
+                const row = await read_chunk(chunk._id);
+                assert.ok(row.pending_delete, 'the chunk must be queued, not deleted');
+                assert.ok(!row.deleted, 'and not deleted yet - the grace has not passed');
+                assert.ok(!row.dedup_key,
+                    'queuing must drop dedup_key, which is what takes the chunk out of ' +
+                    'find_chunks_by_dedup_key so no new upload can dedup against it');
+                const blocks = await md_store.find_blocks_of_chunks([chunk._id]);
+                assert.ok(blocks.length && blocks.every(b => !b.deleted),
+                    'the data stays readable for the whole grace period');
+            });
+
+        mocha.it('leaves a chunk that another live object still references', async function() {
+            const shared = await make_chunk();
+            const going = await make_deleted_object({ chunk_id: shared._id });
+            const staying = await make_live_object();
+            await md_store.insert_parts([make_part(md_store, staying._id, shared._id)]);
+
+            await reclaim_mappings(md_store, [going.obj._id]);
+
+            const row = await read_chunk(shared._id);
+            assert.ok(!row.pending_delete,
+                'a chunk still referenced from outside the batch must not be queued');
+        });
+
+        mocha.it('queues a shared chunk once the last referencing object goes', async function() {
+            const shared = await make_chunk();
+            const first = await make_deleted_object({ chunk_id: shared._id });
+            const second = await make_deleted_object({ chunk_id: shared._id });
+
+            await reclaim_mappings(md_store, [first.obj._id]);
+            assert.ok(!(await read_chunk(shared._id)).pending_delete, 'still held by the second object');
+
+            await reclaim_mappings(md_store, [second.obj._id]);
+            assert.ok((await read_chunk(shared._id)).pending_delete, 'now nothing references it');
+        });
+
+        mocha.it('de-duplicates a chunk shared inside one batch', async function() {
+            const shared = await make_chunk();
+            const first = await make_deleted_object({ chunk_id: shared._id });
+            const second = await make_deleted_object({ chunk_id: shared._id });
+
+            const { chunk_ids } = await reclaim_mappings(md_store, [first.obj._id, second.obj._id]);
+
+            assert.strictEqual(chunk_ids.length, 1, 'the chunk is collected once, not once per object');
+            assert.ok((await read_chunk(shared._id)).pending_delete);
+        });
+
+        mocha.it('does not push the stamp forward when a batch is re-run', async function() {
+            const { obj, chunk } = await make_deleted_object();
+
+            await reclaim_mappings(md_store, [obj._id]);
+            const first_stamp = (await read_chunk(chunk._id)).pending_delete;
+
+            // the whole flow is idempotent, so a retried batch must not reset the
+            // clock - otherwise a chunk could be starved out of the sweep forever
+            await reclaim_mappings(md_store, [obj._id]);
+            const second_stamp = (await read_chunk(chunk._id)).pending_delete;
+            assert.deepStrictEqual(second_stamp, first_stamp);
+        });
+
+        mocha.it('also removes mappings an earlier path had only soft-deleted', async function() {
+            // An object can reach the reclaimer with some of its rows already
+            // tombstoned - delete_object_parts soft-deletes them when a restore
+            // expires, for one. The batch delete is split in two statements so
+            // each half matches one of the two partial indexes on obj; this is
+            // the half that would be easy to forget, and forgetting it would
+            // leave the rows behind forever once the object is gone.
+            const { obj: fixture, chunk } = await make_deleted_object();
+            const obj = /** @type {nb.ObjectMD} */ (/** @type {unknown} */ (fixture));
+            await md_store.delete_parts_of_object(obj);
+            const multipart_id = md_store.make_md_id();
+            await md_store.insert_multipart({
+                _id: multipart_id, system: system_id, bucket: bucket_id,
+                obj: obj._id, num: 1, size: 100,
+            });
+            await md_store.delete_multiparts([{ _id: multipart_id }]);
+            assert.deepStrictEqual((await md_store.find_deleted_parts_chunk_ids(obj)).map(String),
+                [String(chunk._id)], 'precondition: the part is tombstoned, not gone');
+
+            await md_store.delete_mappings_of_objects([obj._id]);
+
+            assert.strictEqual((await md_store.find_deleted_parts_chunk_ids(obj)).length, 0,
+                'the tombstoned parts must be gone too');
+            await assert.rejects(md_store.find_multipart_by_id(multipart_id),
+                'and the tombstoned multipart');
+        });
+
+        mocha.it('handles an empty batch without touching the database', async function() {
+            const { chunk_ids, unreferenced } = await reclaim_mappings(md_store, []);
+            assert.deepStrictEqual(chunk_ids, []);
+            assert.deepStrictEqual(unreferenced, []);
+        });
+
+        mocha.it('map_deleter stamps rather than deletes, on the per-object paths too',
+            async function() {
+                const store = MDStore.instance();
+                const { obj, chunk } = await make_deleted_object({ store });
+
+                await map_deleter.delete_object_mappings(obj);
+
+                const row = await read_chunk(chunk._id, store);
+                assert.ok(row.pending_delete, 'every path that drops a mapping must queue the chunk');
+                assert.ok(!row.deleted, 'no path may delete a chunk without the grace period');
+            });
+    });
+
+    ////////////////////////////////////////////////////////////////////////
+    mocha.describe('the chunk sweep', function() {
+
+        /** queue a chunk with a stamp of the given age */
+        async function make_queued_chunk(stamped_millis_ago = 0) {
+            const { obj, chunk } = await make_deleted_object();
+            await reclaim_mappings(md_store, [obj._id]);
+            if (stamped_millis_ago) {
+                await md_store.update_chunk_by_id(chunk._id,
+                    { pending_delete: new Date(Date.now() - stamped_millis_ago) });
+            }
+            return chunk;
+        }
+
+        mocha.it('returns the queue oldest first, and skips deleted chunks', async function() {
+            const older = await make_queued_chunk(60 * 1000);
+            const newer = await make_queued_chunk(0);
+            const gone = await make_queued_chunk(30 * 1000);
+            await md_store.delete_chunks_by_ids([gone._id]);
+
+            const page = await md_store.find_chunks_pending_delete(100);
+            const ids = page.map(c => String(c._id));
+            assert.ok(ids.includes(String(older._id)) && ids.includes(String(newer._id)));
+            assert.ok(!ids.includes(String(gone._id)),
+                'a chunk deleted by another path must leave the queue, not sit in it forever');
+            assert.ok(ids.indexOf(String(older._id)) < ids.indexOf(String(newer._id)),
+                'oldest first, so a backlog drains in order instead of starving');
+        });
+
+        mocha.it('deletes the chunk and its blocks together', async function() {
+            const chunk = await make_queued_chunk();
+
+            await md_store.delete_stamped_chunks_and_blocks([chunk._id]);
+
+            const row = await read_chunk(chunk._id);
+            assert.ok(row.deleted, 'the chunk is gone');
+            assert.ok(!row.pending_delete, 'and leaves the queue');
+            assert.ok(!row.dedup_key);
+            const blocks = await md_store.find_blocks_of_chunks([chunk._id]);
+            assert.ok(blocks.every(b => b.deleted),
+                'the blocks go in the same transaction - a crash must never leave ' +
+                'live blocks under a deleted chunk');
+        });
+
+        mocha.it('takes a chunk out of the queue when it has a part again', async function() {
+            const chunk = await make_queued_chunk();
+            const owner = await make_live_object();
+            await md_store.insert_parts([make_part(md_store, owner._id, chunk._id)]);
+
+            await md_store.unstamp_chunks([chunk._id]);
+
+            const row = await read_chunk(chunk._id);
+            assert.ok(!row.pending_delete, 'back in service');
+            assert.ok(!row.deleted);
+            assert.deepStrictEqual(row.dedup_key, row.digest,
+                'dedup_key is restored from digest, so the chunk can be deduped against again');
+        });
+
+        mocha.it('does not invent a dedup_key for a chunk that has no digest', async function() {
+            const obj = await make_live_object();
+            const chunk = {
+                _id: md_store.make_md_id(), system: system_id, bucket: bucket_id,
+                size: 100, frag_size: 100, frags: [{ _id: md_store.make_md_id() }],
+            };
+            await md_store.insert_chunks([chunk]);
+            await md_store.insert_parts([make_part(md_store, obj._id, chunk._id)]);
+            await md_store.update_object_by_id(obj._id, { deleted: new Date() });
+            await reclaim_mappings(md_store, [obj._id]);
+
+            await md_store.unstamp_chunks([chunk._id]);
+
+            const row = await read_chunk(chunk._id);
+            assert.ok(!row.pending_delete);
+            assert.ok(!row.dedup_key, 'no digest means no dedup_key to restore');
+        });
+
+        mocha.it('does nothing when given nothing', async function() {
+            await md_store.unstamp_chunks([]);
+            assert.strictEqual(await md_store.delete_stamped_chunks_and_blocks([]), 0);
+        });
+    });
+
+    ////////////////////////////////////////////////////////////////////////
+    mocha.describe('the grace period', function() {
+
+        /**
+         * The grace is what replaces row locking in this design, so these are
+         * the tests that justify the absence of locks.
+         */
+
+        mocha.it('does not pick up an object that was deleted just now', async function() {
+            config.RECLAIM_GRACE = 5 * 60 * 1000;
+            const { obj } = await make_deleted_object();
+
+            const found = await md_store.find_unreclaimed_objects(100);
+
+            assert.ok(!found.some(o => String(o._id) === String(obj._id)),
+                'an upload that just checked this object must have time to commit its ' +
+                'parts before the reclaimer may touch it');
+        });
+
+        mocha.it('picks the object up once the grace has passed', async function() {
+            config.RECLAIM_GRACE = 5 * 60 * 1000;
+            const { obj } = await make_deleted_object({ deleted_millis_ago: 10 * 60 * 1000 });
+
+            const found = await md_store.find_unreclaimed_objects(100);
+
+            assert.ok(found.some(o => String(o._id) === String(obj._id)));
+        });
+
+        mocha.it('does not delete a chunk that is still inside its grace', async function() {
+            config.RECLAIM_GRACE = 5 * 60 * 1000;
+            const reclaimer = new ObjectsReclaimer({ name: 'test_grace', client: undefined });
+            const store = MDStore.instance();
+            const { obj, chunk } = await make_deleted_object({ store });
+            await map_deleter.delete_object_mappings(obj);
+            assert.ok((await read_chunk(chunk._id, store)).pending_delete, 'precondition: queued');
+
+            await reclaimer.sweep_pending_delete_chunks();
+
+            const row = await read_chunk(chunk._id, store);
+            assert.ok(!row.deleted, 'still inside the grace');
+            assert.ok(row.pending_delete, 'and still queued for a later cycle');
+        });
+
+        mocha.it('deletes the chunk once its grace has passed', async function() {
+            const reclaimer = new ObjectsReclaimer({ name: 'test_grace_passed', client: undefined });
+            const store = MDStore.instance();
+            const { obj, chunk } = await make_deleted_object({ store });
+            await map_deleter.delete_object_mappings(obj);
+
+            config.RECLAIM_GRACE = 0;
+            await reclaimer.sweep_pending_delete_chunks();
+
+            const row = await read_chunk(chunk._id, store);
+            assert.ok(row.deleted, 'the grace has passed, the chunk goes');
+            const blocks = await store.find_blocks_of_chunks([chunk._id]);
+            assert.ok(blocks.every(b => b.deleted));
+        });
+
+        mocha.it('hands a ripe chunk back if it gained a part', async function() {
+            const reclaimer = new ObjectsReclaimer({ name: 'test_grace_ref', client: undefined });
+            const store = MDStore.instance();
+            const { obj, chunk } = await make_deleted_object({ store });
+            await map_deleter.delete_object_mappings(obj);
+            const owner = await make_live_object({ store });
+            await store.insert_parts([make_part(store, owner._id, chunk._id)]);
+
+            config.RECLAIM_GRACE = 0;
+            await reclaimer.sweep_pending_delete_chunks();
+
+            const row = await read_chunk(chunk._id, store);
+            assert.ok(!row.deleted, 'a chunk in use is never deleted, however ripe its stamp');
+            assert.ok(!row.pending_delete, 'and it leaves the queue so later sweeps stop rescanning it');
+        });
+    });
+
+    ////////////////////////////////////////////////////////////////////////
+    mocha.describe('upload guards', function() {
+
+        /**
+         * The reclaimer can only be lock-free because the upload paths refuse to
+         * attach a mapping to something it has already claimed. These are the
+         * checks that make that true, and the reason the whole design holds:
+         * a part written onto a reclaimed object can never be collected, since
+         * finding one would mean scanning every part row in the system.
+         */
+
+        mocha.it('refuses to write to an object that was deleted', async function() {
+            const { obj } = await make_deleted_object();
+            const live = await make_live_object();
+
+            const dead = await md_store.find_objects_not_writable([obj._id, live._id]);
+
+            assert.deepStrictEqual(dead.map(String), [String(obj._id)]);
+        });
+
+        mocha.it('refuses to write to an object that does not exist at all', async function() {
+            const missing = md_store.make_md_id();
+
+            const dead = await md_store.find_objects_not_writable([missing]);
+
+            assert.deepStrictEqual(dead.map(String), [String(missing)],
+                'a missing row is as unwritable as a deleted one');
+        });
+
+        mocha.it('lets an ordinary upload through', async function() {
+            const live = await make_live_object();
+            assert.deepStrictEqual(await md_store.find_objects_not_writable([live._id]), []);
+            assert.deepStrictEqual(await md_store.find_objects_not_writable([]), []);
+        });
+
+        mocha.it('refuses to reference a chunk that is queued for deletion', async function() {
+            const { obj, chunk } = await make_deleted_object();
+            const usable = await make_chunk();
+            await reclaim_mappings(md_store, [obj._id]);
+
+            const unusable = await md_store.find_chunks_not_referenceable([chunk._id, usable._id]);
+
+            assert.deepStrictEqual(unusable.map(String), [String(chunk._id)],
+                'a copy must not point new parts at a chunk on its way out');
+        });
+
+        mocha.it('refuses to reference a chunk that is already deleted or missing', async function() {
+            const gone = await make_chunk();
+            await md_store.delete_chunks_by_ids([gone._id]);
+            const missing = md_store.make_md_id();
+
+            const unusable = await md_store.find_chunks_not_referenceable([gone._id, missing]);
+
+            assert.strictEqual(unusable.length, 2);
+        });
+
+        mocha.it('lets an ordinary copy through', async function() {
+            const usable = await make_chunk();
+            assert.deepStrictEqual(await md_store.find_chunks_not_referenceable([usable._id]), []);
+            assert.deepStrictEqual(await md_store.find_chunks_not_referenceable([]), []);
+        });
+    });
+
+    ////////////////////////////////////////////////////////////////////////
+    mocha.describe('end to end', function() {
+
+        mocha.it('releases a batch and leaves no chunk or block behind', async function() {
+            const reclaimer = new ObjectsReclaimer({ name: 'test_e2e', client: undefined });
+            const store = MDStore.instance();
+            const made = [];
+            for (let i = 0; i < 3; i++) {
+                made.push(await make_deleted_object({ store, deleted_millis_ago: 10 * 60 * 1000 }));
+            }
+
+            // one full cycle releases the mappings and queues the chunks, the
+            // next deletes them once the grace is out of the way
+            config.RECLAIM_GRACE = 5 * 60 * 1000;
+            await reclaimer.reclaim_deleted_objects();
+            for (const { obj, chunk } of made) {
+                assert.strictEqual((await store.find_all_parts_of_object(obj)).length, 0);
+                assert.ok((await read_chunk(chunk._id, store)).pending_delete);
+                const after = await store.find_object_by_id(obj._id);
+                assert.ok(after.reclaimed, 'the object is done');
+            }
+
+            config.RECLAIM_GRACE = 0;
+            await reclaimer.sweep_pending_delete_chunks();
+            for (const { chunk } of made) {
+                assert.ok((await read_chunk(chunk._id, store)).deleted, 'chunk collected');
+                const blocks = await store.find_blocks_of_chunks([chunk._id]);
+                assert.ok(blocks.every(b => b.deleted), 'blocks collected');
+            }
+        });
+
+        mocha.it('a late part keeps its chunk alive, and the guards stop it being written',
+            async function() {
+                const reclaimer = new ObjectsReclaimer({ name: 'test_e2e_late', client: undefined });
+                const store = MDStore.instance();
+                const { obj, chunk } = await make_deleted_object({
+                    store, deleted_millis_ago: 10 * 60 * 1000,
+                });
+
+                config.RECLAIM_GRACE = 5 * 60 * 1000;
+                await reclaimer.reclaim_deleted_objects();
+
+                // the object is retired now, so nothing may attach to it - this is
+                // the check that keeps a part from being stranded on it forever
+                assert.deepStrictEqual(
+                    (await store.find_objects_not_writable([obj._id])).map(String),
+                    [String(obj._id)]);
+                // and its chunk is queued, so a copy may not point at it either
+                assert.deepStrictEqual(
+                    (await store.find_chunks_not_referenceable([chunk._id])).map(String),
+                    [String(chunk._id)]);
+
+                // if one did land anyway, the sweep hands the chunk back rather
+                // than deleting data that is in use
+                const owner = await make_live_object({ store });
+                await store.insert_parts([make_part(store, owner._id, chunk._id)]);
+                config.RECLAIM_GRACE = 0;
+                await reclaimer.sweep_pending_delete_chunks();
+                const row = await read_chunk(chunk._id, store);
+                assert.ok(!row.deleted, 'the part is live, so the chunk stays');
+                assert.ok(!row.pending_delete, 'and it leaves the queue');
+            });
+    });
+});

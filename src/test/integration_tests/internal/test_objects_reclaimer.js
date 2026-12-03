@@ -69,7 +69,9 @@ mocha.describe('ObjectsReclaimer', function() {
             const obj = await upload_and_patch(BUCKET, {
                 storage_class: CONSTANTS.ARCHIVE.STORAGE_CLASS.DEEP_ARCHIVE,
                 restore_status: { ongoing: true },
-                deleted: new Date(),
+                // older than the reclaim grace - the reclaimer deliberately
+                // leaves freshly deleted objects alone for config.RECLAIM_GRACE
+                deleted: new Date(Date.now() - config.RECLAIM_GRACE - 1000),
             });
 
             const res = await reclaimer.reclaim_deleted_objects();
@@ -96,7 +98,8 @@ mocha.describe('ObjectsReclaimer', function() {
                         storage_class: 'STANDARD',
                     },
                 },
-                deleted: new Date(),
+                // older than the reclaim grace, see above
+                deleted: new Date(Date.now() - config.RECLAIM_GRACE - 1000),
             });
 
             const res = await reclaimer.reclaim_deleted_objects();

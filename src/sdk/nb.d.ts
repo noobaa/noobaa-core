@@ -308,6 +308,7 @@ interface LocationInfo {
 
 interface Chunk {
     readonly _id: ID;
+    readonly pending_delete?: Date;
     readonly bucket_id: ID;
     readonly tier_id: ID;
     readonly size: number;
@@ -649,6 +650,7 @@ interface ChunkSchemaDB {
     _id: ID;
     system: ID;
     deleted?: Date;
+    pending_delete?: Date;
     bucket: ID;
     tier: ID;
     tier_lru: Date;
@@ -865,6 +867,7 @@ interface MultiTableBulkOp {
     length: number;
     transaction_lock?: string;
     insert_many(entries: { table: DBCollection, docs: object[] }[]): this;
+    update_many(table: DBCollection, selector: object, update: object): this;
     insert(table: DBCollection, doc: object): this;
     findAndUpdateOne(table: DBCollection, find: object, update: object): this;
     findAndRemoveOne(table: DBCollection, find: object): this;

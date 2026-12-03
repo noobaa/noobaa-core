@@ -489,6 +489,18 @@ config.OBJECT_RECLAIMER_BATCH_SIZE = 100;
 config.OBJECT_RECLAIMER_BATCH_DELAY = 100;
 config.OBJECT_RECLAIMER_ERROR_DELAY = 3000;
 config.OBJECT_RECLAIMER_ABORT_CONCURRENCY = 100;
+// How many chunks the reclaimer's chunk sweep looks at per cycle.
+config.OBJECT_RECLAIMER_CHUNK_BATCH_SIZE = 1000;
+// How long a deleted object, and a chunk that lost its last part, are left alone
+// before the reclaimer may touch them.
+//
+// This is the margin that lets every liveness check on the upload path be a plain
+// indexed SELECT instead of a row lock. A writer that reads its object (or its
+// chunk) as live knows the reclaimer cannot destroy it for at least this long,
+// which is far longer than the writer needs to commit its parts. Raising it only
+// delays space reclamation; lowering it below the time an upload can take between
+// its check and its commit is what would be unsafe.
+config.RECLAIM_GRACE = 5 * 60 * 1000;
 
 
 //////////////////

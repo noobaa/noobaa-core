@@ -10,6 +10,8 @@ const P = require('../../util/promise');
 const dbg = require('../../util/debug_module')(__filename);
 const config = require('../../../config');
 const mapper = require('./mapper');
+const db_client = require('../../util/db_client');
+const { RpcError } = require('../../rpc');
 const MDStore = require('./md_store').MDStore;
 const time_utils = require('../../util/time_utils');
 const size_utils = require('../../util/size_utils');
@@ -239,7 +241,7 @@ class PutMapping {
      * @param {Object} props
      * @param {nb.Chunk[]} props.chunks
      * @param {nb.Tier} [props.move_to_tier]
-     * @param {Object} [props.deferred_object_md]
+     * @param {{ _id?: nb.ID, [key: string]: any }} [props.deferred_object_md]
      * @param {Object} [props.deferred_multipart_md]
      */
     constructor(props) {
@@ -364,7 +366,43 @@ class PutMapping {
         this.new_blocks.push(block.to_db());
     }
 
+    /**
+     * The objects these new parts attach to, excluding one this same request is
+     * creating - that object is live by definition, it does not exist yet
+     * anywhere else.
+     * @returns {nb.ID[]}
+     */
+    get_existing_obj_ids() {
+        const obj_ids = db_client.instance().uniq_ids(this.new_parts, 'obj');
+        const deferred_id = this.deferred_object_md?._id;
+        if (!deferred_id) return obj_ids;
+        return obj_ids.filter(obj_id => String(obj_id) !== String(deferred_id));
+    }
+
+    /**
+     * GetMapping runs, then the client writes its blocks to the agents, then it
+     * comes back here. That can take minutes, and the object can be deleted in
+     * the meantime - aborting a multipart upload while one of its parts is still
+     * in flight is the ordinary way it happens.
+     *
+     * Nothing else on this path looks at the object row, and a part written onto
+     * an object the reclaimer has already retired can never be collected, so the
+     * check has to be here. It is a plain indexed read rather than a lock,
+     * because the reclaimer leaves a deleted object alone for
+     * config.RECLAIM_GRACE before touching it - far longer than the gap between
+     * this check and the insert below.
+     */
+    async check_objects_live() {
+        const obj_ids = this.get_existing_obj_ids();
+        const dead = await MDStore.instance().find_objects_not_writable(obj_ids);
+        if (dead.length) {
+            throw new RpcError('NO_SUCH_UPLOAD',
+                `object was deleted while the upload was in flight: ${dead.join(', ')}`);
+        }
+    }
+
     async update_db() {
+        await this.check_objects_live();
         // Single CTE transaction for chunks/parts/blocks (+ optional deferred object insert on first large batch).
         await MDStore.instance().insert_mappings_in_transaction({
             object_md: this.deferred_object_md,

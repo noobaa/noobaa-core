@@ -2042,6 +2042,13 @@ class PostgresClient extends EventEmitter {
                 ...new_pool_params,
                 max: pool.size,
                 connectionTimeoutMillis: config.POSTGRES_CONNECTION_TIMEOUT_MS,
+                // connectionTimeoutMillis only bounds *acquiring* a connection. A query already
+                // written to a socket whose peer vanished waited forever: while we are only
+                // waiting to read there is no unacknowledged data for the kernel to retransmit,
+                // so no TCP timer ever expires and keepalive probes are the only signal that the
+                // connection is dead. See DFBUGS-12607.
+                keepAlive: true,
+                keepAliveInitialDelayMillis: config.POSTGRES_TCP_KEEPALIVE_DELAY_MS,
             });
             if (!pool._error_listener) {
                 pool.error_listener = err => {

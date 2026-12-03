@@ -291,4 +291,54 @@ mocha.describe('semaphore', function() {
         }
     });
 
+    // Regression: surround() used to `return Promise.race(...)` without awaiting it when
+    // work_timeout was set. In an async function `return promise` inside try/finally runs the
+    // finally - and therefore release() - immediately, before the work settles, so the permit
+    // was handed to the next waiter as soon as the work started. Mutual exclusion was lost
+    // completely. The existing work_timeout test above did not catch it because the race still
+    // rejects with the right error either way; only concurrency reveals it.
+    mocha.it('should keep mutual exclusion when work_timeout is set', async function() {
+        // work_timeout is far longer than the work, so it must never fire here
+        const sem = new semaphore.Semaphore(1, { work_timeout: 10000 });
+        let concurrent = 0;
+        let max_concurrent = 0;
+
+        const task = async () => sem.surround(async () => {
+            concurrent += 1;
+            max_concurrent = Math.max(max_concurrent, concurrent);
+            await delay(20);
+            concurrent -= 1;
+        });
+
+        await Promise.all([task(), task(), task()]);
+
+        assert.strictEqual(max_concurrent, 1,
+            `Semaphore(1) allowed ${max_concurrent} concurrent workers - the permit is being released before the work completes`);
+        assert.strictEqual(sem.value, 1);
+        assert.strictEqual(sem.length, 0);
+        assert.strictEqual(sem.waiting_value, 0);
+    });
+
+    mocha.it('should keep mutual exclusion in surround_count when work_timeout is set', async function() {
+        const sem = new semaphore.Semaphore(2, { work_timeout: 10000 });
+        let concurrent = 0;
+        let max_concurrent = 0;
+
+        // each worker takes both permits, so they must still run one at a time
+        const task = async () => sem.surround_count(2, async () => {
+            concurrent += 1;
+            max_concurrent = Math.max(max_concurrent, concurrent);
+            await delay(20);
+            concurrent -= 1;
+        });
+
+        await Promise.all([task(), task(), task()]);
+
+        assert.strictEqual(max_concurrent, 1,
+            `surround_count allowed ${max_concurrent} concurrent workers - the permits are being released before the work completes`);
+        assert.strictEqual(sem.value, 2);
+        assert.strictEqual(sem.length, 0);
+        assert.strictEqual(sem.waiting_value, 0);
+    });
+
 });

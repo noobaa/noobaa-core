@@ -492,9 +492,12 @@ mocha.describe('RPC', function() {
     mocha.describe('N2N transports', function() {
         /** @type {boolean} */
         let rollback_prev;
+        /** @type {boolean} */
+        let tls_disabled_prev;
 
         mocha.beforeEach(function() {
             rollback_prev = config.ROLLBACK_N2N_TO_ICE;
+            tls_disabled_prev = config.N2N_TLS_DISABLED;
         });
 
         // Close connections while ROLLBACK_N2N_TO_ICE still matches this test, then restore.
@@ -503,29 +506,36 @@ mocha.describe('RPC', function() {
             if (rpc) rpc.disconnect_all();
             await set_immediate();
             config.ROLLBACK_N2N_TO_ICE = rollback_prev;
+            config.N2N_TLS_DISABLED = tls_disabled_prev;
         });
 
-        mocha.it('N2N WSS', async function() {
-            config.ROLLBACK_N2N_TO_ICE = false;
-            rpc.register_service(test_api, make_server());
-            const { n2n_agents, ssl_context, n2n_client_b } = setup_n2n_wss_agents(rpc);
-            await n2n_agents.a.start_shared_wss_listen(0, ssl_context);
-            await n2n_agents.b.start_shared_wss_listen(0, ssl_context);
-            assert.strictEqual(n2n_agents.a.n2n_config.wss_port, n2n_agents.b.n2n_config.wss_port);
+        mocha.it('N2N RPC over wss://', n2n_ws_tester(false));
+        mocha.it('N2N RPC over ws://', n2n_ws_tester(true));
 
-            try {
-                // Dial A→B over the shared WSS listen.
-                const res = await n2n_client_b.test.get(_.cloneDeep(PARAMS));
-                assert.deepEqual(res, REPLY);
-            } finally {
-                // Close N2N conns under ROLLBACK_N2N_TO_ICE=false before tearing down listen
-                rpc.disconnect_all();
-                n2n_agents.b.stop_wss_server();
-                n2n_agents.a.stop_wss_server();
-                // Allow async ws/tls close to finish so mocha can exit without --exit
-                await set_immediate();
-            }
-        });
+        /** @param {boolean} tls_disabled */
+        function n2n_ws_tester(tls_disabled) {
+            return async function() {
+                config.ROLLBACK_N2N_TO_ICE = false;
+                config.N2N_TLS_DISABLED = tls_disabled;
+                rpc.register_service(test_api, make_server());
+                const { n2n_agents, ssl_context, n2n_client_b } = setup_n2n_wss_agents(rpc);
+                const create_https = mock.method(https, 'createServer');
+                try {
+                    await n2n_agents.a.start_shared_wss_listen(0, ssl_context);
+                    await n2n_agents.b.start_shared_wss_listen(0, ssl_context);
+                    assert.strictEqual(create_https.mock.callCount(), tls_disabled ? 0 : 1);
+                    assert.strictEqual(n2n_agents.a.n2n_config.wss_port, n2n_agents.b.n2n_config.wss_port);
+                    const res = await n2n_client_b.test.get(_.cloneDeep(PARAMS));
+                    assert.deepEqual(res, REPLY);
+                } finally {
+                    create_https.mock.restore();
+                    rpc.disconnect_all();
+                    n2n_agents.b.stop_wss_server();
+                    n2n_agents.a.stop_wss_server();
+                    await set_immediate();
+                }
+            };
+        }
 
         mocha.it('N2N WSS preserves established RPC connections on listener errors and closes', async function() {
             config.ROLLBACK_N2N_TO_ICE = false;
@@ -670,34 +680,28 @@ mocha.describe('RPC', function() {
         //     tcp_transient_passive: false,
         //     tcp_simultaneous_open: false,
         // }));
-        mocha.it('N2N ICE TCP', n2n_ice_tester({
+        const n2n_ice_port_config = {
             tcp_active: true,
             tcp_permanent_passive: {
                 min: 40400,
                 max: 50500,
             },
-            tcp_tls: false,
             udp_port: false,
-        }));
-
-        mocha.it('N2N ICE TLS', n2n_ice_tester({
-            tcp_active: true,
-            tcp_permanent_passive: {
-                min: 40400,
-                max: 50500,
-            },
-            tcp_tls: true,
-            udp_port: false,
-        }));
+        };
+        mocha.it('N2N ICE TCP', n2n_ice_tester({ ...n2n_ice_port_config, tcp_tls: false }));
+        mocha.it('N2N ICE TLS', n2n_ice_tester({ ...n2n_ice_port_config, tcp_tls: true }));
+        mocha.it('N2N ICE TCP with N2N_TLS_DISABLED', n2n_ice_tester({ ...n2n_ice_port_config, tcp_tls: true }, true));
 
         /**
          * Run an N2N RPC call over legacy ICE with ROLLBACK_N2N_TO_ICE enabled for the test
          * @param {object} n2n_config
+         * @param {boolean} [tls_disabled]
          * @returns {function(): Promise}
          */
-        function n2n_ice_tester(n2n_config) {
+        function n2n_ice_tester(n2n_config, tls_disabled = false) {
             return async function() {
                 config.ROLLBACK_N2N_TO_ICE = true;
+                config.N2N_TLS_DISABLED = tls_disabled;
                 rpc.register_service(test_api, make_server());
                 let tcp_server;
                 const ADDR = 'n2n://testrpc';
@@ -705,6 +709,7 @@ mocha.describe('RPC', function() {
                 n2n_agent.set_rpc_address(ADDR);
                 n2n_agent.update_n2n_config(n2n_config);
                 try {
+                    if (tls_disabled) assert.strictEqual(n2n_agent.n2n_config.tcp_tls, false);
                     tcp_server = await rpc.register_tcp_transport(0);
                     /** @type {any} */
                     const n2n_client = rpc.new_client({
@@ -1184,6 +1189,143 @@ mocha.describe('N2N WSS offered addresses', function() {
             interfaces.mock.restore();
             local_address.mock.restore();
         }
+    });
+});
+
+mocha.describe('N2N_TLS_DISABLED', function() {
+    /** @type {boolean} */
+    let tls_disabled_prev;
+    /** @type {boolean} */
+    let rollback_prev;
+
+    mocha.beforeEach(function() {
+        tls_disabled_prev = config.N2N_TLS_DISABLED;
+        rollback_prev = config.ROLLBACK_N2N_TO_ICE;
+    });
+
+    mocha.afterEach(function() {
+        config.N2N_TLS_DISABLED = tls_disabled_prev;
+        config.ROLLBACK_N2N_TO_ICE = rollback_prev;
+    });
+
+    /**
+     * Offer one loopback endpoint, bypassing the host's real interfaces.
+     * @returns {string[]}
+     */
+    function gather_loopback_endpoints() {
+        const interfaces = mock.method(os, 'networkInterfaces', () => ({
+            lo0: [{ address: '127.0.0.1', internal: true, family: 'IPv4', netmask: '', mac: '', cidr: null }],
+        }));
+        try {
+            return n2n_wss.gather_wss_endpoints({ wss_port: 60101 });
+        } finally {
+            interfaces.mock.restore();
+        }
+    }
+
+    mocha.it('advertises wss:// when the flag is off', function() {
+        config.N2N_TLS_DISABLED = false;
+        assert.deepStrictEqual(gather_loopback_endpoints(), ['wss://127.0.0.1:60101/']);
+    });
+
+    mocha.it('advertises ws:// when the flag is on', function() {
+        config.N2N_TLS_DISABLED = true;
+        assert.deepStrictEqual(gather_loopback_endpoints(), ['ws://127.0.0.1:60101/']);
+    });
+
+    mocha.it('advertises nothing without a listen port, under either flag value', function() {
+        for (const flag of [false, true]) {
+            config.N2N_TLS_DISABLED = flag;
+            assert.deepStrictEqual(n2n_wss.gather_wss_endpoints({ wss_port: undefined }), []);
+        }
+    });
+
+    // The acceptor picks the transport and advertises it, so a dialer must take both
+    // schemes no matter what its own flag says - that is what makes this a rolling change.
+    mocha.it('accepts both ws: and wss: endpoints regardless of its own flag', function() {
+        const endpoints = ['ws://127.0.0.1:60101/', 'wss://127.0.0.1:60102/'];
+        for (const flag of [false, true]) {
+            config.N2N_TLS_DISABLED = flag;
+            assert.deepStrictEqual(n2n_wss.filter_acceptable_endpoints(endpoints, {}), endpoints);
+        }
+    });
+
+    mocha.it('rejects non-websocket and malformed endpoints', function() {
+        config.N2N_TLS_DISABLED = true;
+        assert.deepStrictEqual(n2n_wss.filter_acceptable_endpoints([
+            'http://127.0.0.1:60101/',
+            'https://127.0.0.1:60101/',
+            'tcp://127.0.0.1:60101/',
+            'n2n://peer',
+            'not a url',
+            '',
+        ], {}), []);
+    });
+
+    mocha.it('still applies the IP family filters to ws: endpoints', function() {
+        config.N2N_TLS_DISABLED = true;
+        const endpoints = ['ws://127.0.0.1:60101/', 'ws://[::1]:60101/'];
+        assert.deepStrictEqual(
+            n2n_wss.filter_acceptable_endpoints(endpoints, { accept_ipv6: false }),
+            ['ws://127.0.0.1:60101/']);
+        assert.deepStrictEqual(
+            n2n_wss.filter_acceptable_endpoints(endpoints, { accept_ipv4: false }),
+            ['ws://[::1]:60101/']);
+    });
+
+    mocha.it('defaults the ICE tcp_tls to the inverse of the flag', function() {
+        config.ROLLBACK_N2N_TO_ICE = true;
+        /** @returns {boolean} */
+        const agent_tcp_tls = () => new RpcN2NAgent({ send_signal: async () => undefined })
+            .n2n_config.tcp_tls;
+        config.N2N_TLS_DISABLED = false;
+        assert.strictEqual(agent_tcp_tls(), true);
+        config.N2N_TLS_DISABLED = true;
+        assert.strictEqual(agent_tcp_tls(), false);
+    });
+
+    // system.n2n_config persists tcp_tls=true and nodes_monitor overlays it onto agent_info,
+    // so an agent with the flag set must not let a pushed value turn TLS back on - and must
+    // not tear down live connections on every monitor pass that pushes it.
+    mocha.it('ignores a pushed tcp_tls=true and skips the reset if the other settings match', function() {
+        config.ROLLBACK_N2N_TO_ICE = true;
+        config.N2N_TLS_DISABLED = true;
+        const agent = new RpcN2NAgent({ send_signal: async () => undefined });
+        let resets = 0;
+        agent.on('reset_n2n', () => { resets += 1; });
+
+        const pushed_config = { ...agent.get_plain_n2n_config(), tcp_tls: true };
+        agent.update_n2n_config(pushed_config);
+        assert.strictEqual(agent.n2n_config.tcp_tls, false);
+        assert.strictEqual(resets, 0);
+
+        // A real change still applies and still resets, with the pinned key stripped out.
+        agent.update_n2n_config({ ...pushed_config, tcp_active: false });
+        assert.strictEqual(agent.n2n_config.tcp_tls, false);
+        assert.strictEqual(agent.n2n_config.tcp_active, false);
+        assert.strictEqual(resets, 1);
+    });
+
+    mocha.it('applies a pushed tcp_tls when the flag is off', function() {
+        config.ROLLBACK_N2N_TO_ICE = true;
+        config.N2N_TLS_DISABLED = false;
+        const agent = new RpcN2NAgent({ send_signal: async () => undefined });
+        let resets = 0;
+        agent.on('reset_n2n', () => { resets += 1; });
+
+        // An explicit false from system.n2n_config must be preserved, not forced back to true.
+        agent.update_n2n_config({ tcp_tls: false });
+        assert.strictEqual(agent.n2n_config.tcp_tls, false);
+        agent.update_n2n_config({ tcp_tls: true });
+        assert.strictEqual(agent.n2n_config.tcp_tls, true);
+        assert.strictEqual(resets, 2);
+    });
+
+    mocha.it('preserves the legacy tcp_tls configuration during a WebSocket rollout', function() {
+        config.ROLLBACK_N2N_TO_ICE = false;
+        config.N2N_TLS_DISABLED = true;
+        const agent = new RpcN2NAgent({ send_signal: async () => undefined });
+        assert.strictEqual(agent.n2n_config.tcp_tls, true);
     });
 });
 

@@ -98,8 +98,11 @@ function collect_offer_addresses(n2n_config) {
 }
 
 /**
- * Build wss:// URLs for this agent's single WSS listen port.
+ * Build ws:// or wss:// URLs for this agent's single WS listen port.
  * One agent has one listen (wss_port) but may be reachable via several addresses.
+ * The scheme must match what rpc_n2n_agent bound: http when config.N2N_TLS_DISABLED,
+ * https otherwise. The dialer takes TLS from this scheme, so the acceptor decides
+ * the transport for the connection.
  * @param {N2NWssConfig} n2n_config
  * @returns {string[]}
  */
@@ -107,9 +110,10 @@ function gather_wss_endpoints(n2n_config) {
     const port = n2n_config.wss_port;
     if (!port) return [];
 
+    const protocol = config.N2N_TLS_DISABLED ? 'ws' : 'wss';
     return collect_offer_addresses(n2n_config).map(address =>
         url_utils.construct_url({
-            protocol: 'wss',
+            protocol,
             hostname: address,
             port,
         }).href
@@ -117,17 +121,7 @@ function gather_wss_endpoints(n2n_config) {
 }
 
 /**
- * Parse hostname from a wss endpoint, without IPv6 URL brackets
- * @param {string} endpoint
- * @returns {string}
- */
-function hostname_from_endpoint(endpoint) {
-    const { hostname } = new URL(endpoint);
-    return hostname.startsWith('[') ? hostname.slice(1, -1) : hostname;
-}
-
-/**
- * Filter remote endpoints by accept_ipv4 / accept_ipv6
+ * Filter remote endpoints by scheme and by accept_ipv4 / accept_ipv6
  * @param {string[]} endpoints
  * @param {N2NWssConfig} n2n_config
  * @returns {string[]}
@@ -135,8 +129,10 @@ function hostname_from_endpoint(endpoint) {
 function filter_acceptable_endpoints(endpoints, n2n_config) {
     return endpoints.filter(endpoint => {
         try {
-            if (new URL(endpoint).protocol !== 'wss:') return false;
-            const address = hostname_from_endpoint(endpoint);
+            const { protocol, hostname } = new URL(endpoint);
+            // The listener's advertised scheme determines whether the connection uses TLS.
+            if (protocol !== 'ws:' && protocol !== 'wss:') return false;
+            const address = hostname.startsWith('[') ? hostname.slice(1, -1) : hostname;
             if (net.isIPv4(address) && n2n_config.accept_ipv4 === false) return false;
             if (net.isIPv6(address) && n2n_config.accept_ipv6 === false) return false;
             return true;
@@ -248,15 +244,14 @@ function start_dial_attempt(endpoint, session_id, connid) {
     const ws = new WS(endpoint, [], {
         // Same as ICE n2n_config.ssl_options.rejectUnauthorized: false —
         // agents use self-signed certs, so peer TLS must not be verified.
+        // Ignored for ws: endpoints, where there is no TLS handshake at all.
         rejectUnauthorized: false,
         perMessageDeflate: false,
         handshakeTimeout: config.N2N_WSS_DIAL_TIMEOUT_MS,
-        // N2N runs inside TLS between our own peers.
-        // Masking (RFC 6455 §5.3) protects HTTP intermediaries from browser-controlled traffic,
-        // which is outside this transport's use case. An all-zero mask lets ws skip
-        // the copy+XOR on send and the unmask on receive.
+        // Masking (RFC 6455 §5.3) protects HTTP intermediaries from browser-controlled traffic.
+        // N2N peers connect directly over both ws: and wss:.
+        // An all-zero mask lets ws skip the copy+XOR on send and the unmask on receive.
         // This deliberately departs from RFC 6455's requirement for an unpredictable mask per frame.
-        // This is added for performance
         generateMask: (/** @type {Buffer} */ mask) => mask.fill(0),
         headers: {
             [SESSION_HEADER]: session_id,
@@ -384,7 +379,8 @@ async function dial_remote_endpoints(n2n_conn, remote_info) {
     }
     bind_ws(n2n_conn, winner.ws);
     n2n_conn.emit('connect');
-    dbg.log0('N2N WSS CONNECTED', winner.endpoint, n2n_conn.connid);
+    dbg.log0('N2N WSS CONNECTED', winner.endpoint,
+        'transport', new URL(winner.endpoint).protocol.slice(0, -1), n2n_conn.connid);
 }
 
 /**
@@ -494,6 +490,7 @@ function stackless_error(msg) {
 
 exports.SESSION_HEADER = SESSION_HEADER;
 exports.gather_wss_endpoints = gather_wss_endpoints;
+exports.filter_acceptable_endpoints = filter_acceptable_endpoints;
 exports.find_dial_winner = find_dial_winner;
 exports.wait_for_dial_winner = wait_for_dial_winner;
 exports.parse_session_id_from_req = parse_session_id_from_req;

@@ -7,8 +7,11 @@ const coretest = require('../../utils/coretest/coretest');
 const { setup, rpc_client, POOL_LIST } = coretest;
 setup({ pools_to_create: [POOL_LIST[1]] });
 
+const fs = require('fs');
+const path = require('path');
 const mocha = require('mocha');
 const assert = require('assert');
+const mongodb = require('mongodb');
 const timer = require('node:timers/promises');
 const { S3 } = require('@aws-sdk/client-s3');
 const { NodeHttpHandler } = require('@smithy/node-http-handler');
@@ -25,8 +28,12 @@ const db_cleaner = require('../../../server/bg_services/db_cleaner');
 const md_aggregator = require('../../../server/bg_services/md_aggregator');
 const system_store_mod = require('../../../server/system_services/system_store');
 const { MDStore } = require('../../../server/object_services/md_store');
+const { MapBuilder } = require('../../../server/object_services/map_builder');
 const map_deleter = require('../../../server/object_services/map_deleter');
 const mapper = require('../../../server/object_services/mapper');
+const { escapeLiteral, build_create_index_sql } = require('../../../util/postgres_client');
+const data_chunk_indexes = require('../../../server/object_services/schemas/data_chunk_indexes');
+const pending_index_script = require('../../../upgrade/upgrade_scripts/6.1.0/create_datachunks_pending_deleted_all_index');
 const { ChunkDB } = require('../../../server/object_services/map_db_types');
 const {
     create_archive_bucket,
@@ -381,7 +388,7 @@ mocha.describe('ObjectsReclaimer', function() {
                 await wait_for_chunk_expiry();
                 const second = await reclaimer.reclaim_deleted_objects();
 
-                assert.strictEqual(second.had_work, false);
+                assert.strictEqual(second.had_work, true);
                 assert.ok(!second.had_errors);
                 assert_chunks_deleted(await chunks_of(snap.chunk_ids), snap.chunk_ids.length);
                 assert_blocks_deleted(await blocks_of(snap.chunk_ids), snap.blocks.length);
@@ -476,7 +483,7 @@ mocha.describe('ObjectsReclaimer', function() {
                         'chunks stay pending until the empty-queue pass',
                     );
                     const second = await reclaimer.reclaim_deleted_objects();
-                    assert.strictEqual(second.had_work, false, 'empty unreclaimed queue still runs phase B');
+                    assert.strictEqual(second.had_work, true, 'phase B deleting expired chunks is work');
                     assert.ok(!second.had_errors);
                     assert.strictEqual(await count_rows_for_bucket(bucket_id, 'datachunks', 'pending'), 0);
                     assert.strictEqual(
@@ -516,6 +523,236 @@ mocha.describe('ObjectsReclaimer', function() {
                     }
                 }
             });
+        });
+    });
+
+    mocha.describe('review defects', function() {
+        mocha.it('rejects a part inserted onto a chunk phase B already deleted', async function() {
+            const restore = save_config(['CHUNKS_DELETE_THRESHOLD']);
+            try {
+                const obj = await upload(200);
+                const snap = await mapping_of(obj);
+                await mark_deleted(obj);
+                config.CHUNKS_DELETE_THRESHOLD = 0;
+                await MDStore.instance().soft_delete_mappings_of_objects([id_of(obj)]);
+                await timer.setTimeout(5);
+                await MDStore.instance().reclaim_mappings_of_objects();
+
+                const [old] = await part_rows(obj);
+                await assert.rejects(() => MDStore.instance().insert_parts([live_part_from(old)]));
+                const parts = await MDStore.instance().find_parts_by_chunk_ids(snap.chunk_ids);
+                const blocks = await blocks_of(snap.chunk_ids);
+                assert.strictEqual(parts.length, 0);
+                assert.ok(blocks.every(block => block.deleted));
+            } finally {
+                restore();
+            }
+        });
+
+        mocha.it('selects expired chunks from the partial pending index', async function() {
+            const queries = [];
+            const restore_bulk = capture_bulk_queries(queries);
+            try {
+                await MDStore.instance().reclaim_mappings_of_objects();
+            } finally {
+                restore_bulk();
+            }
+
+            const pending = data_chunk_indexes.find(index => index.options && index.options.name === 'pending_deleted_all');
+            assert.deepStrictEqual(pending.options.partialFilterExpression, {
+                pending_delete: { $exists: true },
+                deleted: null,
+            });
+            assert.ok(!data_chunk_indexes.some(index => index.options && index.options.name === 'deleted'));
+            assert.ok(queries[0].includes("data ? 'pending_delete'"), 'selection must imply the partial index');
+            assert.ok(
+                queries[0].includes("ORDER BY (c.data->>'pending_delete')::bigint"),
+                'selection must scan oldest stamps first',
+            );
+            assert.ok(
+                !queries.some(sql => sql.includes("data->>'deleted' =")),
+                'block update must not search by deleted text',
+            );
+        });
+
+        mocha.it('hard-deletes objects reclaimed before a lagging aggregator cursor', async function() {
+            const restore = save_config([
+                'DB_CLEANER_CYCLE',
+                'DB_CLEANER_MAX_TOTAL_DOCS',
+                'DB_CLEANER_PARTS_BACK_TIME',
+            ]);
+            const obj = await upload(200);
+            await mark_deleted(obj);
+            const deleted_at = new Date(Date.now() - (60 * 60 * 1000));
+            await MDStore.instance().update_object_by_id(obj._id, { deleted: deleted_at, reclaimed: deleted_at });
+            const restore_cursor = pin_aggregator_cursor(Date.now() - (10 * 60 * 1000));
+            config.DB_CLEANER_CYCLE = 0;
+            config.DB_CLEANER_MAX_TOTAL_DOCS = -1;
+            config.DB_CLEANER_PARTS_BACK_TIME = 150 * 1000;
+            try {
+                await db_cleaner.background_worker();
+                assert.ok(!(await MDStore.instance().find_object_by_id(obj._id)));
+            } finally {
+                restore();
+                restore_cursor();
+            }
+        });
+
+        mocha.it('stamps a shared chunk when two phase A transactions overlap', async function() {
+            const source = await upload(200);
+            const copy = await copy_of(source);
+            const source_map = await mapping_of(source);
+            const copy_map = await mapping_of(copy);
+            assert.deepStrictEqual(chunk_id_strings(source_map), chunk_id_strings(copy_map));
+            await give_dedup_key(source_map.chunk_ids, 'write-skew');
+
+            await with_md_clients(2, async clients => {
+                const deleted_gate = make_gate(2);
+                await Promise.all([source, copy].map(async (obj, index) => {
+                    const client = clients[index];
+                    const store = MDStore.instance();
+                    await client.query('BEGIN');
+                    await client.query(delete_live_parts_sql(obj._id));
+                    await deleted_gate();
+                    // Lock, then stamp. The second transaction waits on the lock
+                    // and builds its stamp after the first commits.
+                    await client.query(store.lock_chunks_of_objects_sql([obj._id]));
+                    await client.query(store.stamp_chunks_of_objects_sql([obj._id]));
+                    await client.query('COMMIT');
+                }));
+            });
+
+            const chunks = await chunks_of(source_map.chunk_ids);
+            assert.ok(chunks.every(chunk => chunk.pending_delete || chunk.deleted));
+        });
+
+        mocha.it('reports work when idle phase B deletes chunks', async function() {
+            const restore = save_config(['CHUNKS_DELETE_THRESHOLD', 'OBJECT_RECLAIMER_CHUNK_BATCH_SIZE']);
+            try {
+                await drain_unreclaimed_queue(reclaimer);
+                const first = await upload(200);
+                const second = await upload(200);
+                await mark_deleted(first);
+                await mark_deleted(second);
+                await MDStore.instance().soft_delete_mappings_of_objects([id_of(first), id_of(second)]);
+                config.CHUNKS_DELETE_THRESHOLD = 0;
+                config.OBJECT_RECLAIMER_CHUNK_BATCH_SIZE = 1;
+                await timer.setTimeout(5);
+
+                const res = await reclaimer.reclaim_deleted_objects();
+                assert.strictEqual(res.had_work, true);
+                assert.strictEqual(await reclaimer.run_batch(), config.OBJECT_RECLAIMER_BATCH_DELAY);
+            } finally {
+                restore();
+            }
+        });
+
+        mocha.it('stamps a partless chunk older than one hour instead of deleting it', async function() {
+            const chunk_id = await insert_old_partless_chunk();
+            await new MapBuilder([chunk_id]).run();
+            const [after] = await chunks_of([chunk_id]);
+            assert.ok(!after.deleted);
+            assert.ok(after.pending_delete);
+            assert.ok(!after.dedup_key);
+        });
+
+        mocha.it('leaves an already stamped partless chunk for phase B', async function() {
+            const chunk_id = await insert_old_partless_chunk({ pending_delete: Date.now() });
+            await new MapBuilder([chunk_id]).run();
+            const [after] = await chunks_of([chunk_id]);
+            assert.ok(!after.deleted);
+            assert.ok(after.pending_delete);
+        });
+
+        mocha.it('builds the pending index from the upgrade script', async function() {
+            const sqls = [];
+            const fake_db = {
+                instance() {
+                    return {
+                        async executeSQL(sql) {
+                            sqls.push(sql);
+                        },
+                    };
+                },
+            };
+            const pending = data_chunk_indexes.find(index => index.options && index.options.name === 'pending_deleted_all');
+            await fake_db.instance().executeSQL(build_create_index_sql('datachunks', pending));
+            await pending_index_script.run({
+                dbg: { log0() { /* upgrade log */ } },
+                db_client: fake_db,
+                table_name: 'datachunks',
+            });
+            const script_sql = sqls[1];
+            const tune_at = script_sql.search(/maintenance_work_mem|max_parallel_maintenance_workers/);
+            const drop_at = script_sql.indexOf('DROP INDEX IF EXISTS idx_btree_datachunks_pending_deleted_all');
+            const create_at = script_sql.search(/CREATE\s+INDEX idx_btree_datachunks_pending_deleted_all/);
+            assert.ok(tune_at >= 0 && tune_at < create_at, 'tuning is set before the script builds the index');
+            assert.ok(drop_at >= 0 && drop_at < create_at, 'script drops the index connect already created');
+            assert.ok(script_sql.includes('DROP INDEX IF EXISTS idx_btree_datachunks_deleted'));
+            assert.ok(!(/CREATE\s+INDEX idx_btree_datachunks_deleted\b/).test(script_sql));
+            assert.ok(script_sql.includes("data ? 'pending_delete'"));
+        });
+
+        mocha.it('unstamps a pending chunk once a live part references it', async function() {
+            const restore = save_config(['CHUNKS_DELETE_THRESHOLD']);
+            try {
+                const source = await upload(200);
+                const snap = await mapping_of(source);
+                await give_dedup_key(snap.chunk_ids, 'stuck');
+                await MDStore.instance().update_chunks_by_ids(snap.chunk_ids, { digest: Buffer.from('stuck') });
+                const host = await upload(200);
+                const [old] = await part_rows(source);
+                await mark_deleted(source);
+                // The insert commits after phase A stamped. That is the race the
+                // chunk check cannot see: the check ran while the chunk was live.
+                await with_md_clients(1, async ([client]) => {
+                    await client.query('BEGIN');
+                    await client.query(insert_part_copy_sql(old, host._id));
+                    await MDStore.instance().soft_delete_mappings_of_objects([id_of(source)]);
+                    await client.query('COMMIT');
+                });
+
+                config.CHUNKS_DELETE_THRESHOLD = 0;
+                await timer.setTimeout(5);
+                await MDStore.instance().reclaim_mappings_of_objects();
+                const [chunk] = await chunks_of([old.chunk]);
+                assert.ok(!chunk.pending_delete);
+                assert.ok(chunk.dedup_key);
+                assert.ok(!chunk.deleted);
+            } finally {
+                restore();
+            }
+        });
+
+        mocha.it('types phase results on BulkOpResult', function() {
+            const dts = fs.readFileSync(path.join(__dirname, '../../../sdk/nb.d.ts'), 'utf8');
+            const iface = dts.slice(dts.indexOf('interface BulkOpResult'), dts.indexOf('interface DBSequence'));
+            assert.ok((/results\?:/).test(iface), 'BulkOpResult must include results');
+        });
+
+        mocha.it('describes phase B as the chunk and block delete', function() {
+            const src = fs.readFileSync(path.join(__dirname, '../../../server/object_services/md_store.js'), 'utf8');
+            const comment = src.slice(src.indexOf('// Phase B'), src.indexOf('async reclaim_mappings_of_objects'));
+            assert.ok(!(/delete parts and multiparts/).test(comment));
+            assert.ok(!(/mark objects as reclaimed/).test(comment));
+        });
+
+        mocha.it('does not mark a live object reclaimed', async function() {
+            const obj = await upload(200);
+            await MDStore.instance().soft_delete_mappings_of_objects([id_of(obj)]);
+            const after = await MDStore.instance().find_object_by_id(obj._id);
+            assert.ok(!after.deleted && !after.reclaimed, 'a live object must not be marked reclaimed');
+        });
+
+        mocha.it('rejects a part inserted after the object was reclaimed', async function() {
+            await drain_unreclaimed_queue(reclaimer);
+            const obj = await upload(200);
+            await mark_deleted(obj);
+            await MDStore.instance().soft_delete_mappings_of_objects([id_of(obj)]);
+            const [old] = await part_rows(obj);
+            await assert.rejects(() => MDStore.instance().insert_parts([live_part_from(old)]));
+            const parts = await MDStore.instance().find_all_parts_of_object(obj);
+            assert.strictEqual(parts.length, 0);
         });
     });
 });
@@ -808,4 +1045,155 @@ function assert_dedup_rejected(chunk_db) {
     } finally {
         config.MIN_CHUNK_AGE_FOR_DEDUP = saved_age;
     }
+}
+
+function save_config(keys) {
+    const saved = {};
+    for (const key of keys) saved[key] = config[key];
+    return function restore_config() {
+        for (const key of keys) config[key] = saved[key];
+    };
+}
+
+function live_part_from(part, obj_id) {
+    return {
+        _id: MDStore.instance().make_md_id(),
+        system: part.system,
+        bucket: part.bucket,
+        obj: obj_id || part.obj,
+        chunk: part.chunk,
+        start: part.start,
+        end: part.end,
+    };
+}
+
+function capture_bulk_queries(queries) {
+    const client = db_client.instance();
+    const orig = client.initializeMultiTableBulkOp;
+    function wrapped(opts) {
+        const bulk = orig.call(client, opts);
+        const add_query_orig = bulk.add_query.bind(bulk);
+        bulk.add_query = function add_query(sql) {
+            queries.push(sql);
+            return add_query_orig(sql);
+        };
+        return bulk;
+    }
+    client.initializeMultiTableBulkOp = wrapped;
+    return function restore_bulk() {
+        client.initializeMultiTableBulkOp = orig;
+    };
+}
+
+function pin_aggregator_cursor(cursor) {
+    const data = system_store_mod.get_instance().data;
+    const system = data.systems[0];
+    const saved_global = system.global_last_update;
+    const saved = [];
+    system.global_last_update = cursor;
+    const entities = [...(data.buckets || []), ...(data.pools || [])];
+    for (const entity of entities) {
+        const had_stats = Boolean(entity.storage_stats);
+        const prev = had_stats ? entity.storage_stats.last_update : undefined;
+        if (!had_stats) entity.storage_stats = {};
+        entity.storage_stats.last_update = cursor;
+        saved.push({ entity, had_stats, prev });
+    }
+    return function restore_cursor() {
+        system.global_last_update = saved_global;
+        for (const item of saved) {
+            if (item.had_stats) item.entity.storage_stats.last_update = item.prev;
+            else delete item.entity.storage_stats;
+        }
+    };
+}
+
+function live_sql(alias) {
+    return `(${alias}.data->'deleted' IS NULL OR ${alias}.data->'deleted' = 'null'::jsonb)`;
+}
+
+function id_array_sql(ids) {
+    return `${escapeLiteral(`{${ids.join(',')}}`)}::text[]`;
+}
+
+function delete_live_parts_sql(obj_id) {
+    const store = MDStore.instance();
+    const ids = id_array_sql([String(obj_id)]);
+    const now = escapeLiteral(new Date().toISOString());
+    return `UPDATE ${store._parts.name} p
+        SET data = jsonb_set(p.data, '{deleted}', to_jsonb(${now}::text))
+        WHERE p.data->>'obj' = ANY(${ids}) AND p.data ? 'obj' AND ${live_sql('p')}`;
+}
+
+function insert_part_copy_sql(old_part, obj_id) {
+    const store = MDStore.instance();
+    const new_id = String(store.make_md_id());
+    return `INSERT INTO ${store._parts.name} (_id, data)
+        SELECT ${escapeLiteral(new_id)},
+            jsonb_set(
+                jsonb_set(p.data, '{_id}', to_jsonb(${escapeLiteral(new_id)}::text)),
+                '{obj}', to_jsonb(${escapeLiteral(String(obj_id))}::text))
+        FROM ${store._parts.name} p
+        WHERE p.data->>'_id' = ${escapeLiteral(String(old_part._id))}`;
+}
+
+function make_gate(count) {
+    let arrived = 0;
+    let resolve_gate;
+    const open = new Promise(resolve => {
+        resolve_gate = resolve;
+    });
+    return async function arrive() {
+        arrived += 1;
+        if (arrived === count) resolve_gate();
+        await open;
+    };
+}
+
+async function with_md_clients(count, fn) {
+    const pool = db_client.instance().get_pool('md');
+    const clients = [];
+    try {
+        for (let i = 0; i < count; i++) {
+            const client = await pool.connect();
+            await client.query("SET lock_timeout = '5s'");
+            clients.push(client);
+        }
+        await fn(clients);
+    } finally {
+        await Promise.all(clients.map(release_md_client));
+    }
+}
+
+async function release_md_client(client) {
+    try {
+        await client.query('ROLLBACK');
+    } catch (_err) {
+        // the session may already be committed
+    }
+    client.release();
+}
+
+let old_chunk_seq = 0;
+
+function old_chunk_id() {
+    old_chunk_seq += 1;
+    const seconds = Math.floor(Date.now() / 1000) - (2 * 60 * 60);
+    const head = seconds.toString(16).padStart(8, '0');
+    const tail = old_chunk_seq.toString(16).padStart(16, '0');
+    return new mongodb.ObjectId(head + tail);
+}
+
+async function insert_old_partless_chunk(opts) {
+    const obj = await upload(200);
+    const [chunk] = await chunks_of((await mapping_of(obj)).chunk_ids);
+    await MDStore.instance().delete_parts_of_object(obj);
+    const old = { ...chunk, _id: old_chunk_id() };
+    for (const key of Object.keys(old)) {
+        if (old[key] === undefined) delete old[key];
+    }
+    if (opts && opts.pending_delete) old.pending_delete = opts.pending_delete;
+    else delete old.pending_delete;
+    await MDStore.instance().insert_chunks([old]);
+    return old._id;
 }

@@ -56,7 +56,8 @@ module.exports = [{
         }
     },
     {
-        // index for range scan on pending_delete
+        // Phase B walks the oldest pending_delete stamps. Partial so deleted
+        // chunks and chunks that were never stamped stay out of the index.
         fields: {
             pending_delete: 1,
         },
@@ -64,16 +65,10 @@ module.exports = [{
             bigint: true,
             unique: false,
             name: "pending_deleted_all",
-        }
-    },
-    {
-        // phase B block update: data->>'deleted' = <timestamp>
-        fields: {
-            deleted: 1,
-        },
-        options: {
-            unique: false,
-            name: 'deleted',
+            partialFilterExpression: {
+                pending_delete: { $exists: true },
+                deleted: null,
+            }
         }
     }
 ];

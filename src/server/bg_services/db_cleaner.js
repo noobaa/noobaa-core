@@ -41,9 +41,12 @@ async function background_worker() {
         global_last_update: system.global_last_update
     });
     dbg.log2('DB_CLEANER: md_aggregator at', new Date(from_time));
-    if (from_time > last_date_to_remove_parts) {
-        await clean_md_store_parts(last_date_to_remove_parts);
-    }
+    // A lagging aggregator used to skip parts cleanup for a full cycle.
+    // Never delete past the cursor, and still delete when the cursor is only
+    // behind the grace window.
+    const parts_cutoff = Math.min(last_date_to_remove_parts, from_time);
+    dbg.log2('DB_CLEANER: parts cutoff', new Date(parts_cutoff));
+    await clean_md_store_parts(parts_cutoff);
     if (from_time < last_date_to_remove) {
         dbg.log0('DB_CLEANER: waiting for md_aggregator to advance to later than', new Date(last_date_to_remove));
         return config.DB_CLEANER_CYCLE; // if md_aggregator is still working on more than 3 month old objects - exit

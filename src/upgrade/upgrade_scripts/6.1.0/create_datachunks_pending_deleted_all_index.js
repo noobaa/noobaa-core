@@ -6,28 +6,33 @@ const data_chunk_indexes = require('../../../server/object_services/schemas/data
 const db_client_mod = require('../../../util/db_client');
 const { build_create_index_sql } = require('../../../util/postgres_client');
 
-const INDEX_NAMES = ['pending_deleted_all', 'deleted'];
-
 async function run({ dbg, db_client = db_client_mod, table_name = 'datachunks' }) {
     const millistamp = time_utils.millistamp();
-    for (const index_name of INDEX_NAMES) {
-        const index = data_chunk_indexes.find(entry => entry.options?.name === index_name);
-        if (!index) {
-            throw new Error(`datachunks index ${index_name} is not defined in data_chunk_indexes`);
-        }
-        const idx_str = build_create_index_sql(table_name, index);
-        dbg.log0('create_datachunks_pending_deleted_all_index: Creating index:', idx_str);
-        try {
-            await db_client.instance().executeSQL(idx_str, [], { preferred_pool: 'md' });
-        } catch (err) {
-            if (err.code !== '42P07') throw err; //ignore already-exists
-        }
+    const index = data_chunk_indexes.find(entry => entry.options?.name === 'pending_deleted_all');
+    if (!index) {
+        throw new Error('datachunks index pending_deleted_all is not defined in data_chunk_indexes');
     }
-    dbg.log0('Executed upgrade script for creating datachunks pending_deleted_all and deleted indexes',
+    const create_sql = build_create_index_sql(table_name, index);
+    // One simple-protocol batch so SET LOCAL applies to the CREATE and does
+    // not leak onto the pooled connection. DROP first: startup creates the
+    // same name before this script runs, and CREATE INDEX then returns 42P07
+    // without changing an older non-partial definition.
+    const sql = [
+        'BEGIN',
+        "SET LOCAL maintenance_work_mem = '1GB'",
+        'SET LOCAL max_parallel_maintenance_workers = 4',
+        `DROP INDEX IF EXISTS idx_btree_${table_name}_deleted`,
+        `DROP INDEX IF EXISTS idx_btree_${table_name}_pending_deleted_all`,
+        create_sql,
+        'COMMIT',
+    ].join('; ');
+    dbg.log0('create_datachunks_pending_deleted_all_index:', sql);
+    await db_client.instance().executeSQL(sql, undefined, { preferred_pool: 'md' });
+    dbg.log0('Executed upgrade script for rebuilding datachunks pending_deleted_all',
         'took', time_utils.millitook(millistamp));
 }
 
 module.exports = {
     run,
-    description: 'Create datachunks pending_deleted_all and idx_btree_datachunks_deleted indexes',
+    description: 'Rebuild the partial datachunks pending_deleted_all index and drop the full deleted index',
 };

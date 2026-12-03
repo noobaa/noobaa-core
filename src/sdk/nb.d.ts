@@ -887,6 +887,7 @@ interface BulkOpResult {
     nMatched: number;
     nModified: number;
     nRemoved: number;
+    results?: Array<{ command: string; rowCount: number; rows?: any[] }>;
 }
 
 interface DBSequence {

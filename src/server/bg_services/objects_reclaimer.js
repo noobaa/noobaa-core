@@ -55,12 +55,14 @@ class ObjectsReclaimer {
             // Phase B still has to run: chunks stamped on an earlier pass are
             // only deleted once CHUNKS_DELETE_THRESHOLD has elapsed.
             try {
-                await MDStore.instance().reclaim_mappings_of_objects();
+                const phase_b = await MDStore.instance().reclaim_mappings_of_objects();
+                // Deleting expired chunks is work. Otherwise run_batch sleeps
+                // OBJECT_RECLAIMER_EMPTY_DELAY between every chunk batch.
+                return { had_work: phase_b.chunks > 0, had_errors: false };
             } catch (err) {
                 dbg.error('got error when trying to batch-reclaim objects mappings :', err);
                 return { had_work: false, had_errors: true };
             }
-            return { had_work: false, had_errors: false };
         }
 
         let had_errors = false;

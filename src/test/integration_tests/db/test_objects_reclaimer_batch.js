@@ -12,6 +12,7 @@ const assert = require('assert');
 const config = require('../../../../config');
 const MDStore = require('../../../server/object_services/md_store').MDStore;
 const map_deleter = require('../../../server/object_services/map_deleter');
+const map_server = require('../../../server/object_services/map_server');
 const { ObjectsReclaimer } = require('../../../server/bg_services/objects_reclaimer');
 
 /**
@@ -479,6 +480,148 @@ mocha.describe('objects reclaimer - batch', function() {
             const usable = await make_chunk();
             assert.deepStrictEqual(await md_store.find_chunks_not_referenceable([usable._id]), []);
             assert.deepStrictEqual(await md_store.find_chunks_not_referenceable([]), []);
+        });
+
+        /**
+         * Both guards argue from how long ago something happened, which is only
+         * a statement about the primary. A read-only replica may lag by more
+         * than the grace, and would then answer "still live" about an object
+         * the reclaimer has already finished with. Sending either of these to
+         * the replica for speed silently removes the guarantee, so the pool
+         * choice is pinned here rather than left to a comment.
+         */
+        mocha.it('asks the primary, never a replica', async function() {
+            /** record the pool every find() inside fn asks for */
+            async function pools_used(table, fn) {
+                const pools = [];
+                const original = table.find;
+                table.find = function(query, options) {
+                    pools.push(options && options.preferred_pool);
+                    return original.call(this, query, options);
+                };
+                try {
+                    await fn();
+                } finally {
+                    table.find = original;
+                }
+                return pools;
+            }
+
+            assert.deepStrictEqual(
+                await pools_used(md_store._objects,
+                    () => md_store.find_objects_not_writable([md_store.make_md_id()])),
+                [undefined],
+                'the object guard must not read a pool that can lag behind the primary');
+            assert.deepStrictEqual(
+                await pools_used(md_store._chunks,
+                    () => md_store.find_chunks_not_referenceable([md_store.make_md_id()])),
+                [undefined],
+                'nor the chunk guard');
+        });
+    });
+
+    ////////////////////////////////////////////////////////////////////////
+    mocha.describe('put_mapping guards the chunks it did not write', function() {
+
+        /**
+         * A deduped chunk is the one reservation that outlives the request that
+         * made it: GetMapping picks it while dedup_key is still set, and the
+         * part is written only after the client has finished uploading every
+         * other chunk in the batch. Unsetting dedup_key on the stamp stops
+         * later lookups, not the one already in flight, so PutMapping has to
+         * re-check next to the insert.
+         *
+         * The stub stands in for nb.Chunk: add_chunks only reaches for
+         * dup_chunk_id, _id and parts, and building real ChunkAPI objects here
+         * would say nothing extra about the guard.
+         */
+        function make_chunk_stub({ _id = undefined, dup_chunk_id = undefined } = {}) {
+            const part = {
+                _id: undefined,
+                chunk: undefined,
+                set_new_part_id() { this._id = md_store.make_md_id(); },
+                set_chunk(chunk_id) { this.chunk = chunk_id; },
+                to_db() { return { _id: this._id, chunk: this.chunk, obj: undefined }; },
+            };
+            return { _id, dup_chunk_id, parts: [part], frags: [] };
+        }
+
+        function make_put_mapping(chunks) {
+            const put = new map_server.PutMapping({ chunks });
+            put.add_chunks();
+            return put;
+        }
+
+        mocha.it('counts a deduped chunk as one it must check', async function() {
+            const dup_chunk_id = md_store.make_md_id();
+            const put = make_put_mapping([make_chunk_stub({ dup_chunk_id })]);
+
+            assert.deepStrictEqual(put.new_chunks, [],
+                'dedup writes no chunk row - which is why nothing else on this path reads it');
+            assert.deepStrictEqual(put.new_parts.map(part => String(part.chunk)), [String(dup_chunk_id)]);
+            assert.deepStrictEqual(put.get_existing_chunk_ids().map(String), [String(dup_chunk_id)]);
+        });
+
+        mocha.it('leaves out the chunks the same request creates', async function() {
+            // derived by subtracting new_chunks from everything referenced, so a
+            // request must never end up checking - and rejecting - its own chunk
+            const own = { _id: md_store.make_md_id() };
+            const put = new map_server.PutMapping({ chunks: [] });
+            put.new_chunks.push(/** @type {any} */ (own));
+            put.new_parts.push(/** @type {any} */ ({ chunk: own._id }));
+
+            assert.deepStrictEqual(put.get_existing_chunk_ids(), []);
+        });
+
+        mocha.it('includes a chunk the rebuild path only adds blocks to', async function() {
+            // add_existing_chunk hangs new blocks off a chunk it did not write;
+            // if that chunk was swept meanwhile the blocks are orphaned
+            const existing_id = md_store.make_md_id();
+            const put = new map_server.PutMapping({ chunks: [] });
+            put.update_chunk_ids.push(existing_id);
+
+            assert.deepStrictEqual(put.get_existing_chunk_ids().map(String), [String(existing_id)]);
+        });
+
+        mocha.it('fails the upload when the dedup target was queued for deletion', async function() {
+            const store = MDStore.instance();
+            const { obj, chunk } = await make_deleted_object({ store });
+            await map_deleter.delete_object_mappings(obj);
+            assert.ok((await read_chunk(chunk._id, store)).pending_delete, 'precondition: queued');
+
+            const put = make_put_mapping([make_chunk_stub({ dup_chunk_id: chunk._id })]);
+
+            await assert.rejects(put.check_chunks_referenceable(), /** @param {any} err */ err => {
+                // reaches the client as a 500, which S3 clients retry - and the
+                // retry finds no dedup_key, so it writes the data fresh. A 404
+                // would turn a rare race into a failed upload.
+                assert.strictEqual(err.rpc_code, 'INTERNAL_ERROR');
+                return true;
+            });
+        });
+
+        mocha.it('fails the upload when the dedup target is already gone', async function() {
+            const store = MDStore.instance();
+            const gone = await make_chunk({ store });
+            await store.delete_chunks_by_ids([gone._id]);
+
+            const put = make_put_mapping([make_chunk_stub({ dup_chunk_id: gone._id })]);
+
+            await assert.rejects(put.check_chunks_referenceable(), /reclaimed while the upload/);
+        });
+
+        mocha.it('lets a healthy dedup hit through', async function() {
+            const store = MDStore.instance();
+            const usable = await make_chunk({ store });
+
+            const put = make_put_mapping([make_chunk_stub({ dup_chunk_id: usable._id })]);
+
+            await put.check_chunks_referenceable();
+        });
+
+        mocha.it('does nothing when the request writes all its own chunks', async function() {
+            const put = new map_server.PutMapping({ chunks: [] });
+            await put.check_chunks_referenceable();
         });
     });
 

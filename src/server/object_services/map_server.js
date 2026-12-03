@@ -401,8 +401,72 @@ class PutMapping {
         }
     }
 
+    /**
+     * The chunks this request attaches to but does not write.
+     *
+     * Two paths produce them, and both are invisible to check_objects_live:
+     *  - dedup: add_new_parts points the part at chunk.dup_chunk_id and no
+     *    chunk row is written at all;
+     *  - rebuild: add_existing_chunk hangs new blocks off a chunk that already
+     *    exists.
+     *
+     * Derived by subtracting the chunks this request creates from everything it
+     * references, rather than by looking for dup_chunk_id, so a future path that
+     * references a chunk it does not write is covered without being remembered.
+     *
+     * @returns {nb.ID[]}
+     */
+    get_existing_chunk_ids() {
+        const new_chunk_ids = new Set(this.new_chunks.map(chunk => String(chunk._id)));
+        /** @type {Map<string, nb.ID>} */
+        const existing = new Map();
+        for (const part of this.new_parts) {
+            if (part.chunk && !new_chunk_ids.has(String(part.chunk))) {
+                existing.set(String(part.chunk), part.chunk);
+            }
+        }
+        for (const chunk_id of this.update_chunk_ids) {
+            existing.set(String(chunk_id), chunk_id);
+        }
+        return Array.from(existing.values());
+    }
+
+    /**
+     * The chunk half of the same problem check_objects_live solves, and the one
+     * place where the gap really is as long as an upload.
+     *
+     * GetMapping picks a dedup target while its dedup_key is still set, and the
+     * part is written here, after the client has finished writing the blocks of
+     * every other chunk in the batch. A single hung agent stretches that to more
+     * than config.RECLAIM_GRACE (retry_write_block alone allows
+     * IO_WRITE_BLOCK_RETRIES attempts of IO_WRITE_BLOCK_TIMEOUT each), which is
+     * long enough for the source object to be reclaimed, the chunk to be
+     * stamped, and the sweep to delete it. The part would then point at data
+     * that no longer exists, and nothing would ever notice.
+     *
+     * So the reservation GetMapping made cannot be trusted; it is re-checked
+     * here, next to the insert, where the grace does cover the gap.
+     *
+     * There is no way to recover in place: dedup means allocate_chunks skipped
+     * this chunk, so the client never sent us its blocks. The upload has to
+     * fail. INTERNAL_ERROR is deliberate - it reaches the client as a 500, which
+     * S3 clients retry, and the retry finds no dedup_key (stamping unsets it)
+     * and writes the data fresh.
+     */
+    async check_chunks_referenceable() {
+        const chunk_ids = this.get_existing_chunk_ids();
+        const unusable = await MDStore.instance().find_chunks_not_referenceable(chunk_ids);
+        if (unusable.length) {
+            throw new RpcError('INTERNAL_ERROR',
+                `chunk was reclaimed while the upload was in flight, retry: ${unusable.join(', ')}`);
+        }
+    }
+
     async update_db() {
-        await this.check_objects_live();
+        await Promise.all([
+            this.check_objects_live(),
+            this.check_chunks_referenceable(),
+        ]);
         // Single CTE transaction for chunks/parts/blocks (+ optional deferred object insert on first large batch).
         await MDStore.instance().insert_mappings_in_transaction({
             object_md: this.deferred_object_md,

@@ -496,10 +496,20 @@ config.OBJECT_RECLAIMER_CHUNK_BATCH_SIZE = 1000;
 //
 // This is the margin that lets every liveness check on the upload path be a plain
 // indexed SELECT instead of a row lock. A writer that reads its object (or its
-// chunk) as live knows the reclaimer cannot destroy it for at least this long,
-// which is far longer than the writer needs to commit its parts. Raising it only
-// delays space reclamation; lowering it below the time an upload can take between
-// its check and its commit is what would be unsafe.
+// chunk) as live knows the reclaimer cannot destroy it for at least this long.
+//
+// What the margin has to cover is the gap between a check and the insert it
+// guards - microseconds - and not how long an upload takes. That distinction is
+// the reason every such check sits immediately before the write rather than
+// wherever the decision was first made: GetMapping picks a dedup target, but it
+// is PutMapping that re-checks it (see PutMapping#check_chunks_referenceable),
+// because the client can spend longer than this grace writing blocks in between.
+//
+// The checks must also read the primary. A read-only replica may lag by more
+// than this value, and "it was live a moment ago" read off a stale snapshot
+// says nothing about the primary.
+//
+// Raising it only delays space reclamation.
 config.RECLAIM_GRACE = 5 * 60 * 1000;
 
 

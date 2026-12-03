@@ -1146,6 +1146,14 @@ class MDStore {
      * already deleted. Finding such a mapping after the fact would mean scanning
      * every part row in the system; refusing to write it costs one index lookup.
      *
+     * Reads the primary on purpose. The grace argument is about how long ago
+     * something happened, so it only holds on a snapshot that is current: a
+     * read-only replica may lag by more than config.RECLAIM_GRACE, and would
+     * then report an object live that the primary has already reclaimed. This
+     * and find_chunks_not_referenceable are the only reads in the reclaim flow
+     * that depend on freshness - the reclaimer's own queries are all safe
+     * against lag, because a replica can only be behind.
+     *
      * @param {nb.ID[]} obj_ids
      * @returns {Promise<nb.ID[]>} the subset that must not be written to
      */
@@ -1156,7 +1164,6 @@ class MDStore {
             deleted: null,
         }, {
             projection: { _id: 1 },
-            preferred_pool: 'read_only',
         });
         const live_ids = new Set(live.map(obj => String(obj._id)));
         return obj_ids.filter(obj_id => !live_ids.has(String(obj_id)));
@@ -2414,16 +2421,23 @@ class MDStore {
      * Which of these chunks may no longer be given new parts - the ones that are
      * deleted, gone, or already queued for deletion.
      *
-     * The dedup path needs no such check: stamping a chunk unsets its dedup_key,
-     * and find_chunks_by_dedup_key requires that field, so a queued chunk simply
-     * stops being offered as a dedup target. Server-side copy is the path that
-     * does need it - it reads a source object's parts and points new parts at the
-     * same chunks without ever consulting the chunk rows.
+     * Asked by every path that points a new part at a chunk it does not write,
+     * of which there are two: server-side copy, which reads a source object's
+     * parts and reuses their chunks, and dedup.
+     *
+     * Dedup looks like it should not need this - stamping unsets dedup_key, and
+     * find_chunks_by_dedup_key requires that field, so a queued chunk stops
+     * being offered. But the offer is made in GetMapping and taken up in
+     * PutMapping, and the chunk can be stamped, go ripe and be swept in
+     * between. Unsetting dedup_key only closes the window for lookups that have
+     * not happened yet; this check closes it for the one already in flight.
      *
      * Like find_objects_not_writable this is a plain read, made safe by the grace
      * period rather than by a lock: the sweep only deletes a chunk that has been
      * stamped for longer than config.RECLAIM_GRACE, so a chunk that reads
-     * unstamped here cannot be deleted for at least that long.
+     * unstamped here cannot be deleted for at least that long. And for the same
+     * reason as there, it reads the primary - a lagging replica would make the
+     * grace argument meaningless.
      *
      * @param {nb.ID[]} chunk_ids
      * @returns {Promise<nb.ID[]>} the subset that must not be referenced
@@ -2436,7 +2450,6 @@ class MDStore {
             pending_delete: null,
         }, {
             projection: { _id: 1 },
-            preferred_pool: 'read_only',
         });
         const usable_ids = new Set(usable.map(chunk => String(chunk._id)));
         return chunk_ids.filter(chunk_id => !usable_ids.has(String(chunk_id)));

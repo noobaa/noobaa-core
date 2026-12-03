@@ -122,6 +122,9 @@ class MapBuilder {
         const chunks_to_delete = [];
 
         /** @type {nb.Chunk[] } */
+        const chunks_to_stamp = [];
+
+        /** @type {nb.Chunk[] } */
         const chunks_to_build = [];
 
         await P.map(live_chunks, async chunk => {
@@ -139,10 +142,15 @@ class MapBuilder {
                     return;
                 }
                 if (!chunk.parts || !chunk.parts.length || !chunk.bucket) {
-                    const last_hour = this.start_run - (60 * 60 * 1000); // chunks that were created in the last hour will not be deleted
-                    dbg.log0('unreferenced chunk to delete', chunk);
+                    // Dedup candidates are at least an hour old, so deleting
+                    // here would remove a chunk a writer may still reference.
+                    // Stamp and let phase B delete once the pending window ends.
+                    // The stamp rechecks for a live part under a row lock.
+                    if (chunk.pending_delete) return;
+                    const last_hour = this.start_run - (60 * 60 * 1000);
+                    dbg.log0('unreferenced chunk to stamp', chunk._id);
                     if (chunk._id.getTimestamp().getTime() > last_hour) return;
-                    chunks_to_delete.push(chunk);
+                    chunks_to_stamp.push(chunk);
                     return;
                 }
                 const rotate_checked_chunk = await this.handle_chunk_master_keys(chunk);
@@ -154,17 +162,19 @@ class MapBuilder {
         });
 
         const chunks_to_delete_uniq = _.uniqBy(chunks_to_delete, chunk => chunk._id.toHexString());
+        const chunks_to_stamp_uniq = _.uniqBy(chunks_to_stamp, chunk => chunk._id.toHexString());
 
         dbg.log1('MapBuilder.update_db:',
             'chunks_to_build', chunks_to_build.length,
             'chunks_to_delete_uniq', chunks_to_delete_uniq.length,
+            'chunks_to_stamp_uniq', chunks_to_stamp_uniq.length,
             'blocks_to_delete', blocks_to_delete.length);
 
         await Promise.all([
             this.evict && map_deleter.delete_parts_by_chunks(chunks_to_delete_uniq),
             map_deleter.delete_blocks(blocks_to_delete),
             map_deleter.delete_chunks(chunks_to_delete_uniq),
-
+            MDStore.instance().stamp_chunks_if_unreferenced(chunks_to_stamp_uniq.map(chunk => chunk._id)),
         ]);
 
         // Deleting objects with no parts here as the delete_parts_by_chunks need to finish before

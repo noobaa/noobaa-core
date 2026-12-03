@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3200]*/
+/*eslint max-lines: ["error", 4000]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */
@@ -32,6 +32,45 @@ const COMMON_CONSTANTS = require('../../common/constants');
 
 // const sql_or_conditions = (...conditions) => conditions.filter(Boolean).join(' OR ');
 const sql_and_conditions = (...conditions) => conditions.filter(Boolean).join(' AND ');
+
+const live = t => `(${t}.data->'deleted' IS NULL OR ${t}.data->'deleted' = 'null'::jsonb)`;
+const live_parts = (t, ids) => `${t}.data->>'obj' = ANY(${ids}) AND ${t}.data ? 'obj' AND ${live(t)}`;
+const dead_parts = (t, ids) => `${t}.data->>'obj' = ANY(${ids}) AND ${t}.data ? 'obj'` +
+        ` AND ${t}.data ? 'deleted' AND ${t}.data->>'deleted' IS NOT NULL`;
+
+function text_array(ids) {
+    return `${escapeLiteral(`{${ids.map(id => String(id)).join(',')}}`)}::text[]`;
+}
+
+// Chunks created in this transaction are not dedup targets. Only chunks that
+// already exist can be deleted or pending by the time the insert commits.
+function external_chunk_ids(parts, chunks) {
+    const created = new Set((chunks || []).map(chunk => String(chunk._id)));
+    const ids = [];
+    const seen = new Set();
+    for (const part of parts || []) {
+        if (!part || part.chunk === undefined || part.chunk === null) continue;
+        const id = String(part.chunk);
+        if (created.has(id) || seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+    }
+    return ids;
+}
+
+function part_object_ids(parts) {
+    const ids = [];
+    const seen = new Set();
+    for (const part of parts || []) {
+        if (!part || part.obj === undefined || part.obj === null) continue;
+        const id = String(part.obj);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+    }
+    return ids;
+}
+
 
 /**
  * Build parameterized SQL filter conditions for S3 lifecycle rule filters
@@ -290,6 +329,7 @@ class MDStore {
         if (!entries.length) return;
 
         const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        this._guard_writable_targets(bulk, parts, chunks);
         bulk.insert_many(entries);
         const res = await bulk.execute();
         if (!res.ok) {
@@ -322,6 +362,7 @@ class MDStore {
                 ` AND (data->'version_enabled' IS NULL OR data->'version_enabled' = 'null'::jsonb)`
             );
         }
+        this._guard_writable_targets(bulk, parts, chunks);
         bulk.insert_many([
             { table: this._objects, docs: [object_md] },
             ...(chunks && chunks.length ? [{ table: this._chunks, docs: chunks }] : []),
@@ -1738,12 +1779,19 @@ class MDStore {
     ///////////
 
 
-    insert_parts(parts) {
+    async insert_parts(parts) {
         if (!parts || !parts.length) return;
         for (const part of parts) {
             this._parts.validate(part);
         }
-        return this._parts.insertManyUnordered(parts);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        // Reject a dedup or copy part whose chunk was deleted or stamped, and a
+        // part whose object is already deleted. Same transaction as the insert,
+        // so a failed check rolls the part back.
+        this._guard_writable_targets(bulk, parts, []);
+        bulk.insert_many([{ table: this._parts, docs: parts }]);
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('insert_parts: chunk or object is not writable');
     }
 
     /**
@@ -2235,7 +2283,8 @@ class MDStore {
                 deleted: delete_date
             },
             $unset: {
-                dedup_key: true
+                dedup_key: true,
+                pending_delete: 1
             }
         });
     }
@@ -3010,6 +3059,209 @@ class MDStore {
             preferred_pool: 'read_only',
         });
         return result.rows.map(row => decode_json(this._objects.schema, row.data));
+    }
+    // Fail the insert when a pre-existing chunk is deleted or pending, or when
+    // the part's object row exists and is deleted. A missing object (tests and
+    // same-transaction inserts) is left alone. The object rows that do exist
+    // are locked FOR SHARE so a reclaim running in parallel rechecks after this
+    // insert commits.
+    _guard_writable_targets(bulk, parts, chunks) {
+        const chunk_ids = external_chunk_ids(parts, chunks);
+        const obj_ids = part_object_ids(parts);
+        if (chunk_ids.length) bulk.add_query(this._reject_bad_chunks_sql(chunk_ids));
+        if (obj_ids.length) bulk.add_query(this._reject_deleted_objects_sql(obj_ids));
+    }
+
+    _reject_bad_chunks_sql(chunk_ids) {
+        return `SELECT (1 / (count(*) = 0)::int) AS chunk_writable
+            FROM ${this._chunks.name} c
+            WHERE c.data->>'_id' = ANY(${text_array(chunk_ids)})
+            AND (NOT (${live('c')}) OR (c.data ? 'pending_delete'))`;
+    }
+
+    _reject_deleted_objects_sql(obj_ids) {
+        return `WITH locked AS (
+                SELECT o.data
+                FROM ${this._objects.name} o
+                WHERE o.data->>'_id' = ANY(${text_array(obj_ids)})
+                FOR SHARE OF o
+            )
+            SELECT (1 / (count(*) = 0)::int) AS object_writable
+            FROM locked
+            WHERE NOT (locked.data->'deleted' IS NULL OR locked.data->'deleted' = 'null'::jsonb)`;
+    }
+
+    _dead_part_chunk_ids_sql(obj_ids) {
+        const ids = text_array(obj_ids);
+        return `ARRAY(SELECT p.data->>'chunk' FROM ${this._parts.name} p WHERE ${dead_parts('p', ids)})`;
+    }
+
+    // Lock is its own statement. The next statement's snapshot is taken after
+    // any transaction that held these rows commits, so two deleters of one
+    // chunk cannot both miss each other's part.
+    lock_chunks_sql(chunk_ids_sql) {
+        return `SELECT c._id FROM ${this._chunks.name} c
+            WHERE c.data->>'_id' = ANY(${chunk_ids_sql})
+            AND ${live('c')}
+            AND NOT (c.data ? 'pending_delete')
+            ORDER BY c._id
+            FOR UPDATE`;
+    }
+
+    stamp_chunks_sql(chunk_ids_sql) {
+        return `UPDATE ${this._chunks.name} c
+            SET data = jsonb_set(c.data, '{pending_delete}', to_jsonb(${Date.now()}::bigint)) - 'dedup_key'
+            WHERE c.data->>'_id' = ANY(${chunk_ids_sql})
+            AND ${live('c')}
+            AND NOT (c.data ? 'pending_delete')
+            AND NOT EXISTS (
+                SELECT 1 FROM ${this._parts.name} p
+                WHERE p.data->>'chunk' = c.data->>'_id' AND p.data ? 'chunk' AND ${live('p')}
+                OFFSET 0)`;
+    }
+
+    lock_chunks_of_objects_sql(obj_ids) {
+        return this.lock_chunks_sql(this._dead_part_chunk_ids_sql(obj_ids));
+    }
+
+    stamp_chunks_of_objects_sql(obj_ids) {
+        return this.stamp_chunks_sql(this._dead_part_chunk_ids_sql(obj_ids));
+    }
+
+    /**
+     * Stamp chunks that have no live part. The caller must already have
+     * committed the part deletes, so this transaction sees them. Actual block
+     * deletion waits for phase B.
+     * @param {nb.ID[]} chunk_ids
+     */
+    async stamp_chunks_if_unreferenced(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return;
+        const ids_sql = text_array(chunk_ids);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        bulk.add_query(this.lock_chunks_sql(ids_sql));
+        bulk.add_query(this.stamp_chunks_sql(ids_sql));
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err;
+    }
+
+    // Phase A: soft-delete parts and multiparts of deleted, not-yet-reclaimed
+    // objects, lock the chunks they referenced, then stamp pending_delete on
+    // chunks with no remaining live part. One transaction, so the stamp sees
+    // this batch's part deletes. The lock statement lets a concurrent deleter
+    // of a shared chunk commit before the ref check.
+    async soft_delete_mappings_of_objects(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return;
+
+        const now = escapeLiteral(new Date().toISOString());
+        const ids = text_array(obj_ids);
+        const objects = this._objects.name;
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        const deleted_unreclaimed = alias => `EXISTS (
+            SELECT 1 FROM ${objects} o
+            WHERE o.data->>'_id' = ${alias}.data->>'obj'
+            AND o.data ? 'deleted'
+            AND (o.data->'reclaimed' IS NULL OR o.data->'reclaimed' = 'null'::jsonb)
+            OFFSET 0)`;
+
+        bulk.add_query(`UPDATE ${this._parts.name} p
+            SET data = jsonb_set(p.data, '{deleted}', to_jsonb(${now}::text))
+            WHERE ${live_parts('p', ids)}
+            AND ${deleted_unreclaimed('p')}`);
+
+        bulk.add_query(`UPDATE ${this._multiparts.name} m
+            SET data = jsonb_set(m.data, '{deleted}', to_jsonb(${now}::text))
+            WHERE ${live_parts('m', ids)}
+            AND ${deleted_unreclaimed('m')}`);
+
+        bulk.add_query(this.lock_chunks_of_objects_sql(obj_ids));
+        bulk.add_query(this.stamp_chunks_of_objects_sql(obj_ids));
+
+        bulk.add_query(`UPDATE ${objects} o
+            SET data = jsonb_set(o.data, '{reclaimed}', to_jsonb(${now}::text))
+            WHERE o.data->>'_id' = ANY(${ids})
+            AND o.data ? 'deleted'
+            AND (o.data->'reclaimed' IS NULL OR o.data->'reclaimed' = 'null'::jsonb)
+            AND NOT EXISTS (SELECT 1 FROM ${this._parts.name} p
+                WHERE p.data->>'obj' = o.data->>'_id' AND p.data ? 'obj' AND ${live('p')} OFFSET 0)
+            AND NOT EXISTS (SELECT 1 FROM ${this._multiparts.name} m
+                WHERE m.data->>'obj' = o.data->>'_id' AND m.data ? 'obj' AND ${live('m')} OFFSET 0)`);
+
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err;
+
+        return {
+            parts: res.results[0].rowCount,
+            multiparts: res.results[1].rowCount,
+        };
+    }
+
+    // Phase B: soft-delete chunks whose pending_delete aged out and that still
+    // have no live part, plus the blocks of those chunks. A chunk that gained
+    // a live part is unstamped and its dedup_key is restored from digest.
+    async reclaim_mappings_of_objects() {
+        const now = escapeLiteral(new Date().toISOString());
+        const chunks_delete_threshold = Date.now() - config.CHUNKS_DELETE_THRESHOLD;
+        const limit = config.OBJECT_RECLAIMER_CHUNK_BATCH_SIZE;
+        const chunks = this._chunks.name;
+        const parts = this._parts.name;
+        const blocks = this._blocks.name;
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        const live_part = `SELECT 1 FROM ${parts} p
+            WHERE p.data->>'chunk' = c.data->>'_id' AND p.data ? 'chunk' AND ${live('p')}
+            OFFSET 0`;
+
+        bulk.add_query(`
+            WITH locked AS MATERIALIZED (
+                SELECT c._id
+                FROM ${chunks} c
+                WHERE (c.data ? 'pending_delete')
+                    AND (c.data->>'pending_delete')::bigint < ${chunks_delete_threshold}::bigint
+                    AND ${live('c')}
+                ORDER BY (c.data->>'pending_delete')::bigint
+                LIMIT ${limit}
+                FOR UPDATE SKIP LOCKED
+            ),
+            repair AS (
+                UPDATE ${chunks} c
+                SET data = CASE
+                    WHEN (c.data ? 'digest') AND jsonb_typeof(c.data->'digest') <> 'null'
+                    THEN (c.data - 'pending_delete') || jsonb_build_object('dedup_key', c.data->'digest')
+                    ELSE c.data - 'pending_delete'
+                END
+                FROM locked
+                WHERE c._id = locked._id
+                    AND EXISTS (${live_part})
+                RETURNING c._id
+            ),
+            dead AS (
+                UPDATE ${chunks} c
+                SET data = jsonb_set(c.data, '{deleted}', to_jsonb(${now}::text)) - 'pending_delete' - 'dedup_key'
+                FROM locked
+                WHERE c._id = locked._id
+                    AND NOT EXISTS (SELECT 1 FROM repair r WHERE r._id = c._id)
+                    AND NOT EXISTS (${live_part})
+                RETURNING c._id, c.data->>'_id' AS chunk_id
+            ),
+            blk AS (
+                UPDATE ${blocks} b
+                SET data = jsonb_set(b.data, '{deleted}', to_jsonb(${now}::text))
+                FROM dead
+                WHERE b.data->>'chunk' = dead.chunk_id
+                    AND (b.data ? 'chunk')
+                    AND ${live('b')}
+                RETURNING b._id
+            )
+            SELECT
+                (SELECT count(*)::int FROM dead) AS chunks,
+                (SELECT count(*)::int FROM blk) AS blocks`);
+
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err;
+        const row = res.results[0].rows[0];
+        return {
+            chunks: Number(row.chunks),
+            blocks: Number(row.blocks),
+        };
     }
 }
 

@@ -942,6 +942,42 @@ mocha.describe('md_store query plan verification', function() {
             () => md_store.db_delete_blocks([test_ids.block._id]), [BLOCK]);
     });
 
+    mocha.it('reclaim statements do not seq-scan', async function() {
+        const part = {
+            _id: md_store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id,
+            obj: test_ids.obj_batch[0]._id,
+            chunk: test_ids.chunk._id,
+            start: 0,
+            end: 10,
+            seq: 0,
+        };
+        checker.enable(md_store);
+        try {
+            await md_store.soft_delete_mappings_of_objects([String(md_store.make_md_id())]);
+            await md_store.reclaim_mappings_of_objects();
+            await md_store.stamp_chunks_if_unreferenced([md_store.make_md_id()]);
+            await md_store.insert_parts([part]);
+        } finally {
+            try {
+                const errors = checker.plans.filter(entry => entry.error);
+                assert.strictEqual(errors.length, 0, errors.map(entry => `${entry.error} :: ${entry.query}`).join('\n'));
+                checker.assert_no_seq_scan(/.*/, OBJ);
+                checker.assert_no_seq_scan(/.*/, PART);
+                checker.assert_no_seq_scan(/.*/, CHUNK);
+                checker.assert_no_seq_scan(/.*/, BLOCK);
+                checker.assert_no_seq_scan(/.*/, MPART);
+                checker.assert_index_used(
+                    /ORDER BY \(c\.data->>'pending_delete'\)::bigint/,
+                    `idx_btree_${CHUNK}_pending_deleted_all`,
+                );
+            } finally {
+                checker.disable();
+            }
+        }
+    });
+
     mocha.it('message queue - size and dequeue use the live index', async function() {
         const queue = new PostgresMessageQueue();
         const name = `mq_plan_${Date.now().toString(36)}`;

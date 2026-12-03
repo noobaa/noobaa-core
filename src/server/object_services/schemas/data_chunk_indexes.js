@@ -54,5 +54,21 @@ module.exports = [{
                 deleted: { $exists: true }
             }
         }
+    },
+    {
+        // Phase B walks the oldest pending_delete stamps. Partial so deleted
+        // chunks and chunks that were never stamped stay out of the index.
+        fields: {
+            pending_delete: 1,
+        },
+        options: {
+            bigint: true,
+            unique: false,
+            name: "pending_deleted_all",
+            partialFilterExpression: {
+                pending_delete: { $exists: true },
+                deleted: null,
+            }
+        }
     }
 ];

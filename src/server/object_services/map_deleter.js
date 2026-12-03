@@ -10,7 +10,6 @@ const config = require('../../../config');
 const MDStore = require('./md_store').MDStore;
 const server_rpc = require('../server_rpc');
 const db_client = require('../../util/db_client');
-const { ChunkDB } = require('./map_db_types');
 const { get_all_chunks_blocks } = require('../../sdk/map_api_types');
 const { get_all_chunk_parts } = require('../../sdk/map_api_types');
 const block_store_client = require('../../agent/block_store_services/block_store_client');
@@ -83,13 +82,10 @@ async function delete_object_mappings_for_expired_restore_or_transition(obj) {
 async function delete_chunks_if_unreferenced(chunk_ids) {
     if (!chunk_ids || !chunk_ids.length) return;
     dbg.log2('delete_chunks_if_unreferenced: chunk_ids', chunk_ids);
-    const unreferenced_chunk_ids = await MDStore.instance().find_parts_unreferenced_chunk_ids(chunk_ids);
-    if (unreferenced_chunk_ids.length) {
-        const chunks_db = await MDStore.instance().find_chunks_by_ids(unreferenced_chunk_ids);
-        await MDStore.instance().load_blocks_for_chunks(chunks_db);
-        const chunks = chunks_db.map(chunk_db => new ChunkDB(chunk_db));
-        await delete_chunks(chunks);
-    }
+    // Stamp under a row lock after the part delete has committed. Phase B is
+    // the deleter, so a dedup insert still has the pending window and a second
+    // client deleting the same chunk cannot both skip the ref check.
+    await MDStore.instance().stamp_chunks_if_unreferenced(chunk_ids);
 }
 
 /**

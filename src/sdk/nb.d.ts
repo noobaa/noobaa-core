@@ -665,6 +665,7 @@ interface ChunkSchemaDB {
     parts?: PartSchemaDB[]; // see MDStore.load_parts_objects_for_chunks()
     objects?: any[]; // see MDStore.load_parts_objects_for_chunks()
     master_key_id?: ID;
+    pending_delete?: number;
 }
 
 interface FragSchemaDB {
@@ -886,6 +887,7 @@ interface BulkOpResult {
     nMatched: number;
     nModified: number;
     nRemoved: number;
+    results?: Array<{ command: string; rowCount: number; rows?: any[] }>;
 }
 
 interface DBSequence {

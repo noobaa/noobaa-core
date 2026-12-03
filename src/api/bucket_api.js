@@ -1438,7 +1438,7 @@ module.exports = {
                     $ref: 'common_api#/definitions/bucket_website'
                 },
                 s3_policy: {
-                    $ref: 'common_api#/definitions/bucket_policy'
+                    $ref: 'common_api#/definitions/bucket_policy_stored'
                 },
                 replication_policy_id: { objectid: true },
             }
@@ -1583,7 +1583,7 @@ module.exports = {
                     }
                 },
                 s3_policy: {
-                    $ref: 'common_api#/definitions/bucket_policy'
+                    $ref: 'common_api#/definitions/bucket_policy_stored'
                 },
                 bucket_info: {
                     $ref: '#/definitions/bucket_info'

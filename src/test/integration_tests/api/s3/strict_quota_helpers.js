@@ -258,7 +258,16 @@ async function reclaim_deleted() {
         name: 'strict-quota-test',
         client: rpc_client,
     });
-    await reclaimer.run_batch();
+    // ObjectsReclaimer ignores objects deleted less than config.RECLAIM_GRACE
+    // ago, to leave an in-flight upload time to commit its mapping. A test that
+    // deletes and then calls this would otherwise reclaim nothing at all.
+    const original_reclaim_grace = config.RECLAIM_GRACE;
+    config.RECLAIM_GRACE = 0;
+    try {
+        await reclaimer.run_batch();
+    } finally {
+        config.RECLAIM_GRACE = original_reclaim_grace;
+    }
 }
 
 async function run_async_quota_cycle() {

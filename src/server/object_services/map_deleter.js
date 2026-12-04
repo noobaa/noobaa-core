@@ -10,7 +10,6 @@ const config = require('../../../config');
 const MDStore = require('./md_store').MDStore;
 const server_rpc = require('../server_rpc');
 const db_client = require('../../util/db_client');
-const { ChunkDB } = require('./map_db_types');
 const { get_all_chunks_blocks } = require('../../sdk/map_api_types');
 const { get_all_chunk_parts } = require('../../sdk/map_api_types');
 const block_store_client = require('../../agent/block_store_services/block_store_client');
@@ -29,7 +28,7 @@ async function delete_object_mappings(obj) {
         MDStore.instance().delete_multiparts_of_object(obj),
     ]);
     const chunk_ids = await MDStore.instance().find_deleted_parts_chunk_ids(obj);
-    await delete_chunks_if_unreferenced(chunk_ids);
+    await stamp_chunks_if_unreferenced(chunk_ids);
 }
 
 /**
@@ -42,7 +41,7 @@ async function delete_object_parts(obj) {
     if (!obj || obj.delete_marker) return;
     await MDStore.instance().delete_parts_of_object(obj);
     const chunk_ids = await MDStore.instance().find_deleted_parts_chunk_ids(obj);
-    await delete_chunks_if_unreferenced(chunk_ids);
+    await stamp_chunks_if_unreferenced(chunk_ids);
 }
 
 /**
@@ -74,22 +73,26 @@ async function delete_object_mappings_for_expired_restore_or_transition(obj) {
         multiparts.length && MDStore.instance().delete_multiparts(multiparts),
     ]);
     const chunk_ids = await MDStore.instance().find_deleted_parts_chunk_ids(obj);
-    await delete_chunks_if_unreferenced(chunk_ids);
+    await stamp_chunks_if_unreferenced(chunk_ids);
 }
 
 /**
+ * Queue the chunks that just lost their last part, instead of deleting them on
+ * the spot.
+ *
+ * Every path that drops a mapping goes through here, so that every chunk leaves
+ * the system the same way: stamped, then deleted by the reclaimer's sweep once
+ * config.RECLAIM_GRACE has passed. That delay is what lets the upload paths
+ * check a chunk with a plain read instead of locking it - see
+ * MDStore#find_chunks_not_referenceable.
+ *
  * @param {nb.ID[]} chunk_ids
  */
-async function delete_chunks_if_unreferenced(chunk_ids) {
+async function stamp_chunks_if_unreferenced(chunk_ids) {
     if (!chunk_ids || !chunk_ids.length) return;
-    dbg.log2('delete_chunks_if_unreferenced: chunk_ids', chunk_ids);
+    dbg.log2('stamp_chunks_if_unreferenced: chunk_ids', chunk_ids);
     const unreferenced_chunk_ids = await MDStore.instance().find_parts_unreferenced_chunk_ids(chunk_ids);
-    if (unreferenced_chunk_ids.length) {
-        const chunks_db = await MDStore.instance().find_chunks_by_ids(unreferenced_chunk_ids);
-        await MDStore.instance().load_blocks_for_chunks(chunks_db);
-        const chunks = chunks_db.map(chunk_db => new ChunkDB(chunk_db));
-        await delete_chunks(chunks);
-    }
+    await MDStore.instance().stamp_chunks_pending_delete(unreferenced_chunk_ids);
 }
 
 /**
@@ -212,7 +215,7 @@ exports.delete_object_parts = delete_object_parts;
 exports.delete_object_multiparts = delete_object_multiparts;
 exports.delete_object_mappings_for_expired_restore_or_transition = delete_object_mappings_for_expired_restore_or_transition;
 exports.delete_object_if_no_parts = delete_object_if_no_parts;
-exports.delete_chunks_if_unreferenced = delete_chunks_if_unreferenced;
+exports.stamp_chunks_if_unreferenced = stamp_chunks_if_unreferenced;
 exports.delete_chunks = delete_chunks;
 exports.delete_blocks = delete_blocks;
 exports.delete_parts_by_chunks = delete_parts_by_chunks;

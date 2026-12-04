@@ -20,6 +20,7 @@ const size_utils = require('../../util/size_utils');
 const time_utils = require('../../util/time_utils');
 const addr_utils = require('../../util/addr_utils');
 const { RpcError } = require('../../rpc');
+const db_client = require('../../util/db_client');
 const Dispatcher = require('../notifications/dispatcher');
 const http_utils = require('../../util/http_utils');
 const map_server = require('./map_server');
@@ -1044,6 +1045,19 @@ async function copy_object_mapping(req) {
         part.bucket = req.bucket._id;
         part.multipart = multipart ? multipart._id : undefined;
         part.uncommitted = multipart ? true : undefined;
+    }
+    // The copy points new parts at the source's existing chunks without writing
+    // the chunk rows, so it has to ask whether those chunks are still usable.
+    // Reading the source's parts is not enough: the source object may have been
+    // deleted since, and its chunks queued for deletion, between that read and
+    // this insert. Queued chunks are kept readable for config.RECLAIM_GRACE, so
+    // a plain read here is sufficient - by the time the sweep could delete them
+    // this insert is long committed.
+    const unusable = await MDStore.instance().find_chunks_not_referenceable(
+        db_client.instance().uniq_ids(parts, 'chunk'));
+    if (unusable.length) {
+        throw new RpcError('NO_SUCH_OBJECT',
+            `source data was reclaimed while the copy was in flight: ${unusable.join(', ')}`);
     }
     await MDStore.instance().insert_parts(parts);
     return {
@@ -2873,7 +2887,7 @@ async function _complete_object_multiparts(obj, multipart_req) {
     // Chunk dereferencing must run after the part deletions commit, since it reads which
     // chunks are now unreferenced; keep it out of the batch rather than racing it.
     if (chunks_to_dereference.length) {
-        await map_deleter.delete_chunks_if_unreferenced(chunks_to_dereference);
+        await map_deleter.stamp_chunks_if_unreferenced(chunks_to_dereference);
     }
 
     return {

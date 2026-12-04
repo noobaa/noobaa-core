@@ -21,6 +21,8 @@ const upgrade_iam_role = require('../../../upgrade/upgrade_scripts/5.23.0/upgrad
 const upgrade_iam_users = require('../../../upgrade/upgrade_scripts/5.23.0/upgrade_iam_users');
 const create_objectmds_restore_transition_indexes =
     require('../../../upgrade/upgrade_scripts/6.0.0/create_objectmds_restore_transition_indexes');
+const create_datachunks_pending_delete_index =
+    require('../../../upgrade/upgrade_scripts/6.1.0/create_datachunks_pending_delete_index');
 const { MDStore } = require('../../../server/object_services/md_store');
 const db_client = require('../../../util/db_client');
 const { DEFAULT_MAX_SESSION_DURATION_SECS } = require('../../../endpoint/iam/iam_constants');
@@ -1165,6 +1167,64 @@ mocha.describe('create_objectmds_restore_transition_indexes 6.0.0', function() {
             /restore index failed/
         );
         assert.strictEqual(queries.length, 2, 'both CREATE INDEX statements must run before throw');
+    });
+});
+
+mocha.describe('create_datachunks_pending_delete_index 6.1.0', function() {
+    this.timeout(120000); // eslint-disable-line no-invalid-this
+
+    const md_store = new MDStore(`_u${Date.now().toString(36)}`);
+    const table = md_store._chunks.name;
+    // postgres truncates identifiers at 63 bytes, which the test table's
+    // suffix can push this one past - ask for the name the same way
+    const index_name = `idx_btree_${table}_pending_delete`.slice(0, 63);
+
+    mocha.before(async function() {
+        if (config.DB_TYPE !== 'postgres') this.skip(); // eslint-disable-line no-invalid-this
+        await md_store._chunks.init_promise;
+    });
+
+    async function index_exists(pool) {
+        const res = await pool.query(
+            `SELECT indexname FROM pg_indexes WHERE tablename = $1 AND indexname = $2`,
+            [table, index_name]);
+        return res.rows.length === 1;
+    }
+
+    mocha.it('creates the index, and is safe to run again', async function() {
+        const pool = db_client.instance().get_pool();
+        await pool.query(`DROP INDEX IF EXISTS ${index_name}`);
+        try {
+            await create_datachunks_pending_delete_index.run({ dbg, table_name: table });
+            assert.ok(await index_exists(pool), 'the index must exist after the upgrade');
+
+            // a system restarted on the new code creates the index itself, so
+            // the script has to tolerate finding it already there
+            await create_datachunks_pending_delete_index.run({ dbg, table_name: table });
+            assert.ok(await index_exists(pool), 'a second run must leave it in place');
+        } finally {
+            await create_datachunks_pending_delete_index.run({ dbg, table_name: table });
+        }
+    });
+
+    mocha.it('throws on any other database error', async function() {
+        const db_client_stub = {
+            instance: () => ({
+                executeSQL: async () => {
+                    const err = new Error('pending_delete index failed');
+                    err.code = 'XX000';
+                    throw err;
+                }
+            })
+        };
+        await assert.rejects(
+            () => create_datachunks_pending_delete_index.run({
+                dbg,
+                db_client: db_client_stub,
+                table_name: 'datachunks',
+            }),
+            /pending_delete index failed/
+        );
     });
 });
 

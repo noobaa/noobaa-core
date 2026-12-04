@@ -942,6 +942,179 @@ mocha.describe('md_store query plan verification', function() {
             () => md_store.db_delete_blocks([test_ids.block._id]), [BLOCK]);
     });
 
+    // ──────────────── BATCH OBJECT RECLAIM ────────────────
+    //
+    // The reclaimer runs forever on every system, and every statement it makes
+    // is driven by a batch of ids it already holds - so none of them has any
+    // business scanning a table. The one query that is not driven by a list of
+    // ids is the chunk sweep's queue read, and that is exactly what the
+    // pending_delete partial index exists for.
+
+    // fixtures of their own, since these tests stamp and delete what they touch
+    /** @type {Object<string, any>} */
+    const reclaim_ids = {};
+
+    // the suite-level before above already skips everything when not on postgres
+    mocha.before(async function() {
+        const frag_id = md_store.make_md_id();
+        const make_chunk = () => ({
+            _id: md_store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id2,
+            size: 100,
+            frag_size: 100,
+            frags: [{ _id: frag_id }],
+        });
+
+        // one object with a part+multipart+block, kept intact for the read-only
+        // queries, and separate chunks for the destructive stamp/sweep queries
+        const obj = {
+            _id: md_store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id2,
+            key: `plan-reclaim-${Date.now().toString(36)}`,
+            create_time: new Date(),
+            content_type: 'text/plain',
+            size: 100,
+        };
+        await md_store.insert_object(obj);
+
+        const mapped_chunk = make_chunk();
+        const stamp_chunk = make_chunk();
+        const sweep_chunk = make_chunk();
+        await md_store.insert_chunks([mapped_chunk, stamp_chunk, sweep_chunk]);
+
+        await md_store.insert_parts([{
+            _id: md_store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id2,
+            obj: obj._id,
+            chunk: mapped_chunk._id,
+            start: 0,
+            end: 100,
+            seq: 0,
+        }]);
+        await md_store.insert_multipart({
+            _id: md_store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id2,
+            obj: obj._id,
+            num: 1,
+            size: 100,
+            md5_b64: 'abc',
+            create_time: new Date(),
+        });
+        await md_store.insert_blocks([{
+            _id: md_store.make_md_id(),
+            system: system_id,
+            bucket: bucket_id2,
+            node: md_store.make_md_id(),
+            chunk: sweep_chunk._id,
+            frag: frag_id,
+            size: 100,
+        }]);
+
+        // put a stamped chunk in the queue so the sweep's read has a row to find
+        await md_store.stamp_chunks_pending_delete([sweep_chunk._id]);
+
+        // A bucket's worth of objects that have already been reclaimed, so the
+        // planner is faced with the shape it will see in production: nearly
+        // every deleted object is done with, and only a handful are waiting.
+        // On that data an index over all deleted objects is a scan in disguise
+        // - it would walk the whole history to find the few live candidates -
+        // so this is what makes the deleted_unreclaimed_index assertion below
+        // mean something.
+        const old_deleted = [];
+        for (let i = 0; i < 2000; i++) {
+            old_deleted.push({
+                _id: md_store.make_md_id(),
+                system: system_id,
+                bucket: bucket_id2,
+                key: `plan-reclaimed-${i}`,
+                create_time: new Date(),
+                content_type: 'text/plain',
+                size: 1,
+                deleted: new Date(Date.now() - 86400000),
+                reclaimed: new Date(Date.now() - 86400000),
+            });
+        }
+        await md_store._objects.insertManyUnordered(old_deleted);
+
+        reclaim_ids.obj = obj;
+        reclaim_ids.mapped_chunk = mapped_chunk;
+        reclaim_ids.stamp_chunk = stamp_chunk;
+        reclaim_ids.sweep_chunk = sweep_chunk;
+
+        for (const tbl of [OBJ, PART, CHUNK, BLOCK, MPART]) {
+            await db_client.instance().executeSQL(`ANALYZE ${tbl}`, [], { preferred_pool: 'md' });
+        }
+    });
+
+    mocha.it('reclaim - find_unreclaimed_objects uses the deleted_unreclaimed index', async function() {
+        await check('reclaim/find_unreclaimed_objects',
+            () => md_store.find_unreclaimed_objects(10), [OBJ], {
+                expected_indexes_by_table: {
+                    // matched loosely: postgres truncates identifiers at 63
+                    // bytes, and the test table's suffix pushes this one over
+                    [OBJ]: [/deleted_unreclaimed_ind/],
+                },
+            });
+    });
+
+    mocha.it('reclaim - find_objects_not_writable', async function() {
+        // the upload-path liveness check - on the hot path of every put_mapping
+        await check('reclaim/find_objects_not_writable',
+            () => md_store.find_objects_not_writable([reclaim_ids.obj._id]), [OBJ]);
+    });
+
+    mocha.it('reclaim - find_parts_chunk_ids_of_objects', async function() {
+        await check('reclaim/find_parts_chunk_ids_of_objects',
+            () => md_store.find_parts_chunk_ids_of_objects([reclaim_ids.obj._id]), [PART]);
+    });
+
+    mocha.it('reclaim - find_parts_referenced_chunk_ids', async function() {
+        await check('reclaim/find_parts_referenced_chunk_ids',
+            () => md_store.find_parts_referenced_chunk_ids([reclaim_ids.mapped_chunk._id]), [PART]);
+    });
+
+    mocha.it('reclaim - find_chunks_not_referenceable', async function() {
+        // the upload-path dedup/copy guard
+        await check('reclaim/find_chunks_not_referenceable',
+            () => md_store.find_chunks_not_referenceable([reclaim_ids.mapped_chunk._id]), [CHUNK]);
+    });
+
+    mocha.it('reclaim - find_chunks_pending_delete uses the pending_delete index', async function() {
+        // the only reclaim query not driven by a list of ids
+        await check('reclaim/find_chunks_pending_delete',
+            () => md_store.find_chunks_pending_delete(100), [CHUNK], {
+                expected_indexes_by_table: {
+                    [CHUNK]: [`idx_btree_${CHUNK}_pending_delete`],
+                },
+            });
+    });
+
+    mocha.it('reclaim - stamp_chunks_pending_delete', async function() {
+        await check('reclaim/stamp_chunks_pending_delete',
+            () => md_store.stamp_chunks_pending_delete([reclaim_ids.stamp_chunk._id]), [CHUNK]);
+    });
+
+    mocha.it('reclaim - unstamp_chunks', async function() {
+        await check('reclaim/unstamp_chunks',
+            () => md_store.unstamp_chunks([reclaim_ids.stamp_chunk._id]), [CHUNK]);
+    });
+
+    mocha.it('reclaim - delete_stamped_chunks_and_blocks', async function() {
+        await check('reclaim/delete_stamped_chunks_and_blocks',
+            () => md_store.delete_stamped_chunks_and_blocks([reclaim_ids.sweep_chunk._id]),
+            [CHUNK, BLOCK]);
+    });
+
+    mocha.it('reclaim - delete_mappings_of_objects', async function() {
+        // runs last of the reclaim tests - it removes the fixtures above
+        await check('reclaim/delete_mappings_of_objects',
+            () => md_store.delete_mappings_of_objects([reclaim_ids.obj._id]), [PART, MPART]);
+    });
+
     mocha.it('message queue - size and dequeue use the live index', async function() {
         const queue = new PostgresMessageQueue();
         const name = `mq_plan_${Date.now().toString(36)}`;

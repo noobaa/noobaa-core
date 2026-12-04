@@ -57,6 +57,10 @@ module.exports = {
             type: 'string'
         },
 
+        // S3 additional checksum for this part
+        checksum_algorithm: { $ref: 'common_api#/definitions/checksum_algorithm_enum' },
+        checksum_value: { type: 'string' },
+
         create_time: {
             date: true
         },
@@ -67,6 +71,15 @@ module.exports = {
         // and unset only once the multipart is chosen to be part of the object.
         // see complete_object_upload()
         uncommitted: { type: 'boolean' },
+
+        // list of trigger names that are triggered against objectmultiparts row,
+        // copied from the parent object. Used for the strict quota trigger.
+        triggers: {
+            type: 'array',
+            items: {
+                type: 'string',
+            },
+        },
 
     }
 };

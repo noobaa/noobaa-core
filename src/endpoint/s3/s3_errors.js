@@ -177,9 +177,19 @@ S3Error.ObjectQuotaExceeded = Object.freeze({
     message: 'Object quota exceeded for the bucket.',
     http_code: 409,
 });
+S3Error.QuotaExceeded = Object.freeze({
+    code: 'QuotaExceeded',
+    message: 'The request was rejected because it would exceed the bucket quota.',
+    http_code: 403,
+});
 S3Error.InvalidDigest = Object.freeze({
     code: 'InvalidDigest',
     message: 'The Content-MD5 you specified is not valid.',
+    http_code: 400,
+});
+S3Error.InvalidChecksumDigest = Object.freeze({
+    code: 'InvalidDigest',
+    message: 'The checksum you specified is not valid.',
     http_code: 400,
 });
 S3Error.InvalidEncryptionAlgorithmError = Object.freeze({
@@ -647,6 +657,8 @@ S3Error.RPC_ERRORS_TO_S3 = Object.freeze({
     NO_SUCH_UPLOAD: S3Error.NoSuchUpload,
     BAD_DIGEST_MD5: S3Error.BadDigest,
     BAD_DIGEST_SHA256: S3Error.XAmzContentSHA256Mismatch,
+    BAD_DIGEST_CHECKSUM: S3Error.BadDigest,
+    INVALID_DIGEST: S3Error.InvalidChecksumDigest,
     BAD_SIZE: S3Error.IncompleteBody,
     IF_MODIFIED_SINCE: S3Error.NotModified,
     IF_UNMODIFIED_SINCE: S3Error.PreconditionFailed,
@@ -658,6 +670,7 @@ S3Error.RPC_ERRORS_TO_S3 = Object.freeze({
     INVALID_BUCKET_STATE: S3Error.InvalidBucketState,
     NOT_ENOUGH_SPACE: S3Error.InvalidBucketState,
     OBJECT_QUOTA_EXCEEDED: S3Error.ObjectQuotaExceeded,
+    QUOTA_EXCEEDED: S3Error.QuotaExceeded,
     MALFORMED_POLICY: S3Error.MalformedPolicy,
     NO_SUCH_OBJECT_LOCK_CONFIGURATION: S3Error.NoSuchObjectLockConfiguration,
     OBJECT_LOCK_CONFIGURATION_NOT_FOUND_ERROR: S3Error.ObjectLockConfigurationNotFoundError,

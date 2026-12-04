@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3000]*/
+/*eslint max-lines: ["error", 3200]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */
@@ -25,6 +25,7 @@ const data_chunk_schema = require('./schemas/data_chunk_schema');
 const data_chunk_indexes = require('./schemas/data_chunk_indexes');
 const data_block_schema = require('./schemas/data_block_schema');
 const data_block_indexes = require('./schemas/data_block_indexes');
+const quota_usage_schema = require('./schemas/quota_usage_schema');
 const config = require('../../../config');
 const COMMON_CONSTANTS = require('../../common/constants');
 
@@ -80,6 +81,8 @@ class MDStore {
             schema: object_md_schema,
             db_indexes: object_md_indexes,
             postgres_pool: this._postgres_pool,
+            // Every startup: replace generated trigger bodies even when the triggers already exist.
+            init_function: () => this._install_quota_functions(),
         });
         this._multiparts = db_client.instance().define_collection({
             name: 'objectmultiparts' + test_suffix,
@@ -103,6 +106,11 @@ class MDStore {
             name: 'datablocks' + test_suffix,
             schema: data_block_schema,
             db_indexes: data_block_indexes,
+            postgres_pool: this._postgres_pool,
+        });
+        this._quota_usage = db_client.instance().define_native_table({
+            name: 'quotausages' + test_suffix,
+            schema: quota_usage_schema,
             postgres_pool: this._postgres_pool,
         });
         this._sequences = db_client.instance().define_sequence({
@@ -149,6 +157,108 @@ class MDStore {
         return db_client.instance().is_err_duplicate_key(err);
     }
 
+    //////////////////
+    // BUCKET QUOTA //
+    //////////////////
+
+    /**
+     * Delete the all the scope related shard from quotausage schema 
+     * @param {nb.ID|string} scope_id
+     * @param {nb.ID|string} scope_type
+     */
+    async delete_quota_usage(scope_id, scope_type = 'bucket') {
+        try {
+            return await db_client.instance().executeSQL(
+                `DELETE FROM ${this._quota_usage.name} WHERE scope_type = $1 AND scope_id = $2`,
+                [String(scope_type), String(scope_id)],
+                { preferred_pool: this._postgres_pool }
+            );
+        } catch (err) {
+            dbg.error('delete_quota_usage failed', err);
+            throw err;
+        }
+    }
+
+    /**
+     * Generated function bodies. CREATE OR REPLACE FUNCTION only, no lock on the tables.
+     * Shard count comes from config. Readers sum every shard, so changing it is safe.
+     * skip_init: this also runs from the objectmds init_function, which is that init.
+     */
+    async _install_quota_functions() {
+        const suffix = this._objects.name.slice('objectmds'.length);
+        await this._objects.single_query(
+            'SELECT install_quota_functions($1, $2)',
+            [suffix, config.QUOTA_USAGE_SHARDS],
+            undefined,
+            true,
+        );
+    }
+
+    async create_quota_trigger() {
+        try {
+            // The functions must exist before CREATE TRIGGER references them.
+            await this._install_quota_functions();
+            await this._objects.single_query(
+                'SELECT install_objectmds_quota_trigger($1)',
+                [this._objects.name],
+                undefined,
+                true,
+            );
+            await this._multiparts.single_query(
+                'SELECT install_objectmultiparts_quota_trigger($1)',
+                [this._multiparts.name],
+                undefined,
+                true,
+            );
+        } catch (err) {
+            dbg.error('create_quota_trigger failed', err);
+            throw err;
+        }
+    }
+
+    /**
+     * used_bytes includes simple-object sizes from the objectmds trigger and
+     * multipart part sizes from the objectmultiparts trigger. Completing a
+     * multipart object adds only used_objects. Deleting it releases data.size
+     * from the objectmds trigger.
+     * Values are returned as decimal integer strings (Postgres bigint/numeric) so
+     * they stay exact above Number.MAX_SAFE_INTEGER. Use BigInt() to do math on them.
+     * @param {nb.ID|string} scope_id
+     * @param {string| undefined} scope_type
+     * @returns {Promise<{used_bytes: string, used_objects: string}>}
+     */
+    async get_quota_usage(scope_id, scope_type = 'bucket') {
+        const row = await this.find_bucket_quota_row(scope_id, scope_type);
+        if (!row) {
+            dbg.log1('MDStore.get_usage: no usage row found', String(scope_id));
+            return { used_bytes: '0', used_objects: '0' };
+        }
+        return {
+            used_bytes: String(row.used_bytes ?? '0'),
+            used_objects: String(row.used_objects ?? '0'),
+        };
+    }
+
+    /**
+     * Sums used_bytes / used_objects over all shard rows of scope_type + scope_id.
+     * Returns null when no shard row exists.
+     * quotausages uses native columns — bypass the JSONB ORM path.
+     * @param {nb.ID|string} scope_id
+     * @param {string} scope_type
+     * @returns {Promise<{used_bytes: string, used_objects: string}|null>}
+     */
+    async find_bucket_quota_row(scope_id, scope_type) {
+        const res = await db_client.instance().executeSQL(
+            `SELECT COALESCE(SUM(used_bytes), 0) AS used_bytes,
+                    COALESCE(SUM(used_objects), 0) AS used_objects
+             FROM ${this._quota_usage.name}
+             WHERE scope_type = $1 AND scope_id = $2`,
+             [scope_type, String(scope_id)],
+            { preferred_pool: this._postgres_pool }
+        );
+        return res.rowCount ? res.rows[0] : null;
+    }
+
     /////////////
     // OBJECTS //
     /////////////
@@ -161,18 +271,25 @@ class MDStore {
 
     /**
      * All mapping inserts in a single batched transaction (BEGIN + INSERTs + COMMIT)
-     * to reduce WAL flushes. Optionally includes the object row for the first
-     * put_mapping with deferred_object_md.
+     * to reduce WAL flushes. Optionally includes the object row (deferred simple upload)
+     * or the multipart row (deferred per-part multipart upload) in the same transaction.
+     * @param {Object} params
+     * @param {any} [params.object_md]
+     * @param {any} [params.multipart_md]
+     * @param {any[]} [params.chunks]
+     * @param {any[]} [params.parts]
+     * @param {any[]} [params.blocks]
      */
-    async insert_mappings_in_transaction({ object_md, chunks, parts, blocks }) {
+    async insert_mappings_in_transaction({ object_md, multipart_md, chunks, parts, blocks }) {
         const entries = [];
         if (object_md) entries.push({ table: this._objects, docs: [object_md] });
+        if (multipart_md) entries.push({ table: this._multiparts, docs: [multipart_md] });
         if (chunks && chunks.length) entries.push({ table: this._chunks, docs: chunks });
         if (parts && parts.length) entries.push({ table: this._parts, docs: parts });
         if (blocks && blocks.length) entries.push({ table: this._blocks, docs: blocks });
         if (!entries.length) return;
 
-        const bulk = db_client.instance().initializeMultiTableBulkOp(this._postgres_pool);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
         bulk.insert_many(entries);
         const res = await bulk.execute();
         if (!res.ok) {
@@ -187,7 +304,7 @@ class MDStore {
      * When using bucket_id + key the separate find_object_null_version lookup is eliminated.
      */
     async delete_and_insert_deferred({ delete_obj_id, bucket_id, key, object_md, chunks, parts, blocks }) {
-        const bulk = db_client.instance().initializeMultiTableBulkOp(this._postgres_pool);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
         const deleted_json = JSON.stringify({ deleted: new Date().toISOString(), version_past: true });
         if (delete_obj_id) {
             bulk.add_query(
@@ -215,6 +332,35 @@ class MDStore {
         if (!res.ok) {
             throw res.err || new Error('delete_and_insert_deferred: bulk operation failed');
         }
+    }
+
+    /**
+     * complete-object finalization of its multiparts, folded into a single BEGIN/COMMIT
+     * (previously a set of parallel standalone statements):
+     * - resequence/commit the used parts (parts_updates)
+     * - clear "uncommitted" on the used multiparts
+     * - soft-delete the unused parts and unused multiparts
+     * Chunk dereferencing stays in the caller - it must read which chunks became
+     * unreferenced only after these part deletions commit.
+     */
+    async complete_multiparts_in_transaction({ parts_updates, used_multipart_ids, unused_parts, unused_multiparts }) {
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        const delete_date = new Date();
+        for (const update of parts_updates || []) {
+            bulk.update_many(this._parts, { _id: update._id }, compact_updates(update.set_updates, update.unset_updates));
+        }
+        if (used_multipart_ids?.length) {
+            bulk.update_many(this._multiparts, { _id: { $in: used_multipart_ids } }, compact_updates(undefined, { uncommitted: 1 }));
+        }
+        if (unused_parts?.length) {
+            bulk.update_many(this._parts, { _id: { $in: db_client.instance().uniq_ids(unused_parts, '_id') } }, { $set: { deleted: delete_date } });
+        }
+        if (unused_multiparts?.length) {
+            bulk.update_many(this._multiparts, { _id: { $in: db_client.instance().uniq_ids(unused_multiparts, '_id') } }, { $set: { deleted: delete_date } });
+        }
+        if (!bulk.length) return;
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('complete_multiparts_in_transaction: bulk operation failed');
     }
 
     async update_object_by_id(obj_id, set_updates, unset_updates, inc_updates) {
@@ -604,7 +750,7 @@ class MDStore {
         }
     }
 
-    async _delete_marker_from_obj(obj, version_enabled) {
+    async _delete_marker_from_obj(obj, version_enabled, triggers) {
         const version_seq = await this.alloc_object_version_seq();
         const delete_marker = {
             _id: MDStore.instance().make_md_id(),
@@ -617,17 +763,20 @@ class MDStore {
             version_seq,
         };
         if (version_enabled) delete_marker.version_enabled = true;
+        // Caller passes the bucket's current quota triggers. Do not copy obj.triggers:
+        // the source row may predate strict quota, or the bucket may no longer be strict.
+        if (triggers) delete_marker.triggers = triggers;
         return delete_marker;
     }
 
-    async insert_object_delete_marker(obj) {
-        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled);
+    async insert_object_delete_marker(obj, triggers) {
+        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled, triggers);
         await MDStore.instance().insert_object(delete_marker);
         return delete_marker;
     }
 
-    async insert_object_delete_marker_move_latest(obj, version_enabled) {
-        const delete_marker = await this._delete_marker_from_obj(obj, version_enabled);
+    async insert_object_delete_marker_move_latest(obj, version_enabled, triggers) {
+        const delete_marker = await this._delete_marker_from_obj(obj, version_enabled, triggers);
         const bulk = this._objects.initializeOrderedBulkOp();
         bulk.find({ _id: obj._id, deleted: null })
             .updateOne({ $set: { version_past: true } });
@@ -744,10 +893,11 @@ class MDStore {
      * This is for the 2, 3 and 3` for latest removal (3 objects)
      * @param {nb.ObjectMD} obj
      * @param {nb.ObjectMD} [latest_obj]
+     * @param {string[]} [triggers]
      * @returns {Promise<nb.ObjectMD>}
      */
-    async insert_object_delete_marker_move_latest_with_delete(obj, latest_obj) {
-        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled);
+    async insert_object_delete_marker_move_latest_with_delete(obj, latest_obj, triggers) {
+        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled, triggers);
         const bulk = this._objects.initializeOrderedBulkOp();
         let num_updates = 0;
         if (latest_obj) {
@@ -1423,13 +1573,6 @@ class MDStore {
             .then(res => db_client.instance().check_update_one(res, 'multipart'));
     }
 
-    update_multiparts_by_ids(multipart_ids, set_updates, unset_updates) {
-        if (!multipart_ids || !multipart_ids.length) return;
-        return this._multiparts.updateMany({
-            _id: { $in: multipart_ids }
-        }, compact_updates(set_updates, unset_updates));
-    }
-
     /**
      * @param {nb.ID} multipart_id
      * @returns {Promise<nb.ObjectMultipart>}
@@ -1668,6 +1811,29 @@ class MDStore {
     }
 
     /**
+     * Chunk ids on parts already soft-deleted for this object.
+     * Callers soft-delete parts first, then read this, so a retry still
+     * sees the chunks after no live parts remain.
+     * Served by the partial obj index WHERE deleted exists.
+     * @param {nb.ObjectMD} obj
+     * @returns {Promise<nb.ID[]>}
+     */
+    async find_deleted_parts_chunk_ids(obj) {
+        const find = {
+            obj: { $eq: obj._id, $exists: true },
+            deleted: { $exists: true },
+        };
+        return this._parts.find(find, {
+                projection: {
+                    _id: 0,
+                    chunk: 1,
+                },
+            })
+
+            .then(parts => db_client.instance().uniq_ids(parts, 'chunk'));
+    }
+
+    /**
      * @param {nb.ID[]} chunk_ids
      * @returns {Promise<nb.PartSchemaDB[]>}
      */
@@ -1781,37 +1947,11 @@ class MDStore {
         return this._parts.find({ obj: { $eq: obj._id, $exists: true }, deleted: null });
     }
 
-    async update_parts_in_bulk(parts_updates) {
-        const bulk = this._parts.initializeUnorderedBulkOp();
-        for (const update of parts_updates) {
-            bulk.find({ _id: update._id })
-                .updateOne(compact_updates(update.set_updates, update.unset_updates));
-        }
-        const res = await bulk.execute();
-        if (res.err) {
-            dbg.error('update_parts_in_bulk: error',
-                _.clone(res), parts_updates);
-            throw res.err;
-        }
-        return res;
-    }
-
     delete_parts_of_object(obj) {
         const delete_date = new Date();
         return this._parts.updateMany({
             obj: { $eq: obj._id, $exists: true },
             deleted: null
-        }, {
-            $set: {
-                deleted: delete_date
-            },
-        });
-    }
-
-    delete_parts(parts) {
-        const delete_date = new Date();
-        return this._parts.updateMany({
-            _id: { $in: db_client.instance().uniq_ids(parts, '_id') },
         }, {
             $set: {
                 deleted: delete_date

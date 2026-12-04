@@ -340,20 +340,14 @@ module.exports = {
 
         bucket_policy_principal: {
             anyOf: [{
-                wrapper: SensitiveString
+                enum: ['*'],
+                type: 'string'
             }, {
                 type: 'object',
                 required: ['AWS'],
                 properties: {
                     AWS: {
-                        anyOf: [{
-                            wrapper: SensitiveString
-                        }, {
-                            type: 'array',
-                            items: {
-                                wrapper: SensitiveString
-                            }
-                        }]
+                        $ref: '#/definitions/string_or_string_array'
                     }
                 }
             }]
@@ -1690,7 +1684,13 @@ module.exports = {
                             "minimum": 1
                         }
                     },
-                }
+                },
+                // 'async' (default, omitted): md_aggregator based enforcement.
+                // 'strict': synchronous per-request reservation; opt-in, empty bucket only.
+                mode: {
+                    type: 'string',
+                    enum: ['async', 'strict']
+                },
             }
         },
         role_config: {
@@ -1711,6 +1711,14 @@ module.exports = {
             // added values according to the docs here:
             // https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-s3-bucket-noncurrentversiontransition.html#cfn-s3-bucket-noncurrentversiontransition-storageclass
             enum: ['STANDARD', 'GLACIER', 'GLACIER_IR', 'Glacier', 'DEEP_ARCHIVE', 'INTELLIGENT_TIERING', 'ONEZONE_IA', 'STANDARD_IA']
+        },
+        checksum_algorithm_enum: {
+            type: 'string',
+            enum: ['SHA512'],
+        },
+        checksum_type_enum: {
+            type: 'string',
+            enum: ['FULL_OBJECT', 'COMPOSITE'],
         },
         transition_status_enum: {
             type: 'string',

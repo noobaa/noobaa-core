@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 2050]*/
+/*eslint max-lines: ["error", 2150]*/
 'use strict';
 
 /**
@@ -64,6 +64,7 @@ module.exports = {
                     storage_class: { $ref: 'common_api#/definitions/storage_class_enum' },
                     target_data_info: { $ref: '#/definitions/target_data_info' },
                     defer_put_mapping: { type: 'boolean' },
+                    checksum_params: { $ref: '#/definitions/checksum_params' },
                 }
             },
             reply: {
@@ -181,6 +182,7 @@ module.exports = {
                         type: 'array',
                         items: { $ref: '#/definitions/chunk_info' }
                     },
+                    checksum_params: { $ref: '#/definitions/checksum_params' },
                 }
             },
             reply: {
@@ -194,6 +196,7 @@ module.exports = {
                     content_encoding: { type: 'string' },
                     size: { type: 'integer' },
                     seq: { type: 'integer' },
+                    checksum_params: { $ref: '#/definitions/checksum_params' },
                 }
             },
             auth: { system: ['admin', 'user'] }
@@ -279,6 +282,8 @@ module.exports = {
                         type: 'string'
                     },
                     encryption: { $ref: 'common_api#/definitions/object_encryption' },
+                    checksum_params: { $ref: '#/definitions/checksum_params' },
+                    defer_put_mapping: { type: 'boolean' },
                 }
             },
             reply: {
@@ -291,7 +296,12 @@ module.exports = {
                     chunk_split_config: { $ref: 'common_api#/definitions/chunk_split_config' },
                     chunk_coder_config: { $ref: 'common_api#/definitions/chunk_coder_config' },
                     encryption: { $ref: 'common_api#/definitions/object_encryption' },
-                    bucket_master_key_id: { objectid: true }
+                    bucket_master_key_id: { objectid: true },
+                    deferred_multipart_md: {
+                        type: 'object',
+                        additionalProperties: true,
+                        properties: {},
+                    },
                 }
             },
             auth: { system: ['admin', 'user'] }
@@ -339,6 +349,16 @@ module.exports = {
                     etag: {
                         type: 'string',
                     },
+                    checksum_params: { $ref: '#/definitions/checksum_params' },
+                    deferred_multipart_md: {
+                        type: 'object',
+                        additionalProperties: true,
+                        properties: {},
+                    },
+                    deferred_chunks: {
+                        type: 'array',
+                        items: { $ref: '#/definitions/chunk_info' }
+                    },
                 }
             },
             reply: {
@@ -351,7 +371,8 @@ module.exports = {
                     create_time: {
                         idate: true
                     },
-                    encryption: { $ref: 'common_api#/definitions/object_encryption' }
+                    encryption: { $ref: 'common_api#/definitions/object_encryption' },
+                    checksum_params: { $ref: '#/definitions/checksum_params' },
                 }
             },
             auth: { system: ['admin', 'user'] }
@@ -467,6 +488,11 @@ module.exports = {
                     location_info: { $ref: 'common_api#/definitions/location_info' },
                     move_to_tier: { objectid: true },
                     deferred_object_md: {
+                        type: 'object',
+                        additionalProperties: true,
+                        properties: {},
+                    },
+                    deferred_multipart_md: {
                         type: 'object',
                         additionalProperties: true,
                         properties: {},
@@ -1733,9 +1759,39 @@ module.exports = {
             },
             auth: { system: ['admin', 'user'] }
         },
+
+        create_quota_trigger: {
+            method: 'POST',
+            auth: {
+                system: ['admin'],
+            },
+        },
+
+        delete_quota_usage: {
+            method: 'DELETE',
+            params: {
+                type: 'object',
+                required: ['scope_id'],
+                properties: {
+                    scope_id: { objectid: true },
+                },
+            },
+            auth: {
+                system: ['admin'],
+            },
+        },
     },
 
     definitions: {
+
+        checksum_params: {
+            type: 'object',
+            properties: {
+                checksum_algorithm: { $ref: 'common_api#/definitions/checksum_algorithm_enum' },
+                checksum_value: { type: 'string' },
+                checksum_type: { $ref: 'common_api#/definitions/checksum_type_enum' },
+            },
+        },
 
         target_data_info: {
             type: 'object',
@@ -1790,6 +1846,9 @@ module.exports = {
                 lock_settings: { $ref: 'common_api#/definitions/lock_settings' },
                 storage_class: { $ref: 'common_api#/definitions/storage_class_enum' },
                 target_data_info: { $ref: '#/definitions/target_data_info' },
+                checksum_algorithm: { $ref: 'common_api#/definitions/checksum_algorithm_enum' },
+                checksum_value: { type: 'string' },
+                checksum_type: { $ref: 'common_api#/definitions/checksum_type_enum' },
                 // currently no properties for the object as there is no implementation
                 object_owner: {
                     type: 'object',

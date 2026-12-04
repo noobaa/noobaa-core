@@ -12,6 +12,7 @@ const ChunkCoder = require('../util/chunk_coder');
 const range_utils = require('../util/range_utils');
 const buffer_utils = require('../util/buffer_utils');
 const stream_utils = require('../util/stream_utils');
+const checksum_utils = require('../util/checksum_utils');
 const ChunkSplitter = require('../util/chunk_splitter');
 const CoalesceStream = require('../util/coalesce_stream');
 const system_store = require('../server/system_services/system_store').get_instance();
@@ -259,7 +260,13 @@ class ObjectIO {
      */
     async upload_multipart(params) {
         const create_params = _.pick(params, CREATE_MULTIPART_PARAMS);
+        /** @type {Object} */
         const complete_params = _.pick(params, COMPLETE_MULTIPART_PARAMS);
+        if (!params.copy_source) {
+            // Server may return the multipart row in the reply and skip insert (see create_multipart);
+            // _upload_chunks then defers or flushes put_mapping by size (same as simple uploads).
+            create_params.defer_put_mapping = true;
+        }
         try {
             dbg.log1('upload_multipart: start upload', complete_params);
             const multipart_reply = await params.client.object.create_multipart(create_params);
@@ -270,6 +277,13 @@ class ObjectIO {
             params.chunk_coder_config = multipart_reply.chunk_coder_config;
             params.bucket_master_key_id = multipart_reply.bucket_master_key_id;
             complete_params.multipart_id = multipart_reply.multipart_id;
+            if (multipart_reply.deferred_multipart_md) {
+                // Only set when server actually deferred; else the multipart row is already in the DB.
+                params.defer_put_mapping = true;
+                complete_params.deferred_multipart_md = multipart_reply.deferred_multipart_md;
+            } else {
+                params.defer_put_mapping = false;
+            }
             if (params.copy_source) {
                 await this._upload_copy(params, complete_params);
             } else {
@@ -306,6 +320,14 @@ class ObjectIO {
             complete_params.md5_b64 = object_md.md5_b64;
             complete_params.sha256_b64 = object_md.sha256_b64;
             complete_params.etag = object_md.etag;
+            // Part copies do not take the whole object's additional checksum.
+            if (!params.multipart_id && object_md.checksum_algorithm && object_md.checksum_value) {
+                complete_params.checksum_params = {
+                    checksum_algorithm: object_md.checksum_algorithm,
+                    checksum_value: object_md.checksum_value,
+                    checksum_type: object_md.checksum_type,
+                };
+            }
         } else {
             const object_md = await params.client.object.read_object_md({
                 bucket,
@@ -374,12 +396,16 @@ class ObjectIO {
         complete_params.size = 0;
         complete_params.num_parts = 0;
 
+        // SHA-512 is hashed in the splitter, same as SHA-256. Only when the client asked for it.
+        const checksum_algorithm = params.checksum_params?.checksum_algorithm;
+        const calc_sha512 = checksum_algorithm === 'SHA512';
         // The splitter transformer is responsible for splitting the stream into chunks
-        // and also calculating the md5/sha256 of the entire stream as needed for the protocol.
+        // and also calculating the md5/sha256/sha512 of the entire stream as needed for the protocol.
         const splitter = new ChunkSplitter({
             watermark: 50,
             calc_md5: Boolean(config.IO_CALC_MD5_ENABLED),
             calc_sha256: Boolean(config.IO_CALC_SHA256_ENABLED && params.sha256_b64),
+            calc_sha512,
             chunk_split_config: params.chunk_split_config,
         });
         splitter.on('error', err1 => dbg.error('object_io._upload_stream_internal: error occured on stream Splitter: ', err1));
@@ -413,12 +439,7 @@ class ObjectIO {
         });
         uploader.on('error', err1 => dbg.error('object_io._upload_stream_internal: error occured on stream Uploader: ', err1));
 
-        const transforms = [params.source_stream,
-            splitter,
-            coder,
-            coalescer,
-            uploader,
-        ];
+        const transforms = [params.source_stream, splitter, coder, coalescer, uploader];
 
         await stream_utils.pipeline(transforms);
         // Explicitly wait for finish as a defensive measure although pipeline should do it
@@ -426,6 +447,15 @@ class ObjectIO {
 
         if (splitter.md5) complete_params.md5_b64 = splitter.md5.toString('base64');
         if (splitter.sha256) complete_params.sha256_b64 = splitter.sha256.toString('base64');
+
+        // The splitter returns the digest. Header value is checked first.
+        // Chunked uploads put the value in trailers.
+        if (calc_sha512) {
+            complete_params.checksum_params = checksum_utils.sha512_checksum_params(
+                splitter.sha512.toString('base64'),
+                params.checksum_params,
+            );
+        }
     }
 
 
@@ -503,7 +533,7 @@ class ObjectIO {
             // or flush first batch with deferred_object_md for large objects (see below).
             const is_deferred = Boolean(params.defer_put_mapping);
             // skip dedup for small objects and if using encryption
-            const check_dups = !is_using_encryption && params.size > config.DEDUP_MIN_OBJ_SIZE;
+            const check_dups = !is_deferred && !is_using_encryption && params.size > config.DEDUP_MIN_OBJ_SIZE;
             const mc = new MapClient({
                 object_md,
                 chunks: map_chunks,
@@ -524,12 +554,17 @@ class ObjectIO {
                 if (!complete_params.deferred_chunks) complete_params.deferred_chunks = [];
                 complete_params.deferred_chunks.push(...api_chunks);
                 if (complete_params.deferred_chunks.length >= config.DEFERRED_PUT_MAPPING_MAX_PARTS) {
+                    // Fold whichever deferred metadata row is pending (simple upload object,
+                    // or multipart) into this first flushed put_mapping batch.
                     const deferred_object_md = complete_params.deferred_object_md;
+                    const deferred_multipart_md = complete_params.deferred_multipart_md;
                     delete complete_params.deferred_object_md;
+                    delete complete_params.deferred_multipart_md;
                     params.defer_put_mapping = false;
                     await params.client.object.put_mapping({
                         chunks: complete_params.deferred_chunks,
                         deferred_object_md,
+                        deferred_multipart_md,
                     });
                     complete_params.deferred_chunks = [];
                 }

@@ -4,9 +4,35 @@
 const util = require('util');
 const mocha = require('mocha');
 const assert = require('assert');
+const sinon = require('sinon');
 const semaphore = require('../../../util/semaphore');
+const debug_module = require('../../../util/debug_module');
 
 const setImmediateAsync = util.promisify(setImmediate);
+const delay = util.promisify(setTimeout);
+
+// All DebugLogger instances share a prototype, so patching it here also intercepts
+// the logger that semaphore.js logs its stuck-item warning through.
+const dbg_proto = Object.getPrototypeOf(debug_module(__filename));
+
+function capture_dbg_errors() {
+    const captured = [];
+    const orig_error = dbg_proto.error;
+    dbg_proto.error = function(...args) {
+        captured.push(util.format(...args));
+    };
+    return {
+        captured,
+        restore: () => {
+            dbg_proto.error = orig_error;
+        },
+    };
+}
+
+// named so that the test can assert the warning's stack points back at the caller
+function call_surround_that_gets_stuck(sem, never_settles) {
+    return sem.surround(() => never_settles);
+}
 
 mocha.describe('semaphore', function() {
 
@@ -134,6 +160,76 @@ mocha.describe('semaphore', function() {
         assert.strictEqual(sem.waiting_value, 0);
     });
 
+    // on a controlled clock: with real timers, a pause of 50 ms between the two waits
+    // would let both deadlines pass before the first timeout fires, and expire both at once
+    mocha.describe('timeouts of the head of the queue', function() {
+        let clock;
+        mocha.beforeEach(function() {
+            clock = sinon.useFakeTimers();
+        });
+        mocha.afterEach(function() {
+            clock.restore();
+        });
+
+        mocha.it('should wake a waiter that fits once the head ahead of it times out', async function() {
+            const sem = new semaphore.Semaphore(4, {
+                timeout: 150,
+                timeout_error_code: 'MAJESTIC_SLOTH'
+            });
+            await sem.wait(3);
+            await sem.wait(1);
+            assert.strictEqual(sem.value, 0);
+
+            // the head needs the whole semaphore; the one behind it needs a single unit
+            const events = [];
+            const big = sem.wait(4).then(() => events.push('big admitted'), err => events.push('big ' + err.code));
+            await clock.tickAsync(50);
+            const small = sem.wait(1).then(() => events.push('small admitted'), err => events.push('small ' + err.code));
+            assert.strictEqual(sem.length, 2);
+
+            // a unit is free, but the semaphore is fair: the small one stays behind the head
+            sem.release(1);
+            assert.strictEqual(sem.value, 1);
+            assert.strictEqual(sem.length, 2);
+            assert.deepStrictEqual(events, []);
+
+            // the head's deadline only - the small one's is 50 ms later - and nothing else
+            // will release: the small one fits, so the timeout itself must wake it
+            await clock.tickAsync(100);
+            await Promise.all([big, small]);
+            assert.deepStrictEqual(events, ['big MAJESTIC_SLOTH', 'small admitted']);
+            assert.strictEqual(sem.length, 0);
+            assert.strictEqual(sem.value, 0);
+            assert.strictEqual(sem.waiting_value, 0);
+        });
+
+        mocha.it('should keep a waiter that does not fit queued when the head ahead of it times out', async function() {
+            const sem = new semaphore.Semaphore(4, {
+                timeout: 100,
+                timeout_error_code: 'MAJESTIC_SLOTH'
+            });
+            await sem.wait(4);
+            const events = [];
+            const first = sem.wait(4).then(() => events.push('first admitted'), err => events.push('first ' + err.code));
+            await clock.tickAsync(50);
+            const second = sem.wait(2).then(() => events.push('second admitted'), err => events.push('second ' + err.code));
+
+            // the first one's deadline only; nothing is released, so the second cannot be admitted
+            await clock.tickAsync(50);
+            await first;
+            assert.deepStrictEqual(events, ['first MAJESTIC_SLOTH']);
+            assert.strictEqual(sem.length, 1);
+            assert.strictEqual(sem.value, 0);
+
+            // then its own deadline
+            await clock.tickAsync(50);
+            await second;
+            assert.deepStrictEqual(events, ['first MAJESTIC_SLOTH', 'second MAJESTIC_SLOTH']);
+            assert.strictEqual(sem.length, 0);
+            assert.strictEqual(sem.waiting_value, 0);
+        });
+    });
+
     mocha.it('should release value on non settled worker', async function() {
         const sem = new semaphore.Semaphore(1, {
             work_timeout: 1,
@@ -153,6 +249,46 @@ mocha.describe('semaphore', function() {
         assert.strictEqual(sem.length, 0);
         assert.strictEqual(sem.value, 1);
         assert.strictEqual(sem.waiting_value, 0);
+    });
+
+    mocha.it('should warn with the caller stack when a surround item is stuck', async function() {
+        const spy = capture_dbg_errors();
+        let unstick;
+        const never_settles = new Promise(resolve => { unstick = resolve; });
+        try {
+            const sem = new semaphore.Semaphore(1, { warning_timeout: 50 });
+            const surrounded = call_surround_that_gets_stuck(sem, never_settles);
+
+            await delay(250);
+
+            assert.strictEqual(spy.captured.length, 1,
+                `expected exactly one stuck warning, got ${spy.captured.length}`);
+            assert.ok(spy.captured[0].includes('Warning stuck surround item'),
+                `unexpected warning text: ${spy.captured[0]}`);
+            // The stack must identify the caller, not just Semaphore.surround itself -
+            // capturing it after the first await loses the frames that matter.
+            assert.ok(spy.captured[0].includes('call_surround_that_gets_stuck'),
+                `warning stack does not name the caller:\n${spy.captured[0]}`);
+
+            unstick();
+            await surrounded;
+            assert.strictEqual(sem.value, 1);
+        } finally {
+            unstick();
+            spy.restore();
+        }
+    });
+
+    mocha.it('should not warn when a surround item completes in time', async function() {
+        const spy = capture_dbg_errors();
+        try {
+            const sem = new semaphore.Semaphore(1, { warning_timeout: 200 });
+            await sem.surround(async () => delay(1));
+            await delay(300);
+            assert.deepStrictEqual(spy.captured, []);
+        } finally {
+            spy.restore();
+        }
     });
 
 });

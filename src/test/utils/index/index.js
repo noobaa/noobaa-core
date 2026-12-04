@@ -24,6 +24,7 @@ require('../../unit_tests/util_functions_tests/test_background_scheduler');
 require('../../unit_tests/util_functions_tests/test_rpc');
 require('../../unit_tests/util_functions_tests/test_semaphore');
 require('../../unit_tests/util_functions_tests/test_message_queue');
+require('../../unit_tests/util_functions_tests/test_bg_task_executor');
 require('../../unit_tests/util_functions_tests/test_delayed_trigger');
 require('../../unit_tests/util_functions_tests/test_fs_utils');
 require('../../unit_tests/util_functions_tests/test_signature_utils');
@@ -36,6 +37,7 @@ require('../../unit_tests/util_functions_tests/test_sensitive_wrapper');
 // require('./test_debug_module');
 require('../../unit_tests/util_functions_tests/test_range_stream');
 require('../../unit_tests/util_functions_tests/test_buffer_pool');
+require('../../unit_tests/util_functions_tests/test_checksum_utils');
 
 require('../../unit_tests/tls/test_tls_apply_config');
 require('../../unit_tests/tls/test_tls_ciphers');
@@ -60,7 +62,7 @@ require('../../unit_tests/internal/test_chunk_splitter');
 require('../../unit_tests/internal/test_chunk_config_utils');
 require('../../unit_tests/internal/test_map_server');
 require('../../unit_tests/internal/test_core_init');
-require('../../unit_tests/internal/test_bg_init');
+require('../../unit_tests/internal/test_bg_workers');
 //require('./test_md_aggregator_unit');
 require('../../integration_tests/internal/test_agent_blocks_verifier');
 require('../../integration_tests/api/s3/test_s3_list_objects');
@@ -79,6 +81,7 @@ require('../../unit_tests/nsfs/test_nsfs_glacier_backend');
 // A test that initialize the pool list
 // ------------------------------------
 require('../../integration_tests/internal/test_system_servers');
+require('../../integration_tests/internal/test_system_recovery');
 require('../../unit_tests/internal/test_deep_archive_s3');
 
 // ------------------------------
@@ -105,6 +108,8 @@ require('../../integration_tests/api/s3/test_s3_bucket_policy_source_ip');
 // require('./test_node_allocator');
 require('../../unit_tests/internal/test_namespace_cache');
 require('../../unit_tests/internal/test_namespace_multi_storage_class');
+require('../../unit_tests/internal/test_archive_put_checksum');
+require('../../unit_tests/internal/test_copy_checksum');
 require('../../integration_tests/api/s3/test_namespace_auth');
 require('../../integration_tests/internal/test_encryption');
 require('../../integration_tests/api/s3/test_bucket_replication');
@@ -133,3 +138,6 @@ require('../../integration_tests/db/test_mdsequence');
 // Running with IAM port
 require('../../integration_tests/api/iam/test_iam_basic_integration');
 require('../../integration_tests/api/s3/test_s3_bucket_policy_iam_user');
+
+//Stric quota
+require('../../integration_tests/api/s3/test_strict_quota.js');

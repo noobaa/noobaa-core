@@ -825,7 +825,7 @@ mocha.describe('bucketspace_fs', function() {
             assert.ok(delete_res.policy === undefined);
         });
 
-        mocha.it('put_bucket_policy other account object (principal as name)', async function() {
+        mocha.it('put_bucket_policy other account object (principal as name) is rejected', async function() {
             const policy = {
                     Version: '2012-10-17',
                     Statement: [{
@@ -838,11 +838,13 @@ mocha.describe('bucketspace_fs', function() {
                     ]
                 };
             const param = { name: test_bucket, policy: policy };
-            await bucketspace_fs.put_bucket_policy(param);
-            const bucket_policy = await bucketspace_fs.get_bucket_policy(param, dummy_object_sdk);
-            assert.deepEqual(bucket_policy.policy, policy);
-            const info_res = await bucketspace_fs.read_bucket_sdk_info(param);
-            assert.deepEqual(info_res.s3_policy, policy);
+            try {
+                await bucketspace_fs.put_bucket_policy(param);
+                assert.fail('should have failed with invalid principal in policy');
+            } catch (err) {
+                assert.equal(err.rpc_code, 'MALFORMED_POLICY');
+                assert.equal(err.message, 'Invalid principal in policy');
+            }
         });
 
         mocha.it('put_bucket_policy other account object (principal as id)', async function() {
@@ -859,9 +861,10 @@ mocha.describe('bucketspace_fs', function() {
             const param = { name: test_bucket, policy: policy };
             await bucketspace_fs.put_bucket_policy(param);
             const bucket_policy_res = await bucketspace_fs.get_bucket_policy(param, dummy_object_sdk);
-            assert_bucket_policies(bucket_policy_res.policy, policy);
             const info_res = await bucketspace_fs.read_bucket_sdk_info(param);
-            assert_bucket_policies(info_res.s3_policy, policy);
+            assert_statement_aws_principals(info_res.s3_policy, account_user1._id);
+            assert_statement_aws_principals(
+                bucket_policy_res.policy, access_policy_utils.create_arn_for_root(account_user1._id));
         });
 
         mocha.it('put_bucket_policy other account object (principal as ARN)', async function() {
@@ -878,9 +881,10 @@ mocha.describe('bucketspace_fs', function() {
             const param = { name: test_bucket, policy: policy };
             await bucketspace_fs.put_bucket_policy(param);
             const bucket_policy_res = await bucketspace_fs.get_bucket_policy(param, dummy_object_sdk);
-            assert_bucket_policies(bucket_policy_res.policy, policy);
             const info_res = await bucketspace_fs.read_bucket_sdk_info(param);
-            assert_bucket_policies(info_res.s3_policy, policy);
+            assert_statement_aws_principals(info_res.s3_policy, account_user1._id);
+            assert_statement_aws_principals(
+                bucket_policy_res.policy, access_policy_utils.create_arn_for_root(account_user1._id));
         });
 
         mocha.it('put_bucket_policy other account object (principal as IAM user ARN)', async function() {
@@ -898,9 +902,9 @@ mocha.describe('bucketspace_fs', function() {
             const param = { name: test_bucket, policy: policy };
             await bucketspace_fs.put_bucket_policy(param);
             const bucket_policy_res = await bucketspace_fs.get_bucket_policy(param, dummy_object_sdk);
-            assert_bucket_policies(bucket_policy_res.policy, policy);
             const info_res = await bucketspace_fs.read_bucket_sdk_info(param);
-            assert_bucket_policies(info_res.s3_policy, policy);
+            assert_statement_aws_principals(info_res.s3_policy, account_iam_user1._id);
+            assert_statement_aws_principals(bucket_policy_res.policy, iam_user_arn);
         });
 
         mocha.it('put_bucket_policy other account object - IAM user ARN does not exist', async function() {
@@ -910,6 +914,48 @@ mocha.describe('bucketspace_fs', function() {
                 Statement: [{
                     Effect: 'Allow',
                     Principal: { AWS: [invalid_arn] },
+                    Action: ['s3:*'],
+                    Resource: ['arn:aws:s3:::*']
+                }]
+            };
+            const param = { name: test_bucket, policy: policy };
+            try {
+                await bucketspace_fs.put_bucket_policy(param);
+                assert.fail('should have failed with invalid principal in policy');
+            } catch (err) {
+                assert.equal(err.rpc_code, 'MALFORMED_POLICY');
+                assert.equal(err.message, 'Invalid principal in policy');
+            }
+        });
+
+        mocha.it('put_bucket_policy - IAM user ARN with wrong path is rejected', async function() {
+            const wrong_path_arn = `arn:aws:iam::${account_iam_user1.owner}:user/finance/${account_iam_user1.name}`;
+            const policy = {
+                Version: '2012-10-17',
+                Statement: [{
+                    Effect: 'Allow',
+                    Principal: { AWS: [wrong_path_arn] },
+                    Action: ['s3:*'],
+                    Resource: ['arn:aws:s3:::*']
+                }]
+            };
+            const param = { name: test_bucket, policy: policy };
+            try {
+                await bucketspace_fs.put_bucket_policy(param);
+                assert.fail('should have failed with invalid principal in policy');
+            } catch (err) {
+                assert.equal(err.rpc_code, 'MALFORMED_POLICY');
+                assert.equal(err.message, 'Invalid principal in policy');
+            }
+        });
+
+        mocha.it('put_bucket_policy - root ARN with IAM user id is rejected', async function() {
+            const principal = access_policy_utils.create_arn_for_root(account_iam_user1._id);
+            const policy = {
+                Version: '2012-10-17',
+                Statement: [{
+                    Effect: 'Allow',
+                    Principal: { AWS: [principal] },
                     Action: ['s3:*'],
                     Resource: ['arn:aws:s3:::*']
                 }]
@@ -971,7 +1017,7 @@ mocha.describe('bucketspace_fs', function() {
                 Statement: [{
                     Sid: 'id-22',
                     Effect: 'Allow',
-                    Principal: { AWS: ['user1', 'user2'] },
+                    Principal: { AWS: [account_user1._id, account_user2._id] },
                     Action: ['s3:*'],
                     Resource: ['arn:aws:s3:::*']
                 }]
@@ -979,9 +1025,12 @@ mocha.describe('bucketspace_fs', function() {
             const param = { name: test_bucket, policy: policy };
             await bucketspace_fs.put_bucket_policy(param);
             const bucket_policy_res = await bucketspace_fs.get_bucket_policy(param, dummy_object_sdk);
-            assert_bucket_policies(bucket_policy_res.policy, policy);
             const info_res = await bucketspace_fs.read_bucket_sdk_info(param);
-            assert_bucket_policies(info_res.s3_policy, policy);
+            assert_statement_aws_principals(info_res.s3_policy, [account_user1._id, account_user2._id]);
+            assert_statement_aws_principals(bucket_policy_res.policy, [
+                access_policy_utils.create_arn_for_root(account_user1._id),
+                access_policy_utils.create_arn_for_root(account_user2._id),
+            ]);
         });
 
         mocha.it('put_bucket_policy other account all', async function() {
@@ -1053,16 +1102,16 @@ mocha.describe('bucketspace_fs', function() {
             assert.deepEqual(tag, { tagging: [] });
         });
 
-        mocha.it('put_bucket_tagging - different account with bucket policy (principal by name)', async function() {
+        mocha.it('put_bucket_tagging - bucket policy principal by name is rejected', async function() {
             const policy = generate_s3_policy(account_user4.name, test_bucket_tagging, ['s3:PutBucketTagging']).policy;
             const param = { name: test_bucket_tagging, policy: policy };
-            await bucketspace_fs.put_bucket_policy(param);
-            const dummy_object_sdk_for_account = make_dummy_object_sdk_for_account(dummy_object_sdk, account_user4);
-            const tagging_param = { name: test_bucket_tagging, tagging: [{ key: 'test-key', value: 'test-value' }] };
-            await bucketspace_fs.put_bucket_tagging(tagging_param, dummy_object_sdk_for_account);
-            const tagging = await bucketspace_fs.get_bucket_tagging({ name: test_bucket_tagging });
-            assert.equal(tagging.tagging.length, 1);
-            assert.equal(tagging.tagging[0].key, 'test-key');
+            try {
+                await bucketspace_fs.put_bucket_policy(param);
+                assert.fail('should have failed with invalid principal in policy');
+            } catch (err) {
+                assert.equal(err.rpc_code, 'MALFORMED_POLICY');
+                assert.equal(err.message, 'Invalid principal in policy');
+            }
         });
 
         mocha.it('put_bucket_tagging - different account with bucket policy (principal by id)', async function() {
@@ -1152,5 +1201,12 @@ function assert_bucket_policies(expected_policy, actual_policy) {
     const string_expected_policy = JSON.stringify(expected_policy);
     const string_actual_policy = JSON.stringify(actual_policy);
     assert.deepEqual(string_actual_policy, string_expected_policy);
+}
+
+/** First statement Principal.AWS (stored id on disk vs ARN on get_bucket_policy). */
+function assert_statement_aws_principals(policy, expected) {
+    const principal = policy.Statement[0].Principal;
+    const aws_principals = principal.AWS === undefined ? principal : principal.AWS;
+    assert.deepEqual(_.flatten([aws_principals]), _.flatten([expected]));
 }
 

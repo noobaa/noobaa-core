@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 2850]*/
+/*eslint max-lines: ["error", 3050]*/
 'use strict';
 
 require('../../util/fips');
@@ -36,8 +36,10 @@ const { ChunkAPI } = require('../../sdk/map_api_types');
 const config = require('../../../config');
 const CONSTANTS = require('../../common/constants');
 const Quota = require('../system_services/objects/quota');
+const quota_usage_cache = require('./quota_usage_cache');
 const { STORAGE_CLASS_STANDARD, GLACIER_STORAGE_CLASSES } = require('../../endpoint/s3/s3_utils');
 const { is_expired_restore_pending_purge, is_transition_source_pending_purge } = require('../../util/deep_archive_utils');
+const checksum_utils = require('../../util/checksum_utils');
 
 // short living cache for objects
 // the purpose is to reduce hitting the DB many many times per second during upload/download.
@@ -111,6 +113,7 @@ async function create_object_upload(req) {
     if (req.rpc_params.size >= 0) info.size = req.rpc_params.size;
     if (req.rpc_params.md5_b64) info.md5_b64 = req.rpc_params.md5_b64;
     if (req.rpc_params.sha256_b64) info.sha256_b64 = req.rpc_params.sha256_b64;
+    checksum_utils.assign_checksum_fields(info, checksum_utils.algorithm_only_params(req.rpc_params.checksum_params));
 
     if (req.rpc_params.xattr) {
         // translating xattr names to valid mongo property names which do not allow dots
@@ -135,7 +138,10 @@ async function create_object_upload(req) {
         !req.rpc_params.complete_upload &&
         (!req.bucket.versioning || req.bucket.versioning === 'DISABLED')
     );
-
+    if (is_strict_quota(req.bucket)) {
+        await check_strict_quota_usage(req.bucket, req.rpc_params.key, info.size, 1);
+        info.triggers = ["quota"];
+    }
     if (!defer_put_mapping) {
         await MDStore.instance().insert_object(info);
         object_md_cache.put_in_cache(String(info._id), info);
@@ -462,6 +468,16 @@ async function _complete_multipart_upload(req) {
         }
         set_updates.sha256_b64 = req.rpc_params.sha256_b64;
     }
+    if (is_strict_quota(req.bucket)) {
+        // Those part sizes are already in quotausages. Completing the object
+        // adds one object and leaves the bytes on the part rows. Deleting the
+        // object is what releases data.size.
+        await quota_usage_cache.check_quota_usage(req.bucket, { objects: 1 });
+    }
+    if (obj.triggers?.includes('quota')) {
+        // Part bytes are posted by the objectmultiparts quota trigger.
+        set_updates.multipart_upload = true;
+    }
 
     const map_res = await _complete_object_multiparts(obj, req.rpc_params.multiparts);
 
@@ -499,6 +515,7 @@ async function _complete_multipart_upload(req) {
         set_updates.etag = Buffer.from(req.rpc_params.md5_b64, 'base64').toString('hex');
     }
 
+    checksum_utils.assign_multipart_composite(set_updates, obj.checksum_algorithm, map_res.composite_checksum);
     set_updates.create_time = new Date();
     if (req.bucket.namespace && req.bucket.namespace.caching) {
         set_updates.cache_last_valid_time = new Date();
@@ -530,6 +547,7 @@ async function _complete_multipart_upload(req) {
         size: set_updates.size,
         content_type: obj.content_type,
         seq: set_updates.version_seq,
+        checksum_params: checksum_utils.checksum_reply_fields(set_updates, obj),
     };
 }
 
@@ -587,6 +605,9 @@ async function _complete_simple_upload(req) {
     }
 
     set_updates.size = req.rpc_params.size >= 0 ? req.rpc_params.size : 0;
+    if (is_strict_quota(req.bucket)) {
+        await check_strict_quota_usage(req.bucket, req.rpc_params.key, set_updates.size, 1);
+    }
     set_updates.num_parts = req.rpc_params.num_parts || 0;
     if (req.rpc_params.etag) {
         set_updates.etag = req.rpc_params.etag;
@@ -595,6 +616,8 @@ async function _complete_simple_upload(req) {
     } else if (req.rpc_params.md5_b64) {
         set_updates.etag = Buffer.from(req.rpc_params.md5_b64, 'base64').toString('hex');
     }
+
+    checksum_utils.assign_checksum_fields(set_updates, req.rpc_params.checksum_params);
 
     set_updates.create_time = new Date();
     if (req.bucket.namespace && req.bucket.namespace.caching) {
@@ -658,7 +681,54 @@ async function _complete_simple_upload(req) {
         size: set_updates.size,
         content_type: obj.content_type,
         seq: set_updates.version_seq,
+        checksum_params: checksum_utils.checksum_reply_fields(set_updates, obj),
     };
+}
+
+/**
+ * Adjust the size for the object size, in case of overriding the existing object
+ * when validating the object size against strict quota limit, 
+ * Only check the current size + delta (old object size - new object size). Add object count 
+ * @param {object} bucket
+ * @param {string} obj_key
+ * @param {number} obj_size
+ * @param {number} objects
+ */
+async function check_strict_quota_usage(bucket, obj_key, obj_size, objects) {
+    try {
+        await quota_usage_cache.check_quota_usage(bucket, { bytes: obj_size, objects });
+    } catch (err) {
+        if (err.rpc_code === 'QUOTA_EXCEEDED') {
+            const { size, count } = await adjust_object_size_for_quota({bucket, obj_key, size: obj_size});
+            if (size >= 0) await quota_usage_cache.check_quota_usage(bucket, { bytes: size, objects: count });
+        }
+    }
+}
+
+/**
+ * Adjust the size for the object size, in case of overriding the existing object
+ * when validating the object size against strict quota limit, 
+ * Only check the current size + delta (old object size - new object size). Add object count 
+ *
+ * @param {{
+ *   bucket: Object,
+ *   obj_key?: string,
+ *   size?: number
+ * }} params
+ * @returns {Promise<{ size: number, count: number }>}
+ */
+async function adjust_object_size_for_quota({ bucket, obj_key, size = 0}) {
+
+    if (bucket.versioning === 'ENABLED') {
+        return { size, count: 1 };
+    }
+    const existing = obj_key ? await MDStore.instance().find_object_null_version(bucket._id, obj_key) : undefined;
+    if (existing) {
+        const obj_size = (typeof existing.size === 'number' && existing.size >= 0) ? existing.size : 0;
+        const final_size = (typeof size === 'number' && size >= 0) ? size : 0;
+        return { size: final_size - obj_size, count: 0 };
+    }
+    return { size, count: 1 };
 }
 
 async function update_bucket_counters({ system, bucket_name, content_type, read_count, write_count }) {
@@ -684,6 +754,10 @@ async function abort_object_upload(req) {
     //while continuing to ul resulting in a partial file
     const obj = await find_object_upload(req);
     await MDStore.instance().delete_object_by_id(obj._id);
+    // The upload has ended - drop any stale cached entry so that a racing
+    // create_multipart (served from object_md_cache) won't see upload_started
+    // still set and insert an orphan multipart row for a deleted object.
+    object_md_cache.invalidate_key(String(obj._id));
 }
 
 /**
@@ -707,9 +781,14 @@ async function read_object_upload(req) {
  */
 async function create_multipart(req) {
     throw_if_maintenance(req);
-    const obj = await find_object_upload(req);
+    // Cached lookup: the upload's object row is immutable for the upload's lifetime
+    // (upload_size is set at create_object_upload and only unset at completion, never
+    // mutated per-part), so serving it from object_md_cache saves a SELECT on every
+    // UploadPart in the common high-part-count case.
+    const obj = await find_cached_object_upload(req);
     _check_encryption_permissions(obj.encryption, req.rpc_params.encryption);
     const tier = await map_server.select_tier_for_write(req.bucket);
+    /** @type {Record<string, any>} */
     const multipart = {
         _id: MDStore.instance().make_md_id(),
         system: req.system._id,
@@ -722,7 +801,25 @@ async function create_multipart(req) {
         uncommitted: true,
     };
 
-    await MDStore.instance().insert_multipart(multipart);
+    // Early reject when this part's Content-Length would overflow. The
+    // objectmultiparts trigger adds this part's size to quotausages when the
+    // part row is completed, while the object upload is still in progress.
+    // The part is tagged so the trigger only fires for strict quota buckets.
+    if (obj.triggers?.includes('quota')) {
+        await quota_usage_cache.check_quota_usage(req.bucket, { bytes: multipart.size, objects: 0 });
+        multipart.triggers = ['quota'];
+    }
+    // Defer the multipart insert so it can be folded into a single batched transaction with
+    // the part mappings at complete_multipart (see _upload_chunks / _complete_multipart_deferred).
+    // The md-only / target-namespace path has no NB chunk mappings, so there is nothing to batch.
+    const defer_put_mapping = Boolean(
+        req.rpc_params.defer_put_mapping &&
+        !obj.target_data_info?.upload_id
+    );
+
+    if (!defer_put_mapping) {
+        await MDStore.instance().insert_multipart(multipart);
+    }
     return {
         multipart_id: multipart._id,
         bucket_id: req.bucket._id,
@@ -730,7 +827,8 @@ async function create_multipart(req) {
         chunk_split_config: req.bucket.tiering.chunk_split_config,
         chunk_coder_config: tier.chunk_config.chunk_coder_config,
         encryption: obj.encryption,
-        bucket_master_key_id: (req.bucket.master_key_id.disabled === false && req.bucket.master_key_id._id) || undefined
+        bucket_master_key_id: (req.bucket.master_key_id.disabled === false && req.bucket.master_key_id._id) || undefined,
+        deferred_multipart_md: defer_put_mapping ? multipart : undefined,
     };
 }
 
@@ -743,12 +841,31 @@ async function create_multipart(req) {
 async function complete_multipart(req) {
     throw_if_maintenance(req);
     const multipart_id = MDStore.instance().make_md_id(req.rpc_params.multipart_id);
+    const deferred_multipart_md = req.rpc_params.deferred_multipart_md;
+    const is_deferred = Boolean(deferred_multipart_md);
     const set_updates = {};
 
-    const obj = await find_object_upload(req);
-    const multipart = await MDStore.instance().find_multipart_by_id(multipart_id);
+    // Cached lookup — see create_multipart; the object row is immutable for the upload's lifetime.
+    const obj = await find_cached_object_upload(req);
+    // Deferred path: the multipart row was never inserted at create_multipart; the client carries
+    // it back here (deferred_multipart_md) together with the accumulated part mappings, so we can
+    // insert the multipart row + chunks/parts/blocks in a single batched transaction.
+    const multipart = is_deferred ?
+        deferred_multipart_md :
+        await MDStore.instance().find_multipart_by_id(multipart_id);
 
-    if (!_.isEqual(multipart.obj, obj._id)) throw new RpcError('NO_SUCH_MULTIPART', 'Object id mismatch');
+    if (is_deferred) {
+        // RPC carries round-tripped metadata; reject mismatched tenant/bucket/upload (same intent as create_multipart lookup).
+        if (String(multipart._id) !== String(req.rpc_params.multipart_id) ||
+            String(req.system._id) !== String(multipart.system) ||
+            String(req.bucket._id) !== String(multipart.bucket) ||
+            String(obj._id) !== String(multipart.obj)) {
+            throw new RpcError('NO_SUCH_MULTIPART',
+                `deferred multipart metadata mismatch: bucket ${req.rpc_params.bucket} key ${req.rpc_params.key} num ${req.rpc_params.num}`);
+        }
+    } else if (!_.isEqual(multipart.obj, obj._id)) {
+        throw new RpcError('NO_SUCH_MULTIPART', 'Object id mismatch');
+    }
     if (req.rpc_params.num !== multipart.num) throw new RpcError('NO_SUCH_MULTIPART', 'Multipart number mismatch');
     if (req.rpc_params.size !== multipart.size) {
         if (multipart.size >= 0) {
@@ -781,6 +898,7 @@ async function complete_multipart(req) {
         }
         set_updates.sha256_b64 = req.rpc_params.sha256_b64;
     }
+    checksum_utils.assign_part_checksum(set_updates, req.rpc_params.checksum_params);
     set_updates.num_parts = req.rpc_params.num_parts;
     set_updates.create_time = new Date();
     // STANDARD MPU keeps digest-derived etags (md5_b64) 
@@ -789,12 +907,43 @@ async function complete_multipart(req) {
     if (obj.target_data_info?.upload_id && req.rpc_params.etag) {
         set_updates.etag = req.rpc_params.etag;
     }
+    if (is_strict_quota(req.bucket)) {
+        const part_size = multipart.size >= 0 ? multipart.size : set_updates.size;
+        await quota_usage_cache.check_quota_usage(req.bucket, { bytes: part_size, objects: 0 });
+    }
+    if (is_deferred) {
+        // Persist the multipart row + accumulated part mappings in one batched transaction.
+        // Parts keep uncommitted: true (set client-side) so complete_object_upload still resequences them.
+        Object.assign(multipart, set_updates);
+        const deferred_chunks = req.rpc_params.deferred_chunks || [];
+        const put_map = new map_server.PutMapping({
+            chunks: deferred_chunks.map(c => new ChunkAPI(c, system_store)),
+        });
+        put_map.add_chunks();
 
-    await MDStore.instance().update_multipart_by_id(multipart_id, set_updates);
+        const mapped_size = put_map.new_parts.reduce((max, p) => Math.max(max, p.end), 0);
+        const mapped_num_parts = put_map.new_parts.length;
+        if ((req.rpc_params.size >= 0 && req.rpc_params.size !== mapped_size) ||
+            (req.rpc_params.num_parts >= 0 && req.rpc_params.num_parts !== mapped_num_parts)) {
+            throw new RpcError('BAD_SIZE',
+                `deferred multipart mapping mismatch: size=${req.rpc_params.size}/${mapped_size}` +
+                ` num_parts=${req.rpc_params.num_parts}/${mapped_num_parts}`);
+        }
+
+        await MDStore.instance().insert_mappings_in_transaction({
+            multipart_md: multipart,
+            chunks: put_map.new_chunks,
+            parts: put_map.new_parts,
+            blocks: put_map.new_blocks,
+        });
+    } else {
+        await MDStore.instance().update_multipart_by_id(multipart_id, set_updates);
+    }
 
     return {
         etag: get_etag(multipart, set_updates),
         create_time: set_updates.create_time.getTime(),
+        checksum_params: checksum_utils.checksum_reply_fields(set_updates, multipart),
         encryption: obj.encryption
     };
 }
@@ -858,11 +1007,18 @@ async function get_mapping(req) {
  */
 async function put_mapping(req) {
     throw_if_maintenance(req);
-    const { chunks, move_to_tier, deferred_object_md } = req.rpc_params;
+    const { chunks, move_to_tier, deferred_object_md, deferred_multipart_md } = req.rpc_params;
+    if (deferred_object_md && String(deferred_object_md.system) !== String(req.system._id)) {
+        throw new RpcError('NO_SUCH_UPLOAD', 'deferred_object_md system mismatch');
+    }
+    if (deferred_multipart_md && String(deferred_multipart_md.system) !== String(req.system._id)) {
+        throw new RpcError('NO_SUCH_MULTIPART', 'deferred_multipart_md system mismatch');
+    }
     const put_map = new map_server.PutMapping({
         chunks: chunks.map(chunk_info => new ChunkAPI(chunk_info, system_store)),
         move_to_tier: move_to_tier && system_store.data.get_by_id(move_to_tier),
         deferred_object_md,
+        deferred_multipart_md,
     });
     await put_map.run();
 }
@@ -2057,6 +2213,7 @@ function get_object_info(md, options = {}) {
             reads: 0,
             last_read: 0,
         },
+        ...checksum_utils.checksum_reply_fields(md),
         tagging: md.tagging,
         encryption: md.encryption,
         tag_count: (md.tagging && md.tagging.length) || 0,
@@ -2341,6 +2498,10 @@ async function _put_object_handle_latest_with_retries({ req, put_obj, set_update
         error_logger: err => dbg.log0('got duplicate key error in _put_object_handle_latest. retrying...',
             'bucket=', req.bucket.name, 'key=', put_obj.key, 'err=', err)
     });
+    // The upload has ended (upload_started is unset on completion) - drop any stale
+    // cached entry so that a racing create_multipart (served from object_md_cache)
+    // won't see upload_started still set and insert an orphan multipart row.
+    object_md_cache.invalidate_key(String(put_obj._id));
 }
 
 async function _put_object_handle_latest({ req, put_obj, set_updates, unset_updates, deferred_mappings }) {
@@ -2544,6 +2705,8 @@ async function _delete_object_version(req) {
 
 async function _delete_object_only_key(req) {
     const bucket_versioning = req.bucket.versioning;
+    // Same gate as create_object_upload: mode strict, including while enforcement is paused.
+    const quota_triggers = is_strict_quota(req.bucket) ? ['quota'] : undefined;
 
     if (bucket_versioning === 'DISABLED') {
         const obj = await MDStore.instance().find_object_latest(req.bucket._id, req.rpc_params.key);
@@ -2562,7 +2725,7 @@ async function _delete_object_only_key(req) {
         if (obj) {
             // 3, 5
             const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest(
-                obj, /* version_enabled: */ true);
+                obj, /* version_enabled: */ true, quota_triggers);
             return { obj, reply: _get_delete_obj_reply(null, delete_marker) };
         } else {
             // 5
@@ -2570,8 +2733,8 @@ async function _delete_object_only_key(req) {
                 bucket: req.bucket._id,
                 system: req.system._id,
                 key: req.rpc_params.key,
-                version_enabled: true
-            });
+                version_enabled: true,
+            }, quota_triggers);
             return { reply: _get_delete_obj_reply(null, delete_marker) };
         }
     }
@@ -2584,7 +2747,8 @@ async function _delete_object_only_key(req) {
                 if (latest_obj) {
                     // 3, 5
                     http_utils.check_md_conditions(req.rpc_params.md_conditions, latest_obj);
-                    const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest_with_delete(obj, latest_obj);
+                    const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest_with_delete(
+                        obj, latest_obj, quota_triggers);
                     return { obj, reply: _get_delete_obj_reply(obj, delete_marker) };
                 } else {
                     // TODO: Should not happen since it means that we do not have latest
@@ -2593,7 +2757,8 @@ async function _delete_object_only_key(req) {
             } else {
                 // 2, 3, 5
                 http_utils.check_md_conditions(req.rpc_params.md_conditions, obj);
-                const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest_with_delete(obj);
+                const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest_with_delete(
+                    obj, undefined, quota_triggers);
                 return { obj, reply: _get_delete_obj_reply(obj, delete_marker) };
             }
         } else {
@@ -2601,7 +2766,8 @@ async function _delete_object_only_key(req) {
             http_utils.check_md_conditions(req.rpc_params.md_conditions, latest_obj);
             if (latest_obj) {
                 // 3, 5
-                const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest(latest_obj);
+                const delete_marker = await MDStore.instance().insert_object_delete_marker_move_latest(
+                    latest_obj, undefined, quota_triggers);
                 return { reply: _get_delete_obj_reply(null, delete_marker) };
             } else {
                 // 5
@@ -2609,7 +2775,7 @@ async function _delete_object_only_key(req) {
                     bucket: req.bucket._id,
                     system: req.system._id,
                     key: req.rpc_params.key,
-                });
+                }, quota_triggers);
                 return { reply: _get_delete_obj_reply(null, delete_marker) };
             }
         }
@@ -2673,8 +2839,6 @@ async function _complete_object_multiparts(obj, multipart_req) {
             throw new RpcError('INVALID_PART',
                 `multipart num=${num} etag=${etag} not found in group ${util.inspect(group)}`);
         }
-        // the final etag calculation requires us to hash the binary md5
-        // but it it was not calculated, we fallback to use the string value with get_etag().
         if (mp.md5_b64) {
             md5.update(Buffer.from(mp.md5_b64, 'base64'));
         } else {
@@ -2689,6 +2853,8 @@ async function _complete_object_multiparts(obj, multipart_req) {
     }
 
     const multipart_etag = md5.digest('hex') + '-' + (next_part_num - 1);
+    const composite_checksum = checksum_utils.composite_checksum_from_parts(used_multiparts);
+    checksum_utils.assign_multipart_composite(null, obj.checksum_algorithm, composite_checksum);
     const unused_parts = _.difference(parts, used_parts);
     const unused_multiparts = _.difference(multiparts, used_multiparts);
     const chunks_to_dereference = unused_parts.map(part => part.chunk);
@@ -2697,18 +2863,24 @@ async function _complete_object_multiparts(obj, multipart_req) {
     dbg.log1('_complete_object_multiparts:', obj, 'size', context.pos,
         'num_parts', context.num_parts, 'multipart_etag', multipart_etag);
 
-    await Promise.all([
-        context.parts_updates.length && MDStore.instance().update_parts_in_bulk(context.parts_updates),
-        used_multiparts_ids.length && MDStore.instance().update_multiparts_by_ids(used_multiparts_ids, undefined, { uncommitted: 1 }),
-        unused_parts.length && MDStore.instance().delete_parts(unused_parts),
-        unused_multiparts.length && MDStore.instance().delete_multiparts(unused_multiparts),
-        chunks_to_dereference.length && map_deleter.delete_chunks_if_unreferenced(chunks_to_dereference),
-    ]);
+    // Fold the part/multipart updates + soft-deletes into a single transaction (one round trip).
+    await MDStore.instance().complete_multiparts_in_transaction({
+        parts_updates: context.parts_updates,
+        used_multipart_ids: used_multiparts_ids,
+        unused_parts,
+        unused_multiparts,
+    });
+    // Chunk dereferencing must run after the part deletions commit, since it reads which
+    // chunks are now unreferenced; keep it out of the batch rather than racing it.
+    if (chunks_to_dereference.length) {
+        await map_deleter.delete_chunks_if_unreferenced(chunks_to_dereference);
+    }
 
     return {
         size: context.pos,
         num_parts: context.num_parts,
         multipart_etag,
+        composite_checksum,
     };
 }
 
@@ -2765,6 +2937,30 @@ async function update_bulk_delete_results(objects, object_index_map, results, ob
             results[j] = reply;
         }
     }
+}
+
+/**
+ * Create Quota trigger in objectmds schema
+
+ */
+async function create_quota_trigger() {
+    await MDStore.instance().create_quota_trigger();
+}
+
+/**
+ * API to delete the all quota usage to rows from the quotausages schema,
+ * when the quota no longer strict or bucket deleted.
+ *
+ * @param {*} req - RPC request containing the scope_id.
+ */
+async function delete_quota_usage(req) {
+    const { scope_id } = req.rpc_params;
+    await MDStore.instance().delete_quota_usage(scope_id);
+}
+
+
+function is_strict_quota(bucket) {
+    return new Quota(bucket?.quota).is_strict();
 }
 
 
@@ -2827,6 +3023,8 @@ exports.find_objects_to_transition = find_objects_to_transition;
 exports.find_versioned_objects_to_transition = find_versioned_objects_to_transition;
 exports.update_transition_info = update_transition_info;
 exports.unset_transition_in_progress = unset_transition_in_progress;
+exports.delete_quota_usage = delete_quota_usage;
+exports.create_quota_trigger = create_quota_trigger;
 
 if (process.env.NODE_ENV === 'test') {
     exports.__testing = {

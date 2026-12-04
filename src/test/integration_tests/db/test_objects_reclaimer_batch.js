@@ -50,6 +50,27 @@ mocha.describe('objects reclaimer - batch', function() {
         config.RECLAIM_GRACE = saved_grace;
     });
 
+    // The tests that drive ObjectsReclaimer or map_deleter cannot use the
+    // private tables - those modules reach for MDStore.instance() - so they
+    // leave fixtures in the shared tables, under ids that belong to no real
+    // system, bucket or node.
+    //
+    // Those rows have to be removed here, because the background workers scan
+    // their tables globally with no system filter and would pick them up in a
+    // later suite of the same mocha run: agent_blocks_reclaimer takes every
+    // deleted-but-unreclaimed block and crashes resolving a node that never
+    // existed, and ObjectsReclaimer does the same with their bucket.
+    //
+    // system_id is minted per run and nothing outside this suite uses it, so
+    // deleting by it removes exactly what the suite created.
+    mocha.after(async function() {
+        const shared = MDStore.instance();
+        for (const table of [shared._blocks, shared._parts, shared._multiparts,
+            shared._chunks, shared._objects]) {
+            await table.deleteMany({ system: system_id });
+        }
+    });
+
     //////////////////////
     // fixture builders //
     //////////////////////

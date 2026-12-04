@@ -6,9 +6,19 @@ const dbg = require('../../util/debug_module')(__filename);
 const MDStore = require('../object_services/md_store').MDStore;
 const system_store = require('../system_services/system_store').get_instance();
 const system_utils = require('../utils/system_utils');
+const map_deleter = require('../object_services/map_deleter');
 const auth_server = require('../common_services/auth_server');
 const deep_archive_utils = require('../../util/deep_archive_utils');
 const P = require('../../util/promise');
+
+/**
+ * @typedef {{
+ *   obj: nb.ObjectMD,
+ *   is_remote_data: boolean,
+ *   should_delete_mappings: boolean,
+ *   is_md_only_multipart_upload: boolean,
+ * }} ReclaimCandidate
+ */
 
 class ObjectsReclaimer {
 
@@ -52,6 +62,13 @@ class ObjectsReclaimer {
      *   delete remote keys and mark reclaimed.
      *   Mapping cleanup must succeed before enqueue so we do not mark reclaimed
      *   while local copies may still remain.
+     *
+     * Only the objects whose local mappings have to go - should_delete_mappings -
+     * are released as a batch, because that is the only group whose work is a
+     * set of parts and chunks that can be addressed in one statement each. The
+     * rest keep the original per-object handling: their work is a remote call or
+     * a multipart cleanup, neither of which batches, and keeping them per-object
+     * also keeps their per-object error isolation.
      * @returns {Promise<{ had_work: boolean, had_errors: boolean }>}
      */
     async reclaim_deleted_objects() {
@@ -63,54 +80,68 @@ class ObjectsReclaimer {
 
         let had_errors = false;
         dbg.log0('object_reclaimer: starting batch work on objects: ', unreclaimed_objects.map(o => o.key).join(', '));
+        /** @type {object[]} */
         const reclaimed_objects_ids = [];
-        /** objects whose parts, multiparts and chunks all have to go @type {nb.ID[]} */
-        const full_mapping_obj_ids = [];
-        /** remote-archive objects with no local copy - only their multiparts go @type {nb.ID[]} */
-        const multiparts_only_obj_ids = [];
         /** @type {object[]} */
         const pending_archive_aborts = [];
         /** @type {{ [bucket_id: string]: object[] }} */
         const pending_archive_deletes_by_bucket = {};
+        const queues = { reclaimed_objects_ids, pending_archive_aborts, pending_archive_deletes_by_bucket };
 
-        // Sorting pass only - no database work. Each object is placed in the
-        // group that decides what happens to its mappings, and the groups are
-        // then handled a statement at a time instead of an object at a time.
+        /** released as one batch @type {ReclaimCandidate[]} */
+        const batch_candidates = [];
+        /** kept on the original per-object path @type {ReclaimCandidate[]} */
+        const per_object_candidates = [];
+
+        // Sorting pass only - no database work. Classification is per-object so
+        // one unreadable object cannot take the rest of the batch down with it,
+        // which is how it behaved before the batching.
         for (const obj of unreclaimed_objects) {
-            const bucket = system_store.data.get_by_id(obj.bucket);
-            const is_remote_data = deep_archive_utils.is_remote_archive_object(obj, bucket);
-            const has_local_copy = Boolean(obj.restore_status) || deep_archive_utils.is_transition_source_pending_purge(obj);
-            const should_delete_mappings = is_remote_data ? has_local_copy : true;
-            const is_md_only_multipart_upload = Boolean(obj.target_data_info?.upload_id);
-
-            if (should_delete_mappings) {
-                // a delete marker has no mappings at all, so there is nothing to collect
-                if (!obj.delete_marker) full_mapping_obj_ids.push(obj._id);
-            } else if (is_remote_data && is_md_only_multipart_upload) {
-                multiparts_only_obj_ids.push(obj._id);
-            }
-
-            if (is_remote_data) {
-                if (obj.upload_started && is_md_only_multipart_upload) {
-                    pending_archive_aborts.push(obj);
+            try {
+                const candidate = this._classify_for_reclaim(obj);
+                if (candidate.should_delete_mappings) {
+                    batch_candidates.push(candidate);
                 } else {
-                    (pending_archive_deletes_by_bucket[String(obj.bucket)] ??= []).push(obj);
+                    per_object_candidates.push(candidate);
                 }
-            } else {
-                reclaimed_objects_ids.push(obj._id);
+            } catch (err) {
+                dbg.error(`got error when trying to classify object ${obj.key} for reclaim :`, err);
+                had_errors = true;
             }
         }
 
-        // These statements are set-based, so a failure here is a database-level
-        // failure rather than something one bad object caused: give up on the
-        // whole batch and let the next cycle retry it. Every step is idempotent.
-        try {
-            await this._reclaim_mappings(full_mapping_obj_ids);
-            await MDStore.instance().delete_multiparts_of_objects(multiparts_only_obj_ids);
-        } catch (err) {
-            dbg.error('object_reclaimer: failed deleting mappings for batch, will retry:', err);
-            return { had_work: true, had_errors: true };
+        // The batch half. These statements are set-based, so a failure is a
+        // database-level failure rather than something one bad object caused:
+        // give up on this group and let the next cycle retry it. Every step is
+        // idempotent. Nothing in the group is queued for the archive delete or
+        // marked reclaimed unless its mappings are gone, or a remote key could
+        // be dropped while a local copy still exists.
+        if (batch_candidates.length) {
+            try {
+                await this._reclaim_mappings(batch_candidates
+                    // a delete marker has no mappings at all, so there is nothing to collect
+                    .filter(candidate => !candidate.obj.delete_marker)
+                    .map(candidate => candidate.obj._id));
+                for (const candidate of batch_candidates) this._queue_for_completion(candidate, queues);
+            } catch (err) {
+                dbg.error('object_reclaimer: failed releasing mappings for the batch, will retry:', err);
+                had_errors = true;
+            }
         }
+
+        // The per-object half, unchanged: a multipart cleanup and a remote call,
+        // neither of which has a set-based form worth batching.
+        await P.all(per_object_candidates.map(async candidate => {
+            try {
+                if (candidate.is_remote_data && candidate.is_md_only_multipart_upload) {
+                    await map_deleter.delete_object_multiparts(candidate.obj);
+                }
+                this._queue_for_completion(candidate, queues);
+            } catch (err) {
+                dbg.error(`got error when trying to delete object ${candidate.obj.key} mappings :`, err);
+                had_errors = true;
+            }
+        }));
 
         if (pending_archive_aborts.length) {
             const abort_result = await this._abort_archive_multiparts(pending_archive_aborts);
@@ -127,6 +158,54 @@ class ObjectsReclaimer {
         await MDStore.instance().update_objects_by_ids(reclaimed_objects_ids, { reclaimed: new Date() });
 
         return { had_work: true, had_errors };
+    }
+
+    /**
+     * Everything about an object that decides how it is reclaimed, read off the
+     * object and its bucket with no database work.
+     *
+     * should_delete_mappings is the split: true means the object owns local
+     * parts and chunks that have to be released, which is the work that batches.
+     *
+     * @param {nb.ObjectMD} obj
+     * @returns {ReclaimCandidate}
+     */
+    _classify_for_reclaim(obj) {
+        const bucket = system_store.data.get_by_id(obj.bucket);
+        const is_remote_data = deep_archive_utils.is_remote_archive_object(obj, bucket);
+        const has_local_copy = Boolean(obj.restore_status) || deep_archive_utils.is_transition_source_pending_purge(obj);
+        return {
+            obj,
+            is_remote_data,
+            should_delete_mappings: is_remote_data ? has_local_copy : true,
+            is_md_only_multipart_upload: Boolean(obj.target_data_info?.upload_id),
+        };
+    }
+
+    /**
+     * What happens to an object once its mappings are dealt with: a remote
+     * object still needs its archive keys removed before it can be marked
+     * reclaimed, a local one is done. Shared by both halves so the two paths
+     * cannot drift apart.
+     *
+     * @param {ReclaimCandidate} candidate
+     * @param {{
+     *   reclaimed_objects_ids: object[],
+     *   pending_archive_aborts: object[],
+     *   pending_archive_deletes_by_bucket: { [bucket_id: string]: object[] },
+     * }} queues
+     */
+    _queue_for_completion(candidate, queues) {
+        const { obj, is_remote_data, is_md_only_multipart_upload } = candidate;
+        if (!is_remote_data) {
+            queues.reclaimed_objects_ids.push(obj._id);
+            return;
+        }
+        if (obj.upload_started && is_md_only_multipart_upload) {
+            queues.pending_archive_aborts.push(obj);
+            return;
+        }
+        (queues.pending_archive_deletes_by_bucket[String(obj.bucket)] ??= []).push(obj);
     }
 
     /**

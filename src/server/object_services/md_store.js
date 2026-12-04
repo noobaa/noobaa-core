@@ -2044,8 +2044,10 @@ class MDStore {
     // OBJECT RECLAIMER - BATCH  //
     ///////////////////////////////
     //
-    // The reclaimer works on a whole batch of objects per statement rather than
-    // per object. The flow is:
+    // The reclaimer releases a whole batch of objects per statement rather than
+    // one object at a time. Only the objects that own local mappings take this
+    // path - see ObjectsReclaimer#reclaim_deleted_objects for the split. The
+    // flow is:
     //
     //   1. find_unreclaimed_objects      objects deleted longer than the grace
     //   2. find_parts_chunk_ids_of_objects   which chunks they point at - read
@@ -2107,16 +2109,6 @@ class MDStore {
             this._delete_rows_of_objects(this._parts, obj_ids),
             this._delete_rows_of_objects(this._multiparts, obj_ids),
         ]);
-    }
-
-    /**
-     * Step 3, multiparts only. Used for remote-archive objects that never had a
-     * local copy, where the parts (and their chunks) must stay untouched.
-     * @param {nb.ID[]} obj_ids
-     */
-    async delete_multiparts_of_objects(obj_ids) {
-        if (!obj_ids || !obj_ids.length) return;
-        await this._delete_rows_of_objects(this._multiparts, obj_ids);
     }
 
     /**

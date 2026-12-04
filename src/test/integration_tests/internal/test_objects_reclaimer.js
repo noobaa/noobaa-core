@@ -112,6 +112,42 @@ mocha.describe('ObjectsReclaimer', function() {
             const parts = await MDStore.instance().find_all_parts_of_object(after);
             assert.strictEqual(parts.length, 0, 'local source mappings should be deleted');
         });
+
+        mocha.it('keeps a remote object with no local copy off the batch path', async function() {
+            // The batch release is only for objects whose local mappings have to
+            // go. This one's data lives in the archive and its parts address it,
+            // so the batch must not touch them - only the leftover MD-only
+            // multiparts are cleaned, one object at a time, as before.
+            const obj = await upload_and_patch(BUCKET, {
+                storage_class: CONSTANTS.ARCHIVE.STORAGE_CLASS.DEEP_ARCHIVE,
+                // no restore_status and no pending transition source, so
+                // has_local_copy is false and should_delete_mappings is false
+                target_data_info: { upload_id: 'archive-upload-id' },
+                deleted: new Date(Date.now() - config.RECLAIM_GRACE - 1000),
+            });
+            const multipart_id = MDStore.instance().make_md_id();
+            await MDStore.instance().insert_multipart({
+                _id: multipart_id,
+                system: obj.system,
+                bucket: obj.bucket,
+                obj: obj._id,
+                num: 1,
+                size: 1,
+                create_time: new Date(),
+            });
+
+            const res = await reclaimer.reclaim_deleted_objects();
+            assert.ok(res.had_work, 'expected reclaim work');
+
+            const after = await MDStore.instance().find_object_by_id(obj._id);
+            const parts = await MDStore.instance().find_all_parts_of_object(after);
+            assert.ok(parts.length > 0,
+                'the parts of a remote object with no local copy must survive the batch');
+            const multipart = await MDStore.instance().find_multipart_by_id(multipart_id)
+                .catch(() => undefined);
+            assert.ok(!multipart || multipart.deleted,
+                'its MD-only multiparts are still cleaned, on the per-object path');
+        });
     });
 
     mocha.describe('delete_object_mappings_for_expired_restore_or_transition', function() {

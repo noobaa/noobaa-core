@@ -70,6 +70,13 @@ describe('schema validation NC NSFS bucket', () => {
             nsfs_schema_utils.validate_bucket_schema(bucket_data);
         });
 
+        it('nsfs_bucket with s3_policy principal account id', () => {
+            const bucket_data = get_bucket_data();
+            bucket_data.s3_policy = test_utils.generate_s3_policy(
+                '65a62e22ceae5e5f1a758aa8', bucket_name, ['s3:*']).policy;
+            nsfs_schema_utils.validate_bucket_schema(bucket_data);
+        });
+
         it('nsfs_bucket with encryption1', () => {
             const bucket_data = get_bucket_data();
             bucket_data.encryption = encryption1; // added
@@ -300,6 +307,15 @@ describe('schema validation NC NSFS bucket', () => {
             const reason = 'Test should have failed because of wrong type ' +
                 'creation_date with Date (instead of string)';
             const message = 'must be string';
+            assert_validation(bucket_data, reason, message);
+        });
+
+        it('bucket with s3_policy principal ARN', () => {
+            const bucket_data = get_bucket_data();
+            bucket_data.s3_policy = test_utils.generate_s3_policy(
+                'arn:aws:iam::65a62e22ceae5e5f1a758aa8:root', bucket_name, ['s3:*']).policy;
+            const reason = 'Test should have failed because s3_policy principal is an ARN';
+            const message = '/s3_policy/Statement/0/Principal';
             assert_validation(bucket_data, reason, message);
         });
 

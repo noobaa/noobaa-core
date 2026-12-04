@@ -352,6 +352,34 @@ module.exports = {
                 }
             }]
         },
+        // Stored principal: '*' or id.
+        bucket_policy_aws_principal_stored: {
+            oneOf: [{
+                enum: ['*'],
+                type: 'string',
+            }, {
+                objectid: true,
+            }],
+        },
+        bucket_policy_principal_stored: {
+            anyOf: [{
+                enum: ['*'],
+                type: 'string',
+            }, {
+                type: 'object',
+                required: ['AWS'],
+                properties: {
+                    AWS: {
+                        anyOf: [{
+                            $ref: '#/definitions/bucket_policy_aws_principal_stored',
+                        }, {
+                            type: 'array',
+                            items: { $ref: '#/definitions/bucket_policy_aws_principal_stored' },
+                        }],
+                    },
+                },
+            }],
+        },
         string_or_string_array: {
             anyOf: [{
                     type: 'string'
@@ -434,6 +462,98 @@ module.exports = {
                             // since the allOf directive requires the object to validate against all schemas, the object will have to validate against
                             // the schema above. these schemas are only here to validate the mutually exclusive required fields
                             // they should be replaced once we support allOf for individual fields
+                            {
+                                oneOf: [{
+                                        type: 'object',
+                                        required: ["Principal"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ["NotPrincipal"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    }
+                                ],
+                            },
+                            {
+                                oneOf: [{
+                                        type: 'object',
+                                        required: ["Action"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ["NotAction"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    }
+                                ],
+                            },
+                            {
+                                oneOf: [{
+                                        type: 'object',
+                                        required: ["Resource"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ["NotResource"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                },
+            }
+        },
+        bucket_policy_stored: {
+            type: 'object',
+            required: ['Statement'],
+            properties: {
+                Version: { type: 'string' },
+                Statement: {
+                    type: 'array',
+                    items: {
+                        allOf: [{
+                                type: 'object',
+                                required: ['Effect'],
+                                properties: {
+                                    Sid: {
+                                        type: 'string'
+                                    },
+                                    Principal: {
+                                        $ref: '#/definitions/bucket_policy_principal_stored'
+                                    },
+                                    NotPrincipal: {
+                                        $ref: '#/definitions/bucket_policy_principal_stored'
+                                    },
+                                    Action: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    NotAction: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    Resource: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    NotResource: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    Effect: {
+                                        enum: ['Allow', 'Deny'],
+                                        type: 'string'
+                                    },
+                                    Condition: {
+                                        $ref: '#/definitions/policy_condition'
+                                    }
+                                }
+                            },
                             {
                                 oneOf: [{
                                         type: 'object',

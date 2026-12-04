@@ -138,13 +138,21 @@ mocha.describe('ObjectsReclaimer', function() {
 
             const res = await reclaimer.reclaim_deleted_objects();
             assert.ok(res.had_work, 'expected reclaim work');
+            assert.ok(!res.had_errors, 'reclaim should not error');
 
             const after = await MDStore.instance().find_object_by_id(obj._id);
             const parts = await MDStore.instance().find_all_parts_of_object(after);
             assert.ok(parts.length > 0,
                 'the parts of a remote object with no local copy must survive the batch');
+            // find_multipart_by_id throws NO_SUCH_MULTIPART once the row is
+            // soft-deleted, which is exactly the outcome asserted below. Only
+            // that error means "cleaned" - anything else is a real failure and
+            // must not be swallowed into a passing assertion.
             const multipart = await MDStore.instance().find_multipart_by_id(multipart_id)
-                .catch(() => undefined);
+                .catch(/** @param {any} err */ err => {
+                    if (err.rpc_code !== 'NO_SUCH_MULTIPART') throw err;
+                    return undefined;
+                });
             assert.ok(!multipart || multipart.deleted,
                 'its MD-only multiparts are still cleaned, on the per-object path');
         });

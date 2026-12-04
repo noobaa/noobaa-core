@@ -293,7 +293,7 @@ mocha.describe('objects reclaimer - batch', function() {
         });
 
         mocha.it('deletes the chunk and its blocks together', async function() {
-            const chunk = await make_queued_chunk();
+            const chunk = await make_queued_chunk(config.RECLAIM_GRACE + 60 * 1000);
 
             await md_store.delete_stamped_chunks_and_blocks([chunk._id]);
 
@@ -305,6 +305,60 @@ mocha.describe('objects reclaimer - batch', function() {
             assert.ok(blocks.every(b => b.deleted),
                 'the blocks go in the same transaction - a crash must never leave ' +
                 'live blocks under a deleted chunk');
+        });
+
+        /**
+         * The page of candidates is read from a replica, so the stamp the sweep
+         * saw is not necessarily the stamp on the row. Both tests below hand the
+         * delete a chunk it was told is ripe and that is not, which is exactly
+         * what a lagging replica produces.
+         */
+
+        mocha.it('refuses a chunk whose stamp was replaced by a newer one', async function() {
+            // handed back and re-queued since the page was read: it still has
+            // "a" stamp, but its own grace has barely started
+            const chunk = await make_queued_chunk(config.RECLAIM_GRACE + 60 * 1000);
+            await md_store.update_chunk_by_id(chunk._id, { pending_delete: new Date() });
+
+            const rows = await md_store.delete_stamped_chunks_and_blocks([chunk._id]);
+
+            assert.strictEqual(rows, 0, 'ripeness is decided by the statement, not by the caller');
+            const row = await read_chunk(chunk._id);
+            assert.ok(!row.deleted,
+                'an upload that checked this chunk after the re-stamp is still inside its grace');
+            const blocks = await md_store.find_blocks_of_chunks([chunk._id]);
+            assert.ok(blocks.every(b => !b.deleted), 'and its data must stay readable');
+        });
+
+        mocha.it('leaves the blocks alone when the chunk is no longer queued', async function() {
+            // handed back to service since the page was read. Addressing the
+            // blocks by the ids the caller passed would strip a live chunk of
+            // its data - worse than a leak, because nothing goes looking for it
+            const chunk = await make_queued_chunk(config.RECLAIM_GRACE + 60 * 1000);
+            await md_store.unstamp_chunks([chunk._id]);
+
+            const rows = await md_store.delete_stamped_chunks_and_blocks([chunk._id]);
+
+            assert.strictEqual(rows, 0);
+            const row = await read_chunk(chunk._id);
+            assert.ok(!row.deleted && !row.pending_delete, 'the chunk is back in service');
+            const blocks = await md_store.find_blocks_of_chunks([chunk._id]);
+            assert.ok(blocks.length && blocks.every(b => !b.deleted),
+                'blocks may only follow a chunk this same statement deleted');
+        });
+
+        mocha.it('deletes only the ripe chunks of a mixed batch', async function() {
+            const ripe = await make_queued_chunk(config.RECLAIM_GRACE + 60 * 1000);
+            const young = await make_queued_chunk(0);
+
+            const rows = await md_store.delete_stamped_chunks_and_blocks([ripe._id, young._id]);
+
+            assert.ok(rows > 0);
+            assert.ok((await read_chunk(ripe._id)).deleted);
+            assert.ok(!(await read_chunk(young._id)).deleted, 'the young one waits its turn');
+            const young_blocks = await md_store.find_blocks_of_chunks([young._id]);
+            assert.ok(young_blocks.every(b => !b.deleted),
+                'and keeps its blocks - one ripe sibling must not drag it along');
         });
 
         mocha.it('takes a chunk out of the queue when it has a part again', async function() {

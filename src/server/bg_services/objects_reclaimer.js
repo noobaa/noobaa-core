@@ -254,8 +254,15 @@ class ObjectsReclaimer {
             const referenced_ids = await MDStore.instance().find_parts_referenced_chunk_ids(pending_ids);
             await MDStore.instance().unstamp_chunks(referenced_ids);
 
-            // Of what is left, delete the ones whose grace has run out. The rest
+            // Of what is left, offer the ones whose grace has run out. The rest
             // stay queued and come back on a later cycle, still oldest first.
+            //
+            // This filter is an optimisation, not the safety check: the stamps
+            // come from the page read above, which may be stale. Whether a chunk
+            // is really ripe is re-decided inside the delete statement, so the
+            // worst a stale page can do here is cost a statement that writes
+            // nothing - which is why had_work comes from the row count and not
+            // from the size of this list.
             const referenced = new Set(referenced_ids.map(String));
             const ripe_before = Date.now() - config.RECLAIM_GRACE;
             const ripe_ids = pending
@@ -265,8 +272,8 @@ class ObjectsReclaimer {
             if (!ripe_ids.length) return { had_work: referenced_ids.length > 0, had_errors: false };
 
             dbg.log0('object_reclaimer: deleting chunks past the grace period', ripe_ids.length);
-            await MDStore.instance().delete_stamped_chunks_and_blocks(ripe_ids);
-            return { had_work: true, had_errors: false };
+            const deleted_rows = await MDStore.instance().delete_stamped_chunks_and_blocks(ripe_ids);
+            return { had_work: deleted_rows > 0 || referenced_ids.length > 0, had_errors: false };
         } catch (err) {
             dbg.error('object_reclaimer: chunk sweep failed, will retry:', err);
             return { had_work: true, had_errors: true };

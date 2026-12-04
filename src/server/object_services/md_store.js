@@ -2544,12 +2544,23 @@ class MDStore {
      * blocks hanging under a deleted chunk. The blocks are only marked here -
      * agent_blocks_reclaimer removes them from storage later.
      *
-     * The caller has already established that these chunks have no parts and are
-     * past the grace. Nothing can contradict that in between: the upload paths
-     * refuse to reference a stamped chunk (find_chunks_not_referenceable), and a
-     * chunk stamped after an upload's check cannot become ripe until long after
-     * that upload has committed. So there is no need to re-read the rows here,
-     * and no need to lock them.
+     * Ripeness is decided here, in the statement, not by the caller. The caller
+     * reads its page of candidates from a replica, which may be lagging, so the
+     * stamp it saw is not necessarily the stamp on the row: the chunk could have
+     * been handed back and re-stamped since, and would then still have "a" stamp
+     * while its own grace has barely started. Testing `pending_delete < cutoff`
+     * in the predicate makes ripeness a property of the row at the moment of the
+     * write, so a stale page can only cost a no-op.
+     *
+     * Same reason the blocks are not simply addressed by chunk_ids: any id the
+     * chunk statement skips must keep its blocks, or a live chunk is left with
+     * dead data under it - worse than a leak, because nothing goes looking for
+     * it. The subquery names exactly the rows the statement above just wrote,
+     * which inside this transaction are the chunks carrying this call's `now`.
+     *
+     * Both statements go in one transaction so a crash can never leave live
+     * blocks hanging under a deleted chunk. The blocks are only marked here -
+     * agent_blocks_reclaimer removes them from storage later.
      *
      * On deadlocks: this is the only transaction in the system that writes both
      * datachunks and datablocks, and only the single reclaimer worker runs it,
@@ -2563,21 +2574,37 @@ class MDStore {
      */
     async delete_stamped_chunks_and_blocks(chunk_ids, now = new Date()) {
         if (!chunk_ids || !chunk_ids.length) return 0;
+        const deleted_iso = now.toISOString();
         const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
         bulk.update_many(this._chunks, {
             _id: { $in: chunk_ids },
             deleted: null,
-            pending_delete: { $exists: true },
+            // $exists and $lt have to be separate terms, and the bound an ISO
+            // string rather than a Date - same translator quirk as
+            // find_unreclaimed_objects, see the comment there.
+            $and: [
+                { pending_delete: { $exists: true } },
+                { pending_delete: { $lt: new Date(now.getTime() - config.RECLAIM_GRACE).toISOString() } },
+            ],
         }, {
             $set: { deleted: now },
             $unset: { dedup_key: true, pending_delete: true },
         });
-        bulk.update_many(this._blocks, {
-            chunk: { $in: chunk_ids, $exists: true },
-            deleted: null,
-        }, {
-            $set: { deleted: now },
-        });
+
+        // Hand-written because the selector language has no way to say "whose
+        // chunk this statement just deleted". `data ? 'chunk'` is spelled out so
+        // the predicate still matches the partial index on datablocks.chunk.
+        const ids_sql = chunk_ids.map(chunk_id => escapeLiteral(String(chunk_id))).join(', ');
+        bulk.add_query(
+            `UPDATE ${this._blocks.name}` +
+            ` SET data = data || ${escapeLiteral(JSON.stringify({ deleted: deleted_iso }))}::jsonb` +
+            ` WHERE data ? 'chunk' AND data->>'chunk' IN (${ids_sql})` +
+            ` AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)` +
+            ` AND data->>'chunk' IN (` +
+            `SELECT _id FROM ${this._chunks.name}` +
+            ` WHERE _id IN (${ids_sql}) AND data->>'deleted' = ${escapeLiteral(deleted_iso)})`
+        );
+
         const res = await bulk.execute();
         if (!res.ok) throw res.err || new Error('delete_stamped_chunks_and_blocks: bulk operation failed');
         return res.nModified;

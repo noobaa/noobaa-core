@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 2300]*/
+/*eslint max-lines: ["error", 2400]*/
 /*eslint no-use-before-define: ["error", { "classes": false }]*/
 'use strict';
 
@@ -674,6 +674,26 @@ class MultiTableBulkOp extends BulkOp {
      */
     update_many(table, selector, update) {
         this.add_query(build_update_one_sql(table.name, table.schema, selector, update));
+        return this;
+    }
+
+    /**
+     * Enqueues a single-row UPDATE for any table in the transaction.
+     * Delegates to BulkOp.findAndUpdateOne() by temporarily pointing
+     * this.name and this.schema at the given table, then restoring them.
+     *
+     * @param {PostgresTable} table   - The table to update (must have .name and .schema).
+     * @param {object}        find    - MongoDB-style filter selecting the row.
+     * @param {object}        update  - MongoDB-style update operators ($set / $unset / $inc …).
+     */
+    update_one(table, find, update) {
+        const prev_name = this.name;
+        const prev_schema = this.schema;
+        this.name = table.name;
+        this.schema = table.schema;
+        super.findAndUpdateOne(find, update);
+        this.name = prev_name;
+        this.schema = prev_schema;
         return this;
     }
 }

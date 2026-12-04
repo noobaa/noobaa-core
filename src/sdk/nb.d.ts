@@ -865,6 +865,7 @@ interface MultiTableBulkOp {
     length: number;
     transaction_lock?: string;
     insert_many(entries: { table: DBCollection, docs: object[] }[]): this;
+    update_one(table: DBCollection, find: object, update: object): this;
     insert(table: DBCollection, doc: object): this;
     findAndUpdateOne(table: DBCollection, find: object, update: object): this;
     findAndRemoveOne(table: DBCollection, find: object): this;

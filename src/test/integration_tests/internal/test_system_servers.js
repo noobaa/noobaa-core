@@ -9,7 +9,6 @@ coretest.setup();
 const _ = require('lodash');
 const mocha = require('mocha');
 const assert = require('assert');
-const S3Auth = require('aws-sdk/lib/signers/s3');
 
 const P = require('../../../util/promise');
 const config = require('../../../../config');
@@ -250,28 +249,13 @@ mocha.describe('system_servers', function() {
 
     mocha.it('auth works', async function() {
         this.timeout(90000); // eslint-disable-line no-invalid-this
-        try {
-            await rpc_client.auth.read_auth();
-            rpc_client.options.auth_token = make_auth_token({
-                system: SYSTEM,
-                email: EMAIL,
-                role: 'admin',
-            });
-            const res = await rpc_client.system.read_system();
-            await rpc_client.auth.create_access_key_auth({
-                access_key: res.owner.access_keys[0].access_key.unwrap(),
-                string_to_sign: '',
-                signature: new S3Auth().sign(res.owner.access_keys[0].secret_key.unwrap(), '')
-            });
-            await rpc_client.auth.create_access_key_auth({
-                access_key: res.owner.access_keys[0].access_key.unwrap(),
-                string_to_sign: 'blabla',
-                signature: 'blibli'
-            });
-            assert.ifError('should fail with UNAUTHORIZED');
-        } catch (err) {
-            assert.strictEqual(err.rpc_code, 'UNAUTHORIZED');
-        }
+        await rpc_client.auth.read_auth();
+        rpc_client.options.auth_token = make_auth_token({
+            system: SYSTEM,
+            email: EMAIL,
+            role: 'admin',
+        });
+        await rpc_client.system.read_system();
     });
 
 

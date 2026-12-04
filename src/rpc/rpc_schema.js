@@ -143,12 +143,6 @@ class RpcSchema {
         const client_proto = {
             RPC_BUFFERS,
 
-            async create_access_key_auth(params) {
-                const res = await this.auth.create_access_key_auth(params);
-                this.options.auth_token = res.token;
-                return res;
-            },
-
             async create_k8s_auth(params) {
                 const res = await this.auth.create_k8s_auth(params);
                 this.options.auth_token = res.token;

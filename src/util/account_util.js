@@ -24,6 +24,15 @@ const demo_access_keys = Object.freeze({
  *
  * CREATE_ACCOUNT
  *
+ * req.rpc_params.new_system_parameters is INTERNAL ONLY and must never be added to the public
+ * account_api schema. It is set only by system_server._create_owner_account when it calls this
+ * function directly (without the RPC layer) to create the owner of a new system.
+ * In that flow the system was already written to the DB but the account does not exist yet,
+ * so the pre generated account id, system id and default resource are passed in here.
+ * Exposing it over RPC would let any caller choose the ids and skip the permission checks.
+ *
+ * @param {object} req
+ * @returns {Promise<{token: string, access_keys: object[], id: string, create_date: number|undefined}>}
  */
 async function create_account(req) {
 
@@ -649,9 +658,6 @@ function _check_if_user_does_not_have_user_policy_before_deletion(action, accoun
 
 function validate_create_account_permissions(req) {
     const account = req.account;
-    //For new system creation, nothing to be checked
-    if (req.rpc_params.new_system_parameters) return;
-
     //Only allow support, admin/operator roles and UI login enabled accounts to create new accounts
     if (!account.is_support &&
         !account.has_login &&
@@ -662,6 +668,11 @@ function validate_create_account_permissions(req) {
     }
 }
 
+/**
+ * Validates the params of a new account.
+ * Also called directly by create_system for the owner account of a new system, see create_account.
+ * @param {object} req
+ */
 function validate_create_account_params(req) {
     // find none-internal pools
     const has_non_internal_resources = (req.system && req.system.pools_by_name) ?
@@ -783,11 +794,14 @@ function get_sorted_list_tags_for_user(user_tagging) {
     }));
 }
 
+/**
+ * Returns the id of the system of the requesting account, used for activity events.
+ * Only used by the account update and credentials flows, which always run in an existing system.
+ * @param {object} req
+ * @returns {object|undefined}
+ */
 function get_system_id_for_events(req) {
-    const sys_id = req.rpc_params.new_system_parameters ?
-        system_store.parse_system_store_id(req.rpc_params.new_system_parameters.new_system_id) :
-        req.system && req.system._id;
-    return sys_id;
+    return req.system && req.system._id;
 }
 
 exports.delete_account = delete_account;

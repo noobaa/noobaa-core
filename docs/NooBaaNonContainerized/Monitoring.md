@@ -430,6 +430,16 @@ The following is an example of the JSON output containing system metrics -
             "noobaa_nsfs_iam_op_list_users_count": 2,
             "noobaa_nsfs_iam_op_list_users_error_count": 0
         },
+        "iam_account_stats_counters": {
+            "alice": {
+                "noobaa_nsfs_iam_op_list_users_count": 2,
+                "noobaa_nsfs_iam_op_list_users_error_count": 0
+            },
+            "alice.bob": {
+                "noobaa_nsfs_iam_op_list_users_count": 1,
+                "noobaa_nsfs_iam_op_list_users_error_count": 1
+            }
+        },
         "fs_worker_stats_counters": {
             "noobaa_nsfs_fs_worker_readfile_min_time_milisec": 45,
             "noobaa_nsfs_fs_worker_readfile_max_time_milisec": 330,
@@ -513,6 +523,16 @@ The following is an example of the JSON output containing system metrics -
         "noobaa_nsfs_iam_op_list_users_avg_time_milisec": 0,
         "noobaa_nsfs_iam_op_list_users_count": 2,
         "noobaa_nsfs_iam_op_list_users_error_count": 0
+    },
+    "iam_account_stats_counters": {
+        "alice": {
+            "noobaa_nsfs_iam_op_list_users_count": 2,
+            "noobaa_nsfs_iam_op_list_users_error_count": 0
+        },
+        "alice.bob": {
+            "noobaa_nsfs_iam_op_list_users_count": 1,
+            "noobaa_nsfs_iam_op_list_users_error_count": 1
+        }
     },
     "fs_worker_stats_counters": {
         "noobaa_nsfs_fs_worker_readfile_min_time_milisec": 45,

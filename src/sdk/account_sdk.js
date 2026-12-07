@@ -90,72 +90,60 @@ class AccountSDK {
         return this.accountspace;
     }
 
+    /**
+     * Run an IAM operation and record its timing and per-caller counters.
+     * config_fs is set for non-containerized NSFS, where per-caller counters are recorded.
+     * @param {string} op_name
+     * @param {() => Promise<any>} op_func
+     */
+    _call_iam_op(op_name, op_func) {
+        if (!this.stats) return op_func();
+        const config_fs = this.nsfs_config_root && this.accountspace && this.accountspace.config_fs;
+        return this.stats.call_op_and_update_stats({
+            service: 'iam',
+            op_name,
+            op_func,
+            account: this.requesting_account,
+            config_fs,
+        });
+    }
+
     ////////////
     // USER   //
     ////////////
 
     async create_user(params) {
-        const op_func = () => {
+        return this._call_iam_op('create_user', () => {
             const accountspace = this._get_accountspace();
             return accountspace.create_user(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'create_user',
-            op_func,
         });
     }
 
     async get_user(params) {
-        const op_func = () => {
+        return this._call_iam_op('get_user', () => {
             const accountspace = this._get_accountspace();
             return accountspace.get_user(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'get_user',
-            op_func,
         });
     }
 
     async update_user(params) {
-        const op_func = () => {
+        return this._call_iam_op('update_user', () => {
             const accountspace = this._get_accountspace();
             return accountspace.update_user(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'update_user',
-            op_func,
         });
     }
 
     async delete_user(params) {
-        const op_func = () => {
+        return this._call_iam_op('delete_user', () => {
             const accountspace = this._get_accountspace();
             return accountspace.delete_user(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'delete_user',
-            op_func,
         });
     }
 
     async list_users(params) {
-        const op_func = () => {
+        return this._call_iam_op('list_users', () => {
             const accountspace = this._get_accountspace();
             return accountspace.list_users(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'list_users',
-            op_func,
         });
     }
 
@@ -183,67 +171,37 @@ class AccountSDK {
     ////////////////
 
     async create_access_key(params) {
-        const op_func = () => {
+        return this._call_iam_op('create_access_key', () => {
             const accountspace = this._get_accountspace();
             return accountspace.create_access_key(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'create_access_key',
-            op_func,
         });
     }
 
     async get_access_key_last_used(params) {
-        const op_func = () => {
+        return this._call_iam_op('get_access_key_last_used', () => {
             const accountspace = this._get_accountspace();
             return accountspace.get_access_key_last_used(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'get_access_key_last_used',
-            op_func,
         });
     }
 
     async update_access_key(params) {
-        const op_func = () => {
+        return this._call_iam_op('update_access_key', () => {
             const accountspace = this._get_accountspace();
             return accountspace.update_access_key(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'update_access_key',
-            op_func,
         });
     }
 
     async delete_access_key(params) {
-        const op_func = () => {
+        return this._call_iam_op('delete_access_key', () => {
             const accountspace = this._get_accountspace();
             return accountspace.delete_access_key(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'delete_access_key',
-            op_func,
         });
     }
 
     async list_access_keys(params) {
-        const op_func = () => {
+        return this._call_iam_op('list_access_keys', () => {
             const accountspace = this._get_accountspace();
             return accountspace.list_access_keys(params, this);
-        };
-        if (!this.stats) return op_func();
-        return this.stats.call_op_and_update_stats({
-            service: 'iam',
-            op_name: 'list_access_keys',
-            op_func,
         });
     }
 

@@ -1,7 +1,7 @@
 /* Copyright (C) 2026 NooBaa */
 'use strict';
 
-const { update_nsfs_stats, op_names } = require('../../../util/stats_collector_utils');
+const { update_nsfs_stats, add_iam_account_stats, format_iam_account_stats_counters, op_names } = require('../../../util/stats_collector_utils');
 
 /** @param {Record<string, unknown>} entry */
 function expect_finite_timing(entry) {
@@ -188,5 +188,64 @@ describe('stats_collector_utils.update_nsfs_stats', () => {
         expect(stats[op_name].count).toBe(2);
         expect(stats[op_name].error_count).toBe(1);
         expect_finite_timing(stats[op_name]);
+    });
+});
+
+describe('stats_collector_utils.add_iam_account_stats', () => {
+
+    it('keeps an error-only batch', () => {
+        const stats = {};
+        add_iam_account_stats(stats, {
+            alice: { iam_op_create_user_count: 2, iam_op_create_user_error_count: 2 },
+        });
+        expect(stats.alice).toEqual({ iam_op_create_user_count: 2, iam_op_create_user_error_count: 2 });
+    });
+
+    it('sums a later batch onto the same account and leaves other accounts', () => {
+        const stats = {};
+        add_iam_account_stats(stats, {
+            alice: { iam_op_create_user_count: 2, iam_op_create_user_error_count: 2 },
+        });
+        add_iam_account_stats(stats, {
+            alice: { iam_op_create_user_count: 1, iam_op_get_user_count: 5 },
+            bob: { iam_op_delete_user_count: 4, iam_op_delete_user_error_count: 1 },
+        });
+        expect(stats.alice).toEqual({
+            iam_op_create_user_count: 3,
+            iam_op_create_user_error_count: 2,
+            iam_op_get_user_count: 5,
+        });
+        expect(stats.bob).toEqual({ iam_op_delete_user_count: 4, iam_op_delete_user_error_count: 1 });
+    });
+
+    it('ignores empty names and zero deltas', () => {
+        const stats = {};
+        add_iam_account_stats(stats, {
+            '': { iam_op_create_user_count: 1 },
+            alice: { iam_op_create_user_count: 0, iam_op_create_user_error_count: 0 },
+        });
+        expect(stats).toEqual({});
+    });
+});
+
+describe('stats_collector_utils.format_iam_account_stats_counters', () => {
+
+    it('prefixes every per-account counter for the metrics document', () => {
+        const counters = format_iam_account_stats_counters({
+            alice: {
+                iam_op_create_user_count: 7,
+                iam_op_create_user_error_count: 1,
+                iam_op_get_user_count: 10,
+                iam_op_get_user_error_count: 0,
+            },
+        });
+        expect(counters).toEqual({
+            alice: {
+                noobaa_nsfs_iam_op_create_user_count: 7,
+                noobaa_nsfs_iam_op_create_user_error_count: 1,
+                noobaa_nsfs_iam_op_get_user_count: 10,
+                noobaa_nsfs_iam_op_get_user_error_count: 0,
+            },
+        });
     });
 });

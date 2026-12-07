@@ -40,9 +40,14 @@ const merge_func = require('../util/stats_collector_utils').merge_stats;
  * }} EndpointStats
  * 
  * @typedef {{
+ *      [stat_name: string]: number;
+ * }} IamAccountStats
+ *
+ * @typedef {{
  *      io_stats?: IoStats;
  *      op_stats?: { [op: string]: OpStats }
  *      iam_stats?: { [op: string]: OpStats }
+ *      iam_account_stats?: { [account_name: string]: IamAccountStats }
  *      fs_workers_stats?: { [op: string]: OpStats }
  * }} NsfsStats
  * 
@@ -231,6 +236,25 @@ class EndpointStatsCollector {
         }
     }
 
+    /**
+     * Count one IAM request handled for an account, per operation.
+     * Updates `iam_op_<op>_count` and `iam_op_<op>_error_count` (error is 1 when the IAM response is a failure).
+     * @param {{ account_name: string, op_name: string, error?: number }} params
+     */
+    update_iam_account_counters({ account_name, op_name, error = 0 }) {
+        if (!account_name || !op_name) return;
+        // op_name is "<http method>_<op>", for example post_create_user -> create_user
+        const iam_op_name = op_name.replace(/^(get|post)_/, '');
+        this.nsfs_stats_collector.update({
+            iam_account_stats: {
+                [account_name]: {
+                    [`iam_op_${iam_op_name}_count`]: 1,
+                    [`iam_op_${iam_op_name}_error_count`]: error ? 1 : 0,
+                }
+            }
+        });
+    }
+
     update_ops_counters({ time, stats_type, op_name, error = 0, trigger_send = true }) {
         // trigger_send is for ops that we want to collect metrics but avoid sending it (upload part for example).
         this.nsfs_stats_collector.update({
@@ -386,10 +410,12 @@ class EndpointStatsCollector {
      *      op_name: string;
      *      op_func: () => Promise<T>;
      *      on_success?: () => void;
+     *      account?: Object;
+     *      config_fs?: Object;
      * }} params
      * @returns {Promise<T>}
      */
-    async call_op_and_update_stats({ service, op_name, op_func, on_success = undefined }) {
+    async call_op_and_update_stats({ service, op_name, op_func, on_success = undefined, account, config_fs }) {
         const start_time = Date.now();
         let error = 0;
         try {
@@ -409,6 +435,26 @@ class EndpointStatsCollector {
                 op_name,
                 error,
             });
+            if (service === 'iam') {
+                await this._record_iam_account_counters({ account, config_fs, op_name, error });
+            }
+        }
+    }
+
+    /**
+     * Per-caller IAM counters for an operation AccountSDK just ran.
+     * Non-containerized calls pass config_fs. Recording never fails the operation.
+     * @param {{ account?: Object, config_fs?: Object, op_name: string, error: number }} params
+     */
+    async _record_iam_account_counters({ account, config_fs, op_name, error }) {
+        try {
+            if (!account || !config_fs || !op_name) return;
+            const iam_utils = require('../endpoint/iam/iam_utils');
+            const account_name = await iam_utils.account_name_for_iam_stats(account, config_fs);
+            if (!account_name) return;
+            this.update_iam_account_counters({ account_name, op_name, error });
+        } catch (err) {
+            dbg.error('call_op_and_update_stats: failed to record IAM account counters', err);
         }
     }
 }

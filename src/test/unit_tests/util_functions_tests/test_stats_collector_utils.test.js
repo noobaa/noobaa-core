@@ -1,7 +1,7 @@
 /* Copyright (C) 2026 NooBaa */
 'use strict';
 
-const { update_nsfs_stats, op_names } = require('../../../util/stats_collector_utils');
+const { update_nsfs_stats, add_iam_account_stats, format_iam_account_stats_counters, op_names } = require('../../../util/stats_collector_utils');
 
 /** @param {Record<string, unknown>} entry */
 function expect_finite_timing(entry) {
@@ -188,5 +188,53 @@ describe('stats_collector_utils.update_nsfs_stats', () => {
         expect(stats[op_name].count).toBe(2);
         expect(stats[op_name].error_count).toBe(1);
         expect_finite_timing(stats[op_name]);
+    });
+});
+
+describe('stats_collector_utils.add_iam_account_stats', () => {
+
+    it('keeps an error-only batch', () => {
+        const stats = {};
+        add_iam_account_stats(stats, {
+            alice: { request_count: 2, error_count: 2 },
+        });
+        expect(stats.alice).toEqual({ request_count: 2, error_count: 2 });
+    });
+
+    it('sums a later batch onto the same account and leaves other accounts', () => {
+        const stats = {};
+        add_iam_account_stats(stats, {
+            alice: { request_count: 2, error_count: 2 },
+        });
+        add_iam_account_stats(stats, {
+            alice: { request_count: 1, error_count: 0 },
+            bob: { request_count: 4, error_count: 1 },
+        });
+        expect(stats.alice).toEqual({ request_count: 3, error_count: 2 });
+        expect(stats.bob).toEqual({ request_count: 4, error_count: 1 });
+    });
+
+    it('ignores empty names and zero deltas', () => {
+        const stats = {};
+        add_iam_account_stats(stats, {
+            '': { request_count: 1, error_count: 1 },
+            alice: { request_count: 0, error_count: 0 },
+        });
+        expect(stats).toEqual({});
+    });
+});
+
+describe('stats_collector_utils.format_iam_account_stats_counters', () => {
+
+    it('renames the per-account counters for the metrics document', () => {
+        const counters = format_iam_account_stats_counters({
+            alice: { request_count: 3, error_count: 1 },
+        });
+        expect(counters).toEqual({
+            alice: {
+                noobaa_nsfs_request_count: 3,
+                noobaa_nsfs_error_count: 1,
+            },
+        });
     });
 });

@@ -22,6 +22,7 @@ const io_stats = {
 
 const op_stats = {};
 const iam_stats = {};
+const iam_account_stats = {};
 
 const fs_workers_stats = {};
 
@@ -136,6 +137,10 @@ function create_worker_message_handler(params) {
         if (msg.iam_stats) {
             _update_iam_ops_stats(msg.iam_stats);
             prom_reporting.set_iam_ops_stats(iam_stats);
+        }
+        if (msg.iam_account_stats) {
+            stats_collector_utils.add_iam_account_stats(iam_account_stats, msg.iam_account_stats);
+            prom_reporting.set_iam_account_stats(iam_account_stats);
         }
         if (msg.fs_workers_stats) {
             _update_fs_stats(msg.fs_workers_stats);

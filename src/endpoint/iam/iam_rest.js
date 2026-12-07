@@ -161,9 +161,50 @@ const IAM_OPS = js_utils.deep_freeze({
 async function iam_rest(req, res) {
     try {
         await handle_request(req, res);
+        await record_iam_account_stat(req, false);
     } catch (err) {
         handle_error(req, res, err);
+        // Do not count as request with invalid credentials.
+        if (err.code !== undefined) {
+            await record_iam_account_stat(req, true);
+        }
     }
+}
+
+/**
+ * Count one handled IAM request for the authenticated account.
+ * Requests that fail before the account is known are not counted.
+ * Recording never fails the IAM response.
+ * @param {Object} req
+ * @param {boolean} failed
+ */
+async function record_iam_account_stat(req, failed) {
+    try {
+        if (!req.object_sdk || !req.object_sdk.nsfs_config_root) return;
+        if (!req.op_name) return;
+        const account_sdk = req.account_sdk;
+        const account = account_sdk && account_sdk.requesting_account;
+        const stats = account_sdk && account_sdk.stats;
+        if (!account || !stats || typeof stats.update_iam_account_counters !== 'function') return;
+        const account_name = await unwrap_account_name(account.name);
+        if (!account_name) return;
+        stats.update_iam_account_counters({
+            account_name,
+            error: failed ? 1 : 0,
+        });
+    } catch (err) {
+        dbg.error('record_iam_account_stat: failed to record IAM account counters', err);
+    }
+}
+
+/**
+ * @param {string | { unwrap?: () => string }} name
+ * @returns {string}
+ */
+function unwrap_account_name(name) {
+    if (!name) return '';
+    if (typeof name.unwrap === 'function') return name.unwrap();
+    return String(name);
 }
 
 async function handle_request(req, res) {
@@ -317,4 +358,5 @@ function add_response_metadata_if_not_exists(reply, request_id) {
 }
 
 // EXPORTS
+iam_rest.record_iam_account_stat = record_iam_account_stat;
 module.exports = iam_rest;

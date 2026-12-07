@@ -3843,14 +3843,21 @@ class NamespaceFS {
         }
     }
 
-    // TODO: support GPFS
     async _create_delete_marker(fs_context, params, deleted_version_info, is_dir) {
         let retries = config.NSFS_RENAME_RETRIES;
         let upload_params;
         let delete_marker_version_id;
+        const is_gpfs = native_fs_utils._is_gpfs(fs_context);
+        // On GPFS open an unnamed tmpfile ('wt' / O_TMPFILE) anchored in the destination .versions/
+        // dir and publish it with linkfileat, instead of creating a named entry in the bucket wide
+        // <tmpdir>/uploads/ dir and renaming it across directories. The destination file name is not
+        // known yet (the version id is derived from the new inode), but the destination directory is -
+        // _get_version_path() without a version id returns a path whose dirname is that .versions/ dir.
+        const open_mode = is_gpfs ? 'wt' : 'w';
+        const open_path = is_gpfs ? this._get_version_path(params.key, undefined, is_dir) : undefined;
         for (; ;) {
             try {
-                upload_params = await this._start_upload(fs_context, undefined, undefined, params, 'w');
+                upload_params = await this._start_upload(fs_context, undefined, open_path, params, open_mode);
 
                 const stat = await upload_params.target_file.stat(fs_context);
                 if (this._is_versioning_enabled()) {
@@ -3864,9 +3871,14 @@ class NamespaceFS {
 
                 const fs_xattr = this._assign_versions_to_fs_xattr(stat, undefined, true);
                 if (fs_xattr) await upload_params.target_file.replacexattr(fs_context, fs_xattr);
-                // create .version in case we don't have it yet
-                await native_fs_utils._make_path_dirs(file_path, fs_context);
-                await nb_native().fs.rename(fs_context, upload_params.upload_path, file_path);
+                if (is_gpfs) {
+                    // .versions/ was already created by open_file() when opening the tmpfile
+                    await upload_params.target_file.linkfileat(fs_context, file_path);
+                } else {
+                    // create .version in case we don't have it yet
+                    await native_fs_utils._make_path_dirs(file_path, fs_context);
+                    await nb_native().fs.rename(fs_context, upload_params.upload_path, file_path);
+                }
                 return delete_marker_version_id;
             } catch (err) {
                 dbg.warn(`NamespaceFS: _create_delete_marker failed error: retries=${retries}`, err);

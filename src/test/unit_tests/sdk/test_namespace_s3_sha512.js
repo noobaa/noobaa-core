@@ -179,6 +179,46 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(res.checksum_params, undefined);
     });
 
+    mocha.it('checks a chunked SHA-512 declared only by x-amz-trailer', async function() {
+        const data = Buffer.from('put-body');
+        const parsed = checksum_utils.parse_checksum_params({
+            chunked_content: true,
+            headers: { 'x-amz-trailer': 'x-amz-checksum-sha512' },
+        });
+        parsed._chunked_decoder = {
+            get_trailers: () => ['x-amz-checksum-sha512:' + sha512_b64('wrong')],
+        };
+        for (const send of ['upload_object', 'upload_multipart']) {
+            let sent = false;
+            const ns = namespace_with({
+                async send() {
+                    sent = true;
+                    return { ETag: '"etag"' };
+                },
+                async uploadPart() {
+                    sent = true;
+                    return { ETag: '"etag"' };
+                },
+            });
+            const params = {
+                bucket: 'target',
+                key: 'obj',
+                size: data.length,
+                source_stream: buffer_utils.buffer_to_read_stream(data),
+                checksum_params: parsed,
+            };
+            if (send === 'upload_multipart') {
+                params.obj_id = 'upload-1';
+                params.num = 1;
+            }
+            await assert.rejects(
+                ns[send](params, {}),
+                err => err.rpc_code === 'BAD_DIGEST_CHECKSUM',
+            );
+            assert.strictEqual(sent, false);
+        }
+    });
+
     mocha.it('rejects a trailing SHA-512 before the target stores the object', async function() {
         const data = Buffer.from('put-body');
         let sent = false;

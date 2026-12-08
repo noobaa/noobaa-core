@@ -345,6 +345,17 @@ config.IO_STREAM_SEMAPHORE_SIZE_CAP = config.IO_STREAM_SPLIT_SIZE * 8;
 config.IO_STREAM_MINIMAL_SIZE_LOCK = 1 * 1024 * 1024;
 config.IO_OBJECT_RANGE_ALIGN = 32 * 1024 * 1024;
 config.IO_STREAM_SEMAPHORE_TIMEOUT = 120 * 1000;
+// NSFS_GET_DRAIN_TIMEOUT bounds how long one GET response chunk may wait for the client
+// socket to drain before the connection is torn down and the nsfs buffer-pool buffers it
+// holds are released. A stalled or zero-window reader otherwise pins two large (nsfs_l)
+// buffers for the life of its connection; enough such readers empty the per-fork pool and
+// healthy GETs then block on the buffer semaphore until IO_STREAM_SEMAPHORE_TIMEOUT and
+// fail with 503 SlowDown.
+// Milliseconds. 0 disables the timeout: the timer restarts for every
+// chunk, so a value of T also cuts off any legitimate client slower than one buffer per T
+// (with NSFS_BUF_SIZE_L at 8 MiB, 600000 means ~14 KB/s). Set it only after checking that
+// floor against the slowest clients you intend to serve.
+config.NSFS_GET_DRAIN_TIMEOUT = 1000 * 60 * 10; //10 minutes
 config.VIDEO_READ_STREAM_PRE_FETCH_LOAD_CAP = 5 * 1000;
 config.IO_SEMAPHORE_CAP = Math.max(
     config.BUFFERS_MEM_LIMIT, // upper limit

@@ -333,6 +333,40 @@ describe('schema validation NC NSFS config', () => {
             const message = 'must be number';
             assert_validation(config_data, reason, message);
         });
+
+        it('nsfs_config valid NSFS_GET_DRAIN_TIMEOUT', () => {
+            const config_data = {
+                NSFS_GET_DRAIN_TIMEOUT: 600000,
+            };
+            nsfs_schema_utils.validate_nsfs_config_schema(config_data);
+        });
+
+        it('nsfs_config check invalid NSFS_GET_DRAIN_TIMEOUT string', () => {
+            const config_data = {
+                NSFS_GET_DRAIN_TIMEOUT: 'invalid_timeout',
+            };
+            const reason = 'Test should have failed because of wrong type NSFS_GET_DRAIN_TIMEOUT with string';
+            const message = 'must be number';
+            assert_validation(config_data, reason, message);
+        });
+
+        it('nsfs_config check invalid NSFS_GET_DRAIN_TIMEOUT negative', () => {
+            const config_data = {
+                NSFS_GET_DRAIN_TIMEOUT: -1,
+            };
+            const reason = 'Test should have failed because NSFS_GET_DRAIN_TIMEOUT is negative';
+            const message = 'must be >= 0';
+            assert_validation(config_data, reason, message);
+        });
+
+        it('nsfs_config check invalid NSFS_GET_DRAIN_TIMEOUT above max', () => {
+            const config_data = {
+                NSFS_GET_DRAIN_TIMEOUT: 2147483648,
+            };
+            const reason = 'Test should have failed because NSFS_GET_DRAIN_TIMEOUT exceeds maximum';
+            const message = 'must be <= 2147483647';
+            assert_validation(config_data, reason, message);
+        });
     });
 
     describe('skip/unskip schema check by config test', () => {

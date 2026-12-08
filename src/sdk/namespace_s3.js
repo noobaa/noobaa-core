@@ -2,9 +2,6 @@
 'use strict';
 
 const _ = require('lodash');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
 const util = require('util');
 
 const dbg = require('../util/debug_module')(__filename);
@@ -14,8 +11,6 @@ const cloud_utils = require('../util/cloud_utils');
 const stream_utils = require('../util/stream_utils');
 const blob_translator = require('./blob_translator');
 const noobaa_s3_client = require('../sdk/noobaa_s3_client/noobaa_s3_client');
-const checksum_utils = require('../util/checksum_utils');
-const RpcError = require('../rpc/rpc_error');
 const { PutObjectCommand } = require('@aws-sdk/client-s3');
 
 /**
@@ -316,7 +311,6 @@ class NamespaceS3 {
 
         let res;
         let date;
-        let checksum_hasher;
         const Tagging = params.tagging && params.tagging.map(tag => tag.key + '=' + tag.value).join('&');
         if (params.copy_source) {
             const { copy_source, copy_source_range } = s3_utils.format_copy_source(params.copy_source);
@@ -340,17 +334,9 @@ class NamespaceS3 {
 
             this._assign_encryption_to_request(params, request);
 
-            try {
-                res = await this.s3.copyObject(request);
-            } catch (err) {
-                noobaa_s3_client.fix_error_object(err);
-                this._translate_error_code(params, err);
-                throw err;
-            }
+            res = await this.s3.copyObject(request);
         } else {
-            const prepared = await read_sha512_trailer_body(params.source_stream, params.checksum_params);
             let count = 1;
-            checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
                 this.stats?.update_namespace_write_stats({
                     namespace_resource_id: this.namespace_resource_id,
@@ -360,24 +346,22 @@ class NamespaceS3 {
                 });
                 // clear count for next updates
                 count = 0;
-                if (checksum_hasher) checksum_hasher.update(data);
             });
 
             /** @type {import("@aws-sdk/client-s3").PutObjectRequest} */
             const request = {
                 Bucket: this.bucket,
                 Key: params.key,
-                Body: prepared.body.pipe(count_stream),
+                Body: params.source_stream.pipe(count_stream),
                 ContentLength: params.size,
                 ContentType: params.content_type,
                 ContentMD5: params.md5_b64,
                 StorageClass: params.storage_class,
                 Metadata: params.xattr,
                 Tagging,
-                ...checksum_request_fields(prepared.checksum_params),
             };
             this._assign_encryption_to_request(params, request);
-            try {
+             try {
                 const cmd = new PutObjectCommand(request);
                 // Capture Date header on this command only
                 cmd.middlewareStack.add(
@@ -400,35 +384,12 @@ class NamespaceS3 {
                     error_code: String(err.code),
                     time: Date.now(),
                 });
-                this._translate_error_code(params, err);
                 throw err;
-            } finally {
-                if (prepared.cleanup) await prepared.cleanup();
             }
         }
         dbg.log0('NamespaceS3.upload_object:', this.bucket, inspect(params), 'res', inspect(res), 'Date', date);
         const etag = s3_utils.parse_etag(res.ETag || res.CopyObjectResult?.ETag);
-        let checksum_params;
-        try {
-            checksum_params = verified_stream_checksum(
-                checksum_hasher, params.checksum_params, checksum_params_from_s3(res));
-        } catch (err) {
-            // The target already stored the body. Remove it when the trailer does not match.
-            await this.s3.deleteObject({
-                Bucket: this.bucket,
-                Key: params.key,
-                VersionId: res.VersionId,
-            }).catch(delete_err => {
-                dbg.warn('NamespaceS3.upload_object checksum reject delete failed', delete_err);
-            });
-            throw err;
-        }
-        return {
-            etag,
-            version_id: res.VersionId || res.CopyObjectResult?.VersionId,
-            last_modified_time: date,
-            checksum_params,
-        };
+        return { etag, version_id: res.VersionId, last_modified_time: date };
     }
 
     ////////////////////////
@@ -463,8 +424,7 @@ class NamespaceS3 {
             ContentType: params.content_type,
             StorageClass: params.storage_class,
             Metadata: params.xattr,
-            Tagging,
-            ...checksum_multipart_create_fields(params.checksum_params),
+            Tagging
         };
         this._assign_encryption_to_request(params, request);
         const res = await this.s3.createMultipartUpload(request);
@@ -479,7 +439,6 @@ class NamespaceS3 {
 
         let res;
         let etag;
-        let checksum_hasher;
         if (params.copy_source) {
             const { copy_source, copy_source_range } = s3_utils.format_copy_source(params.copy_source);
 
@@ -495,19 +454,11 @@ class NamespaceS3 {
 
             this._assign_encryption_to_request(params, request);
 
-            try {
-                res = await this.s3.uploadPartCopy(request);
-            } catch (err) {
-                noobaa_s3_client.fix_error_object(err);
-                this._translate_error_code(params, err);
-                throw err;
-            }
+            res = await this.s3.uploadPartCopy(request);
             dbg.log0('NamespaceS3.upload_multipart uploadPartCopy:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.CopyPartResult.ETag);
         } else {
-            const prepared = await read_sha512_trailer_body(params.source_stream, params.checksum_params);
             let count = 1;
-            checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
                 this.stats?.update_namespace_write_stats({
                     namespace_resource_id: this.namespace_resource_id,
@@ -516,7 +467,6 @@ class NamespaceS3 {
                 });
                 // clear count for next updates
                 count = 0;
-                if (checksum_hasher) checksum_hasher.update(data);
             });
 
             /** @type {import("@aws-sdk/client-s3").UploadPartRequest} */
@@ -525,10 +475,9 @@ class NamespaceS3 {
                 Key: params.key,
                 UploadId: params.obj_id,
                 PartNumber: params.num,
-                Body: prepared.body.pipe(count_stream),
+                Body: params.source_stream.pipe(count_stream),
                 ContentMD5: params.md5_b64,
                 ContentLength: params.size,
-                ...checksum_request_fields(prepared.checksum_params),
             };
 
             this._assign_encryption_to_request(params, request);
@@ -541,19 +490,12 @@ class NamespaceS3 {
                     error_code: String(err.code),
                     time: Date.now(),
                 });
-                this._translate_error_code(params, err);
                 throw err;
-            } finally {
-                if (prepared.cleanup) await prepared.cleanup();
             }
             dbg.log0('NamespaceS3.upload_multipart uploadPart:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.ETag);
         }
-        return {
-            etag,
-            checksum_params: verified_stream_checksum(
-                checksum_hasher, params.checksum_params, checksum_params_from_s3(res)),
-        };
+        return { etag };
     }
 
     async list_multiparts(params, object_sdk) {
@@ -577,7 +519,6 @@ class NamespaceS3 {
                 size: p.Size,
                 etag: s3_utils.parse_etag(p.ETag),
                 last_modified: p.LastModified,
-                ...(p.ChecksumSHA512 && { checksum_value: p.ChecksumSHA512 }),
             }))
         };
     }
@@ -587,42 +528,21 @@ class NamespaceS3 {
         await this._prepare_sts_client();
 
         try {
-            // The complete body does not say whether the upload used SHA-512.
-            // ETag-only parts still need their digests when the target stored them,
-            // which is what UploadPartCopy and an ETag-only client leave out.
-            // ListParts is a separate permission. A denial means this is handled as
-            // an ordinary upload and completed with ETags only.
-            const any_checksum = params.multiparts.some(p => p.checksum_value);
-            let part_checksums;
-            if (params.multiparts.some(p => !p.checksum_value)) {
-                try {
-                    part_checksums = await this._sha512_checksums_for_complete(params);
-                } catch (err) {
-                    // A mixed complete cannot be filled without ListParts.
-                    // An ETag-only complete still has to work when ListParts is not allowed.
-                    if (any_checksum) throw err;
-                    dbg.warn('NamespaceS3.complete_object_upload checksum ListParts failed', err);
-                }
-            }
             const res = await this.s3.completeMultipartUpload({
                 Bucket: this.bucket,
                 Key: params.key,
                 UploadId: params.obj_id,
                 MultipartUpload: {
-                    Parts: _.map(params.multiparts, p => {
-                        const checksum_value = p.checksum_value || part_checksums?.get(p.num);
-                        return {
-                            PartNumber: p.num,
-                            ETag: `"${p.etag}"`,
-                            ...(checksum_value && { ChecksumSHA512: checksum_value }),
-                        };
-                    })
+                    Parts: _.map(params.multiparts, p => ({
+                        PartNumber: p.num,
+                        ETag: `"${p.etag}"`,
+                    }))
                 }
             });
 
             dbg.log0('NamespaceS3.complete_object_upload:', this.bucket, inspect(params), 'res', inspect(res));
             const etag = s3_utils.parse_etag(res.ETag);
-            return { etag, version_id: res.VersionId, checksum_params: checksum_params_from_s3(res) };
+            return { etag, version_id: res.VersionId };
         } catch (err) {
             this._translate_error_code(params, err);
             dbg.warn('NamespaceS3.complete_object_upload:', inspect(err));
@@ -949,7 +869,6 @@ class NamespaceS3 {
         const ranges = res.ContentRange ? Number(res.ContentRange.split('/')[1]) : 0;
         const size = ranges || res.ContentLength || res.Size || res.ObjectSize || 0;
         const last_modified_time = res.LastModified ? res.LastModified.getTime() : Date.now();
-        const checksum_params = checksum_params_from_s3(res);
         return {
             obj_id: res.UploadId || etag,
             bucket: bucket,
@@ -977,9 +896,6 @@ class NamespaceS3 {
             stats: undefined,
             tagging: undefined,
             object_owner: this._get_object_owner(),
-            checksum_algorithm: checksum_params?.checksum_algorithm,
-            checksum_value: checksum_params?.checksum_value,
-            checksum_type: checksum_params?.checksum_type,
             checksum: res.Checksum,
             // @ts-ignore // See note in GetObjectAttributesParts in file nb.d.ts
             object_parts: res.ObjectParts,
@@ -996,8 +912,6 @@ class NamespaceS3 {
         else if (err_code === 'InvalidPart') err.rpc_code = 'INVALID_PART';
         else if (err_code === 'InvalidPartOrder') err.rpc_code = 'INVALID_PART_ORDER';
         else if (err_code === 'NoSuchUpload') err.rpc_code = 'NO_SUCH_UPLOAD';
-        else if (err_code === 'BadDigest') err.rpc_code = 'BAD_DIGEST_CHECKSUM';
-        else if (err_code === 'InvalidDigest' || err_code === 'InvalidChecksumDigest') err.rpc_code = 'INVALID_DIGEST';
         else if (params.md_conditions) {
             const md_conditions = params.md_conditions;
             if (err_code === 'PreconditionFailed') {
@@ -1046,110 +960,6 @@ class NamespaceS3 {
         }
     }
 
-    /** Part SHA-512 values already stored by the target. Complete has to send them again. */
-    async _sha512_checksums_for_complete(params) {
-        const by_num = new Map();
-        let part_number_marker;
-        do {
-            const res = await this.s3.listParts({
-                Bucket: this.bucket,
-                Key: params.key,
-                UploadId: params.obj_id,
-                PartNumberMarker: part_number_marker,
-            });
-            for (const part of res.Parts || []) {
-                if (part.ChecksumSHA512) by_num.set(part.PartNumber, part.ChecksumSHA512);
-            }
-            part_number_marker = res.IsTruncated ? String(res.NextPartNumberMarker) : undefined;
-        } while (part_number_marker);
-        return by_num;
-    }
-
-}
-
-/**
- * A trailing SHA-512 is not known until the body has been read.
- * Check it before the target write, so a mismatch does not replace the object or leave a part.
- * @param {import('stream').Readable} source_stream
- * @param {object} [checksum_params]
- */
-async function read_sha512_trailer_body(source_stream, checksum_params) {
-    const pending = checksum_params?.checksum_algorithm === 'SHA512' &&
-        !checksum_params.checksum_value &&
-        checksum_params.checksum_type !== checksum_utils.CHECKSUM_TYPE.COMPOSITE;
-    if (!pending) return { body: source_stream, checksum_params };
-
-    const hasher = checksum_utils.create_checksum_hasher('SHA512');
-    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nb-sha512-'));
-    const file = path.join(dir, 'body');
-    const cleanup = () => fs.promises.rm(dir, { recursive: true, force: true });
-    try {
-        await stream_utils.pipeline([
-            source_stream,
-            stream_utils.get_tap_stream(data => hasher.update(data)),
-            fs.createWriteStream(file),
-        ]);
-        const verified = checksum_utils.sha512_checksum_params(hasher.digest('base64'), checksum_params);
-        return {
-            body: fs.createReadStream(file),
-            checksum_params: {
-                ...checksum_params,
-                checksum_value: verified.checksum_value,
-                checksum_type: verified.checksum_type,
-            },
-            cleanup,
-        };
-    } catch (err) {
-        await cleanup();
-        throw err;
-    }
-}
-
-/** SHA-512 fields for one body. A composite is not that body's digest, so it is left out. */
-function checksum_request_fields(checksum_params) {
-    if (checksum_params?.checksum_algorithm !== 'SHA512') return {};
-    if (checksum_params.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE) return {};
-    const fields = { ChecksumAlgorithm: 'SHA512' };
-    if (checksum_params.checksum_value) fields.ChecksumSHA512 = checksum_params.checksum_value;
-    return fields;
-}
-
-/** Hasher for a streamed SHA-512 body. A composite is not the hash of these bytes. */
-function stream_checksum_hasher(checksum_params) {
-    if (checksum_params?.checksum_algorithm !== 'SHA512') return undefined;
-    if (checksum_params.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE) return undefined;
-    return checksum_utils.create_checksum_hasher('SHA512');
-}
-
-/** Compare the streamed SHA-512 with the caller and the target. No hasher means return the target reply. */
-function verified_stream_checksum(hasher, checksum_params, from_target) {
-    if (!hasher) return from_target;
-    const checked = checksum_utils.sha512_checksum_params(hasher.digest('base64'), checksum_params);
-    if (from_target?.checksum_value && from_target.checksum_value !== checked.checksum_value) {
-        throw new RpcError('BAD_DIGEST_CHECKSUM',
-            'The checksum you specified did not match what we received.');
-    }
-    return checked;
-}
-
-/** CreateMultipartUpload fields. Part checksums are combined later, so the type is COMPOSITE. */
-function checksum_multipart_create_fields(checksum_params) {
-    if (checksum_params?.checksum_algorithm !== 'SHA512') return {};
-    return { ChecksumAlgorithm: 'SHA512', ChecksumType: 'COMPOSITE' };
-}
-
-/** SHA-512 from an S3 response: top-level, nested Checksum, or a copy result. */
-function checksum_params_from_s3(res) {
-    if (!res) return undefined;
-    const nested = res.Checksum || {};
-    const copy = res.CopyObjectResult || res.CopyPartResult || {};
-    const checksum_value = res.ChecksumSHA512 || nested.ChecksumSHA512 || copy.ChecksumSHA512;
-    if (!checksum_value) return undefined;
-    return {
-        checksum_algorithm: 'SHA512',
-        checksum_value,
-        checksum_type: res.ChecksumType || nested.ChecksumType || copy.ChecksumType,
-    };
 }
 
 function inspect(x) {

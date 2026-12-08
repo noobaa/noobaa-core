@@ -1067,15 +1067,23 @@ function listen_port(port, server, server_type, host) {
     return new Promise((resolve, reject) => {
         if (server_type !== 'METRICS' && server_type !== 'BG_METRICS' && server_type !== 'FORK_HEALTH') {
             setup_endpoint_server(server);
+        } else {
+            // Non-endpoint servers (metrics, fork health) do not get the endpoint setup, so make sure
+            // sockets that stall (e.g. client that never reads the response) are eventually destroyed.
+            server.timeout = config.ENDPOINT_HTTP_SERVER_REQUEST_TIMEOUT;
+            server.requestTimeout = config.ENDPOINT_HTTP_SERVER_REQUEST_TIMEOUT;
         }
         const local_ip = host || process.env.LOCAL_IP || undefined;
-        server.listen(port, local_ip, err => {
-            if (err) {
-                dbg.error('ENDPOINT FAILED to listen', err);
-                reject(err);
-            } else {
-                resolve();
-            }
+        // the listen callback is only a 'listening' listener and never receives an error,
+        // listen errors (EADDRINUSE etc.) are emitted as 'error' events on the server.
+        const on_listen_error = err => {
+            dbg.error('ENDPOINT FAILED to listen', err);
+            reject(err);
+        };
+        server.once('error', on_listen_error);
+        server.listen(port, local_ip, () => {
+            server.off('error', on_listen_error);
+            resolve();
         });
     });
 }

@@ -78,16 +78,24 @@ function get_disk_usage_report(statfs_map) {
 }
 
 function setup_statfs_monitor() {
+    // avoid piling up statfs calls on the threadpool when a path is hanging
+    let in_progress = false;
     setInterval(async () => {
-        const fs_context = get_process_fs_context();
-        await Promise.all(config.NSFS_GLACIER_METRICS_STATFS_PATHS?.map(async path => {
-            try {
-                nsfs_metrics_statfs_path_cache[path] = await nb_native().fs.statfs(fs_context, path);
-                dbg.log4('updated \'nsfs_metrics_statfs_path_cache\' with', nsfs_metrics_statfs_path_cache);
-            } catch (error) {
-                dbg.warn('failed to updated \'nsfs_metrics_statfs_path_cache\':', error);
-            }
-        }) || []);
+        if (in_progress) return;
+        in_progress = true;
+        try {
+            const fs_context = get_process_fs_context();
+            await Promise.all(config.NSFS_GLACIER_METRICS_STATFS_PATHS?.map(async path => {
+                try {
+                    nsfs_metrics_statfs_path_cache[path] = await nb_native().fs.statfs(fs_context, path);
+                    dbg.log4('updated \'nsfs_metrics_statfs_path_cache\' with', nsfs_metrics_statfs_path_cache);
+                } catch (error) {
+                    dbg.warn('failed to updated \'nsfs_metrics_statfs_path_cache\':', error);
+                }
+            }) || []);
+        } finally {
+            in_progress = false;
+        }
     }, config.NSFS_GLACIER_METRICS_STATFS_INTERVAL).unref();
 }
 
@@ -116,7 +124,7 @@ async function start_server(
         setup_statfs_monitor();
     }
 
-    const metrics_request_handler = async (req, res) => {
+    const metrics_request_handler_impl = async (req, res) => {
         if (config.NOOBAA_METRICS_AUTH_ENABLED && !http_utils.authorize_bearer(req, res, [ ROLE_METRICS, ROLE_ADMIN ])) {
             // Authorize bearer token metrics endpoint
             // Role 'metrics' is used in operator RPC call,
@@ -195,6 +203,22 @@ async function start_server(
 
         res.writeHead(404, { 'Content-Type': 'text/plain' });
         res.end();
+    };
+
+    // Wrap the handler so that any failure is answered and the socket is not left hanging,
+    // since the http server ignores the promise returned by the handler.
+    const metrics_request_handler = async (req, res) => {
+        try {
+            await metrics_request_handler_impl(req, res);
+        } catch (err) {
+            dbg.error('metrics_request_handler: failed to handle request', req.url, err);
+            if (res.headersSent) {
+                res.destroy();
+            } else {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Internal server error' }));
+            }
+        }
     };
 
     // Try to open the port for listening, will retry then exist.

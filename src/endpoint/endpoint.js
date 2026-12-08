@@ -718,11 +718,15 @@ async function fork_message_request_handler(msg) {
     if (!process.env.DONT_DISABLE_FORK_MESSAGE_HANDLER || process.env.DONT_DISABLE_FORK_MESSAGE_HANDLER !== 'true') {
         process.off('message', fork_message_request_handler); // stop listening after we started the server
     }
-    await http_utils.start_https_server(msg.health_port,
-        SERVICES_TYPES_ENUM.FORK_HEALTH,
-        fork_main_handler,
-        msg.nsfs_config_root
-    );
+    try {
+        await http_utils.start_https_server(msg.health_port,
+            SERVICES_TYPES_ENUM.FORK_HEALTH,
+            fork_main_handler,
+            msg.nsfs_config_root
+        );
+    } catch (err) {
+        dbg.error('fork_message_request_handler: failed to start fork health server on port', msg.health_port, err);
+    }
 }
 
 exports.main = main;

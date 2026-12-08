@@ -2,9 +2,11 @@
 'use strict';
 
 const crypto = require('crypto');
+const fs = require('fs');
 const mocha = require('mocha');
 const assert = require('assert');
 const NamespaceS3 = require('../../../sdk/namespace_s3');
+const { S3ClientSDKV2 } = require('../../../sdk/noobaa_s3_client/noobaa_s3_client_sdkv2');
 const list_parts = require('../../../endpoint/s3/ops/s3_get_object_uploadId');
 const put_part = require('../../../endpoint/s3/ops/s3_put_object_uploadId');
 const buffer_utils = require('../../../util/buffer_utils');
@@ -499,6 +501,113 @@ mocha.describe('namespace_s3 SHA-512', function() {
             { PartNumber: 1, ETag: '"aaa"', ChecksumSHA512: 'digest-1' },
             { PartNumber: 2, ETag: '"bbb"', ChecksumSHA512: 'from-client' },
         ]);
+    });
+
+    mocha.it('rejects SHA-512 UploadPart on an SDK v2 client before the upload', async function() {
+        const data = Buffer.from('part');
+        let uploaded = false;
+        const ns = namespace_with({
+            async uploadPart() {
+                uploaded = true;
+                return { ETag: '"etag"' };
+            },
+        });
+        Object.setPrototypeOf(ns.s3, S3ClientSDKV2.prototype);
+        await assert.rejects(
+            ns.upload_multipart({
+                bucket: 'target',
+                key: 'obj',
+                obj_id: 'upload-1',
+                num: 1,
+                size: data.length,
+                source_stream: buffer_utils.buffer_to_read_stream(data),
+                checksum_params: {
+                    checksum_algorithm: 'SHA512',
+                    checksum_value: sha512_b64(data),
+                },
+            }, {}),
+            err => err.rpc_code === 'NOT_IMPLEMENTED',
+        );
+        assert.strictEqual(uploaded, false);
+    });
+
+    mocha.it('rejects a SHA-512 body larger than 5 GiB before staging', async function() {
+        let uploaded = false;
+        const ns = namespace_with({
+            async uploadPart() {
+                uploaded = true;
+                return { ETag: '"etag"' };
+            },
+        });
+        await assert.rejects(
+            ns.upload_multipart({
+                bucket: 'target',
+                key: 'obj',
+                obj_id: 'upload-1',
+                num: 1,
+                size: (5 * 1024 * 1024 * 1024) + 1,
+                source_stream: buffer_utils.buffer_to_read_stream(Buffer.from('part')),
+                checksum_params: { checksum_algorithm: 'SHA512' },
+            }, {}),
+            err => err.rpc_code === 'ENTITY_TOO_LARGE',
+        );
+        assert.strictEqual(uploaded, false);
+    });
+
+    mocha.it('rejects a SHA-512 body when the temp directory is too small', async function() {
+        const data = Buffer.from('part');
+        let uploaded = false;
+        const ns = namespace_with({
+            async uploadPart() {
+                uploaded = true;
+                return { ETag: '"etag"' };
+            },
+        });
+        const statfs = fs.promises.statfs;
+        fs.promises.statfs = async () => ({ bsize: 1, bavail: data.length - 1 });
+        try {
+            await assert.rejects(
+                ns.upload_multipart({
+                    bucket: 'target',
+                    key: 'obj',
+                    obj_id: 'upload-1',
+                    num: 1,
+                    size: data.length,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                    checksum_params: {
+                        checksum_algorithm: 'SHA512',
+                        checksum_value: sha512_b64(data),
+                    },
+                }, {}),
+                err => err.rpc_code === 'INVALID_REQUEST',
+            );
+        } finally {
+            fs.promises.statfs = statfs;
+        }
+        assert.strictEqual(uploaded, false);
+    });
+
+    mocha.it('uploads a non SHA-512 part on an SDK v2 client', async function() {
+        const data = Buffer.from('part');
+        let uploaded = false;
+        const ns = namespace_with({
+            async uploadPart() {
+                uploaded = true;
+                return { ETag: '"etag"' };
+            },
+        });
+        Object.setPrototypeOf(ns.s3, S3ClientSDKV2.prototype);
+        const res = await ns.upload_multipart({
+            bucket: 'target',
+            key: 'obj',
+            obj_id: 'upload-1',
+            num: 1,
+            size: data.length,
+            source_stream: buffer_utils.buffer_to_read_stream(data),
+            checksum_params: { checksum_algorithm: 'CRC32' },
+        }, {});
+        assert.strictEqual(uploaded, true);
+        assert.strictEqual(res.etag, 'etag');
     });
 
     mocha.it('rejects a trailing SHA-512 on UploadPart before the part is stored', async function() {

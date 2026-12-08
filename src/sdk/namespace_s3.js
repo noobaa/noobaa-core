@@ -14,6 +14,7 @@ const cloud_utils = require('../util/cloud_utils');
 const stream_utils = require('../util/stream_utils');
 const blob_translator = require('./blob_translator');
 const noobaa_s3_client = require('../sdk/noobaa_s3_client/noobaa_s3_client');
+const { S3ClientSDKV2 } = require('../sdk/noobaa_s3_client/noobaa_s3_client_sdkv2');
 const checksum_utils = require('../util/checksum_utils');
 const RpcError = require('../rpc/rpc_error');
 const { PutObjectCommand } = require('@aws-sdk/client-s3');
@@ -348,7 +349,8 @@ class NamespaceS3 {
                 throw err;
             }
         } else {
-            const prepared = await read_sha512_trailer_body(params.source_stream, params.checksum_params);
+            const prepared = await read_sha512_trailer_body(
+                params.source_stream, params.checksum_params, params.size);
             let count = 1;
             checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
@@ -494,7 +496,14 @@ class NamespaceS3 {
             dbg.log0('NamespaceS3.upload_multipart uploadPartCopy:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.CopyPartResult.ETag);
         } else {
-            const prepared = await read_sha512_trailer_body(params.source_stream, params.checksum_params);
+            // SDK v2 rejects ChecksumSHA512 before signing. Fail here instead of that parameter error.
+            if (this.s3 instanceof S3ClientSDKV2 &&
+                    Object.keys(checksum_request_fields(params.checksum_params)).length) {
+                throw new RpcError('NOT_IMPLEMENTED',
+                    'SHA-512 is not supported by the S3 client selected for this namespace.');
+            }
+            const prepared = await read_sha512_trailer_body(
+                params.source_stream, params.checksum_params, params.size);
             let count = 1;
             checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
@@ -1056,17 +1065,24 @@ class NamespaceS3 {
 
 }
 
+// One PutObject or UploadPart body is staged here, not a finished multipart object.
+// S3 limits that single body to 5 GiB. The temp volume must have the declared size free.
+const SHA512_STAGE_MAX_BYTES = 5 * 1024 * 1024 * 1024;
+
 /**
  * Check the caller's SHA-512 before the target write.
  * A header value is compared as the body is read. A trailing value is read after the body.
  * A mismatch throws, so the target is not written.
+ * The body is stored under os.tmpdir() until the target write finishes.
  * @param {import('stream').Readable} source_stream
  * @param {object} [checksum_params]
+ * @param {number} [size] Decoded body size. This is the temp space the stage needs.
  */
-async function read_sha512_trailer_body(source_stream, checksum_params) {
+async function read_sha512_trailer_body(source_stream, checksum_params, size) {
     const pending = checksum_params?.checksum_algorithm === 'SHA512' &&
         checksum_params.checksum_type !== checksum_utils.CHECKSUM_TYPE.COMPOSITE;
     if (!pending) return { body: source_stream, checksum_params };
+    await assert_sha512_stage_capacity(size);
 
     const hasher = checksum_utils.create_checksum_hasher('SHA512');
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nb-sha512-'));
@@ -1091,6 +1107,19 @@ async function read_sha512_trailer_body(source_stream, checksum_params) {
     } catch (err) {
         await cleanup();
         throw err;
+    }
+}
+
+async function assert_sha512_stage_capacity(size) {
+    if (!Number.isInteger(size) || size < 0) return;
+    if (size > SHA512_STAGE_MAX_BYTES) {
+        throw new RpcError('ENTITY_TOO_LARGE',
+            'A SHA-512 upload stages one body in the temp directory, and that body cannot exceed 5 GiB.');
+    }
+    const stat = await fs.promises.statfs(os.tmpdir());
+    if ((stat.bsize * stat.bavail) < size) {
+        throw new RpcError('INVALID_REQUEST',
+            'The temp directory does not have enough free space to stage this SHA-512 upload.');
     }
 }
 

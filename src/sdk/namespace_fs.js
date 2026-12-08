@@ -1091,9 +1091,22 @@ class NamespaceFS {
                 file_path, start, end, size: stat.size,
             });
 
+            // A closed target will never take more data. For an http response this happens
+            // when the client closes the connection gracefully, which fires neither an error
+            // nor the request abort signal, so it has to be checked explicitly. Throwing here
+            // is safe and is the point: buffer_pool_cleanup still holds the buffer, so the
+            // `finally` below returns it to the pool.
+            const throw_if_res_closed = () => {
+                if (stream_utils.is_writable_closed(res)) {
+                    throw stream_utils.new_stream_closed_error(
+                        'read_object_stream: target stream closed');
+                }
+            };
+
             let count = 1;
             for (let pos = start; pos < end;) {
                 object_sdk.throw_if_aborted();
+                throw_if_res_closed(); // stop before taking another buffer from the pool
 
                 // Our buffer pool keeps large buffers and we want to avoid spending
                 // all our large buffers and then have them waiting for high latency calls
@@ -1117,6 +1130,8 @@ class NamespaceFS {
                 const { buffer, callback } = await multi_buffer_pool.get_buffers_pool(remain_size).get_buffer();
                 buffer_pool_cleanup = callback; // must be called ***IMMEDIATELY*** after get_buffer
                 object_sdk.throw_if_aborted();
+                // the client may have left while we waited for a buffer - skip the file read
+                throw_if_res_closed();
 
                 // read from file
                 const read_size = Math.min(buffer.length, remain_size);
@@ -1154,11 +1169,21 @@ class NamespaceFS {
                     object_sdk.throw_if_aborted();
                 }
 
-                // write the data out to response
+                // write the data out to response.
+                // Check immediately before the write, with no await in between, and while
+                // buffer_pool_cleanup still holds the buffer: a write into a closing socket
+                // is queued by node and its callback - the one that returns this buffer to
+                // the pool - would never run. See stream_utils.is_writable_closed.
+                throw_if_res_closed();
                 buffer_pool_cleanup = null; // cleanup is now in the socket responsibility
                 const write_ok = res.write(data, null, callback);
                 if (!write_ok) {
-                    drain_promise = stream_utils.wait_drain(res, { signal: object_sdk.abort_controller.signal });
+                    // Bound the wait: a stalled reader that never drains would otherwise pin
+                    // this buffer, and the next one taken above, for the life of the
+                    // connection. wait_drain also rejects if the target closes first, so this
+                    // can never hang on a dead connection while holding a buffer.
+                    drain_promise = stream_utils.wait_drain(res,
+                        { signal: object_sdk.abort_controller.signal, timeout: config.NSFS_GET_DRAIN_TIMEOUT });
                     drain_promise.catch(() => undefined); // this avoids UnhandledPromiseRejection
                 }
             }

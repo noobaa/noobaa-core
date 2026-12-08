@@ -74,13 +74,7 @@ async function put_object_uploadId(req, res) {
         return {
             CopyPartResult: {
                 LastModified: s3_utils.format_s3_xml_date(reply.create_time),
-                ETag: `"${reply.etag}"`,
-                ...(reply.checksum_params?.checksum_value && {
-                    ChecksumSHA512: reply.checksum_params.checksum_value,
-                }),
-                ...(reply.checksum_params?.checksum_type && {
-                    ChecksumType: reply.checksum_params.checksum_type,
-                }),
+                ETag: `"${reply.etag}"`
             }
         };
     }

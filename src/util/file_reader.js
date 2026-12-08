@@ -7,6 +7,7 @@ const config = require('../../config');
 const nb_native = require('./nb_native');
 const stream_utils = require('./stream_utils');
 const native_fs_utils = require('./native_fs_utils');
+const FileWriter = require('./file_writer');
 
 /** @typedef {import('./buffer_utils').MultiSizeBuffersPool} MultiSizeBuffersPool */
 
@@ -142,6 +143,20 @@ class FileReader extends stream.Readable {
         let buffer_pool_cleanup = null;
         let drain_promise = null;
 
+        // A closed target will never take more data. For an http response this happens
+        // when the client closes the connection gracefully, which fires neither an error
+        // nor the request abort signal, so it has to be checked explicitly. Throwing here
+        // is safe and is the point: buffer_pool_cleanup still holds the buffer, so the
+        // `finally` below returns it to the pool.
+        const throw_if_target_closed = () => {
+            if (stream_utils.is_writable_closed(target_stream)) {
+                throw stream_utils.new_stream_closed_error(
+                    'read_into_stream: target stream closed');
+            }
+        };
+        const is_file_writer = target_stream instanceof FileWriter;
+        const timeout = is_file_writer ? 0 : config.NSFS_GET_DRAIN_TIMEOUT;
+
         try {
             while (this.pos < this.end) {
                 // prefer to warmup sparse file before allocating a buffer
@@ -151,10 +166,13 @@ class FileReader extends stream.Readable {
                 // TODO buffers_pool and the underlying semaphore should support abort signal
                 // to avoid sleeping inside the semaphore until the timeout while the request is already aborted.
                 this.signal.throwIfAborted();
+                throw_if_target_closed(); // stop before taking another buffer from the pool
                 const remain_size = this.end - this.pos;
                 const { buffer, callback } = await this.multi_buffer_pool.get_buffers_pool(remain_size).get_buffer();
                 buffer_pool_cleanup = callback; // must be called ***IMMEDIATELY*** after get_buffer
                 this.signal.throwIfAborted();
+                // the client may have left while we waited for a buffer - skip the file read
+                throw_if_target_closed();
 
                 // read from file
                 const read_size = Math.min(buffer.length, remain_size);
@@ -174,12 +192,22 @@ class FileReader extends stream.Readable {
                     this.signal.throwIfAborted();
                 }
 
-                // write the data out to response
+                // write the data out to response.
+                // Check immediately before the write, with no await in between, and while
+                // buffer_pool_cleanup still holds the buffer: a write into a closing socket
+                // is queued by node and its callback - the one that returns this buffer to
+                // the pool - would never run. See stream_utils.is_writable_closed.
+                throw_if_target_closed();
                 const data = buffer.subarray(0, nread);
                 const write_ok = target_stream.write(data, null, callback);
                 buffer_pool_cleanup = null; // cleanup is now in the socket responsibility
                 if (!write_ok) {
-                    drain_promise = stream_utils.wait_drain(target_stream, { signal: this.signal });
+                    // Bound the wait: a stalled reader that never drains would otherwise pin
+                    // this buffer, and the next one taken above, for the life of the
+                    // connection. wait_drain also rejects if the target closes first, so this
+                    // can never hang on a dead connection while holding a buffer.
+                    drain_promise = stream_utils.wait_drain(target_stream,
+                        { signal: this.signal, timeout });
                     drain_promise.catch(() => undefined); // this avoids UnhandledPromiseRejection
                 }
             }

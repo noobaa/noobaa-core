@@ -129,8 +129,10 @@ mocha.describe('namespace_s3 SHA-512', function() {
         const data = Buffer.from('put-body');
         const digest = sha512_b64(data);
         let request;
+        let sends = 0;
         const ns = namespace_with({
             async send(cmd) {
+                sends += 1;
                 request = cmd.input;
                 await read_stream(cmd.input.Body);
                 return { ETag: '"etag"', ChecksumSHA512: digest };
@@ -146,10 +148,53 @@ mocha.describe('namespace_s3 SHA-512', function() {
                 checksum_value: digest,
             },
         }, {});
+        assert.strictEqual(sends, 1);
         assert.strictEqual(request.ChecksumAlgorithm, 'SHA512');
         assert.strictEqual(request.ChecksumSHA512, digest);
         assert.strictEqual(res.checksum_params.checksum_value, digest);
         assert.strictEqual(res.checksum_params.checksum_type, 'FULL_OBJECT');
+    });
+
+    mocha.it('rejects a header SHA-512 before the target stores the object', async function() {
+        const data = Buffer.from('put-body');
+        const wrong = sha512_b64('wrong');
+        for (const send of ['upload_object', 'upload_multipart']) {
+            let sent = false;
+            const deleted = [];
+            const ns = namespace_with({
+                async send() {
+                    sent = true;
+                    return { ETag: '"etag"' };
+                },
+                async uploadPart() {
+                    sent = true;
+                    return { ETag: '"etag"' };
+                },
+                async deleteObject(req) {
+                    deleted.push(req);
+                },
+            });
+            const params = {
+                bucket: 'target',
+                key: 'obj',
+                size: data.length,
+                source_stream: buffer_utils.buffer_to_read_stream(data),
+                checksum_params: {
+                    checksum_algorithm: 'SHA512',
+                    checksum_value: wrong,
+                },
+            };
+            if (send === 'upload_multipart') {
+                params.obj_id = 'upload-1';
+                params.num = 1;
+            }
+            await assert.rejects(
+                ns[send](params, {}),
+                err => err.rpc_code === 'BAD_DIGEST_CHECKSUM',
+            );
+            assert.strictEqual(sent, false);
+            assert.deepStrictEqual(deleted, []);
+        }
     });
 
     mocha.it('does not send a composite value on PutObject', async function() {

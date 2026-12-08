@@ -408,21 +408,10 @@ class NamespaceS3 {
         }
         dbg.log0('NamespaceS3.upload_object:', this.bucket, inspect(params), 'res', inspect(res), 'Date', date);
         const etag = s3_utils.parse_etag(res.ETag || res.CopyObjectResult?.ETag);
-        let checksum_params;
-        try {
-            checksum_params = verified_stream_checksum(
-                checksum_hasher, params.checksum_params, checksum_params_from_s3(res));
-        } catch (err) {
-            // The target already stored the body. Remove it when the trailer does not match.
-            await this.s3.deleteObject({
-                Bucket: this.bucket,
-                Key: params.key,
-                VersionId: res.VersionId,
-            }).catch(delete_err => {
-                dbg.warn('NamespaceS3.upload_object checksum reject delete failed', delete_err);
-            });
-            throw err;
-        }
+        // The caller checksum was checked before this write. Do not delete afterwards:
+        // an unversioned target has already replaced the previous object.
+        const checksum_params = verified_stream_checksum(
+            checksum_hasher, params.checksum_params, checksum_params_from_s3(res));
         return {
             etag,
             version_id: res.VersionId || res.CopyObjectResult?.VersionId,
@@ -1068,14 +1057,14 @@ class NamespaceS3 {
 }
 
 /**
- * A trailing SHA-512 is not known until the body has been read.
- * Check it before the target write, so a mismatch does not replace the object or leave a part.
+ * Check the caller's SHA-512 before the target write.
+ * A header value is compared as the body is read. A trailing value is read after the body.
+ * A mismatch throws, so the target is not written.
  * @param {import('stream').Readable} source_stream
  * @param {object} [checksum_params]
  */
 async function read_sha512_trailer_body(source_stream, checksum_params) {
     const pending = checksum_params?.checksum_algorithm === 'SHA512' &&
-        !checksum_params.checksum_value &&
         checksum_params.checksum_type !== checksum_utils.CHECKSUM_TYPE.COMPOSITE;
     if (!pending) return { body: source_stream, checksum_params };
 

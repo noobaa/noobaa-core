@@ -264,6 +264,48 @@ mocha.describe('namespace_s3 SHA-512', function() {
         }
     });
 
+    mocha.it('rejects a missing required SHA-512 trailer before the target write', async function() {
+        const data = Buffer.from('put-body');
+        const parsed = checksum_utils.parse_checksum_params({
+            chunked_content: true,
+            headers: { 'x-amz-trailer': 'x-amz-checksum-sha512' },
+        });
+        for (const trailers of [[], ['x-amz-checksum-sha512:']]) {
+            for (const send of ['upload_object', 'upload_multipart']) {
+                let sent = false;
+                const ns = namespace_with({
+                    async send() {
+                        sent = true;
+                        return { ETag: '"etag"' };
+                    },
+                    async uploadPart() {
+                        sent = true;
+                        return { ETag: '"etag"' };
+                    },
+                });
+                const params = {
+                    bucket: 'target',
+                    key: 'obj',
+                    size: data.length,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                    checksum_params: {
+                        ...parsed,
+                        _chunked_decoder: { get_trailers: () => trailers },
+                    },
+                };
+                if (send === 'upload_multipart') {
+                    params.obj_id = 'upload-1';
+                    params.num = 1;
+                }
+                await assert.rejects(
+                    ns[send](params, {}),
+                    err => err.rpc_code === 'INVALID_REQUEST',
+                );
+                assert.strictEqual(sent, false);
+            }
+        }
+    });
+
     mocha.it('rejects a trailing SHA-512 before the target stores the object', async function() {
         const data = Buffer.from('put-body');
         let sent = false;

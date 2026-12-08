@@ -71,6 +71,7 @@ mocha.describe('checksum_utils', function() {
             const result = checksum_utils.parse_checksum_params(req);
             assert.strictEqual(result.checksum_algorithm, 'SHA512');
             assert.strictEqual(result.checksum_value, undefined);
+            assert.strictEqual(result._sha512_trailer_required, true);
         });
 
         mocha.it('should select SHA512 when the trailer list names it among other headers', function() {
@@ -83,6 +84,17 @@ mocha.describe('checksum_utils', function() {
             const result = checksum_utils.parse_checksum_params(req);
             assert.strictEqual(result.checksum_algorithm, 'SHA512');
             assert.strictEqual(result.checksum_value, undefined);
+            assert.strictEqual(result._sha512_trailer_required, true);
+        });
+
+        mocha.it('should not require a trailer for an algorithm-only SHA512 request', function() {
+            const req = {
+                chunked_content: true,
+                headers: { 'x-amz-checksum-algorithm': 'SHA512' },
+            };
+            const result = checksum_utils.parse_checksum_params(req);
+            assert.strictEqual(result.checksum_algorithm, 'SHA512');
+            assert.strictEqual(result._sha512_trailer_required, undefined);
         });
 
         mocha.it('should ignore a SHA512 trailer when the upload is not chunked', function() {
@@ -231,6 +243,29 @@ mocha.describe('checksum_utils', function() {
                 checksum_value: value,
                 checksum_type: 'FULL_OBJECT',
             });
+        });
+
+        mocha.it('should keep the computed digest when no trailer is required', function() {
+            const computed = crypto.createHash('sha512').update('body').digest('base64');
+            const result = checksum_utils.sha512_checksum_params(computed, {
+                checksum_algorithm: 'SHA512',
+                _chunked_decoder: { get_trailers: () => [] },
+            });
+            assert.strictEqual(result.checksum_value, computed);
+        });
+
+        mocha.it('should reject a missing required SHA512 trailer', function() {
+            const computed = crypto.createHash('sha512').update('body').digest('base64');
+            for (const trailers of [undefined, [], ['x-amz-checksum-sha512:']]) {
+                assert.throws(
+                    () => checksum_utils.sha512_checksum_params(computed, {
+                        checksum_algorithm: 'SHA512',
+                        _sha512_trailer_required: true,
+                        _chunked_decoder: { get_trailers: () => trailers },
+                    }),
+                    err => err.rpc_code === 'INVALID_REQUEST'
+                );
+            }
         });
 
         mocha.it('should read the expected digest from trailers', function() {

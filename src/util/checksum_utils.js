@@ -38,6 +38,20 @@ function validate_checksum_algorithm(algorithm) {
  * @param {object} req - S3 request with .headers
  * @returns {{ checksum_algorithm?: string, checksum_value?: string } | undefined}
  */
+function trailer_declares_sha512(req) {
+    const trailer = req.headers['x-amz-trailer'];
+    if (typeof trailer !== 'string') return false;
+    return trailer.split(',')
+        .some(name => name.trim().toLowerCase() === S3_CHECKSUM_SHA512_HEADER);
+}
+
+function is_chunked_upload(req) {
+    if (req.chunked_content) return true;
+    const encoding = req.headers['content-encoding'];
+    if (typeof encoding !== 'string') return false;
+    return encoding.split(',').some(part => part.trim().toLowerCase() === 'aws-chunked');
+}
+
 function parse_checksum_params(req) {
     const algorithm_header =
         req.headers[S3_CHECKSUM_ALGORITHM_HEADER] ||
@@ -45,7 +59,11 @@ function parse_checksum_params(req) {
     const algorithm = algorithm_header ? algorithm_header.toUpperCase() : undefined;
 
     const checksum_value = req.headers[S3_CHECKSUM_SHA512_HEADER];
-    const detected_algorithm = algorithm || (checksum_value ? 'SHA512' : undefined);
+    // A trailing checksum names its header in x-amz-trailer. The value is not a request header.
+    let detected_algorithm = algorithm || (checksum_value ? 'SHA512' : undefined);
+    if (!detected_algorithm && !checksum_value && is_chunked_upload(req) && trailer_declares_sha512(req)) {
+        detected_algorithm = 'SHA512';
+    }
 
     if (!detected_algorithm && !checksum_value) return undefined;
 

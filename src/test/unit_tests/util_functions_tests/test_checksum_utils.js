@@ -62,6 +62,52 @@ mocha.describe('checksum_utils', function() {
             const result = checksum_utils.parse_checksum_params(req);
             assert.strictEqual(result.checksum_algorithm, 'SHA512');
         });
+
+        mocha.it('should select SHA512 from x-amz-trailer on a chunked upload', function() {
+            const req = {
+                chunked_content: true,
+                headers: { 'x-amz-trailer': 'x-amz-checksum-sha512' },
+            };
+            const result = checksum_utils.parse_checksum_params(req);
+            assert.strictEqual(result.checksum_algorithm, 'SHA512');
+            assert.strictEqual(result.checksum_value, undefined);
+        });
+
+        mocha.it('should select SHA512 when the trailer list names it among other headers', function() {
+            const req = {
+                headers: {
+                    'content-encoding': 'aws-chunked',
+                    'x-amz-trailer': 'x-amz-checksum-crc32, X-Amz-Checksum-SHA512',
+                },
+            };
+            const result = checksum_utils.parse_checksum_params(req);
+            assert.strictEqual(result.checksum_algorithm, 'SHA512');
+            assert.strictEqual(result.checksum_value, undefined);
+        });
+
+        mocha.it('should ignore a SHA512 trailer when the upload is not chunked', function() {
+            const req = { headers: { 'x-amz-trailer': 'x-amz-checksum-sha512' } };
+            assert.strictEqual(checksum_utils.parse_checksum_params(req), undefined);
+        });
+
+        mocha.it('should ignore a chunked trailer for an unsupported checksum', function() {
+            const req = {
+                chunked_content: true,
+                headers: { 'x-amz-trailer': 'x-amz-checksum-crc32' },
+            };
+            assert.strictEqual(checksum_utils.parse_checksum_params(req), undefined);
+        });
+
+        mocha.it('should keep an explicit unsupported algorithm ahead of a SHA512 trailer', function() {
+            const req = {
+                chunked_content: true,
+                headers: {
+                    'x-amz-checksum-algorithm': 'CRC32',
+                    'x-amz-trailer': 'x-amz-checksum-sha512',
+                },
+            };
+            assert.strictEqual(checksum_utils.parse_checksum_params(req), undefined);
+        });
     });
 
     mocha.describe('parse_checksum_params_from_trailers', function() {

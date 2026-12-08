@@ -46,6 +46,7 @@ const config = require('../../../../config');
 const buffer_utils = require('../../../util/buffer_utils');
 const native_fs_utils = require('../../../util/native_fs_utils');
 const { FileReader } = require('../../../util/file_reader');
+const FileWriter = require('../../../util/file_writer');
 
 /**
  * A timer that loses the race cleanly. An uncancelled setTimeout keeps the
@@ -224,6 +225,109 @@ describe('nsfs GET buffer release', () => {
         } finally {
             config.NSFS_GET_DRAIN_TIMEOUT = previous;
         }
+    });
+
+    // FileWriter is the server-side copy target. It must NOT be subjected to the
+    // network drain timeout, even when disk writes back up.
+    it('does not apply drain timeout to FileWriter target streams', async () => {
+        const previous = config.NSFS_GET_DRAIN_TIMEOUT;
+        config.NSFS_GET_DRAIN_TIMEOUT = 100;
+        try {
+            const pool = make_pool();
+            let writes = 0;
+            const target = new FileWriter({
+                target_file: {
+                    writev: async () => {
+                        writes += 1;
+                        await new Promise(res => setTimeout(res, 250));
+                    },
+                },
+                fs_context,
+            });
+            const { outcome } = await read_into(target, pool);
+            expect(outcome).toBe('resolved');
+            expect(target.destroyed).toBe(false);
+            expect(writes).toBeGreaterThan(0);
+            target.end();
+            await stream.promises.finished(target);
+            await new Promise(res => setTimeout(res, 200));
+            expect(free_buffers(pool)).toBe(POOL_BUFFERS);
+        } finally {
+            config.NSFS_GET_DRAIN_TIMEOUT = previous;
+        }
+    });
+
+    it('returns every buffer when response is destroyed without error mid-stream', async () => {
+        const pool = make_pool();
+        let chunks = 0;
+        const pending = [];
+        const target = new stream.Writable({
+            highWaterMark: 1,
+            write(chunk, enc, cb) {
+                chunks += 1;
+                if (chunks <= 2) {
+                    cb();
+                } else {
+                    pending.push(cb);
+                }
+            },
+            destroy(err, cb) {
+                const reason = err || Object.assign(
+                    new Error('stream destroyed'), { code: 'ERR_STREAM_DESTROYED' });
+                while (pending.length) pending.shift()(reason);
+                cb(err);
+            },
+        });
+        const { outcome, free } = await read_into(target, pool, async () => {
+            await parked();
+            target.destroy();
+        });
+        assert.strictEqual(outcome, 'rejected:STREAM_CLOSED');
+        expect(free).toBe(POOL_BUFFERS);
+    });
+
+    it('returns every buffer when file.read throws an I/O error', async () => {
+        const pool = make_pool();
+        const sink = new stream.Writable({ write(c, e, cb) { cb(); } });
+        const res = await native_fs_utils.use_file({
+            fs_context,
+            bucket_path: file_path,
+            open_path: file_path,
+            scope: async file => {
+                const stat = await file.stat(fs_context);
+                let reads = 0;
+                const failing_file = {
+                    read: async (fsc, buf, offset, length, pos) => {
+                        reads += 1;
+                        if (reads >= 2) {
+                            const err = new Error('simulated disk I/O error');
+                            err.code = 'EIO';
+                            throw err;
+                        }
+                        return file.read(fsc, buf, offset, length, pos);
+                    },
+                };
+                const reader = new FileReader({
+                    fs_context,
+                    file: failing_file,
+                    file_path,
+                    stat,
+                    start: 0,
+                    end: Infinity,
+                    signal: new AbortController().signal,
+                    multi_buffer_pool: pool,
+                    highWaterMark: BUF_SIZE,
+                });
+                const done = reader.read_into_stream(sink).then(
+                    () => 'resolved',
+                    err => `rejected:${err.code || err.message}`);
+                const outcome = await done;
+                await new Promise(r => setTimeout(r, 200));
+                return { outcome, free: free_buffers(pool) };
+            },
+        });
+        expect(res.outcome).toBe('rejected:EIO');
+        expect(res.free).toBe(POOL_BUFFERS);
     });
 });
 

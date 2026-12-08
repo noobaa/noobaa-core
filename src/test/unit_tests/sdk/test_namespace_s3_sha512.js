@@ -6,6 +6,7 @@ const mocha = require('mocha');
 const assert = require('assert');
 const NamespaceS3 = require('../../../sdk/namespace_s3');
 const list_parts = require('../../../endpoint/s3/ops/s3_get_object_uploadId');
+const put_part = require('../../../endpoint/s3/ops/s3_put_object_uploadId');
 const buffer_utils = require('../../../util/buffer_utils');
 const checksum_utils = require('../../../util/checksum_utils');
 
@@ -99,6 +100,31 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(res.checksum_params.checksum_value, 'part-digest');
     });
 
+    mocha.it('returns the part SHA-512 from UploadPartCopy', async function() {
+        const http_res = { setHeader() {} };
+        const reply = await put_part.handler({
+            headers: { 'x-amz-copy-source': '/source/obj' },
+            query: { uploadId: 'upload-1', partNumber: '1' },
+            params: { bucket: 'bucket', key: 'key' },
+            object_sdk: {
+                async upload_multipart() {
+                    return {
+                        etag: 'abc',
+                        create_time: new Date('2020-01-01T00:00:00.000Z'),
+                        checksum_params: {
+                            checksum_algorithm: 'SHA512',
+                            checksum_value: 'part-digest',
+                            checksum_type: 'FULL_OBJECT',
+                        },
+                    };
+                },
+            },
+        }, http_res);
+        assert.strictEqual(reply.CopyPartResult.ETag, '"abc"');
+        assert.strictEqual(reply.CopyPartResult.ChecksumSHA512, 'part-digest');
+        assert.strictEqual(reply.CopyPartResult.ChecksumType, 'FULL_OBJECT');
+    });
+
     mocha.it('sends a full object SHA-512 on PutObject', async function() {
         const data = Buffer.from('put-body');
         const digest = sha512_b64(data);
@@ -153,13 +179,14 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(res.checksum_params, undefined);
     });
 
-    mocha.it('rejects a trailing SHA-512 that does not match and deletes the object', async function() {
+    mocha.it('rejects a trailing SHA-512 before the target stores the object', async function() {
         const data = Buffer.from('put-body');
+        let sent = false;
         const deleted = [];
         const ns = namespace_with({
-            async send(cmd) {
-                await read_stream(cmd.input.Body);
-                return { ETag: '"etag"', ChecksumSHA512: sha512_b64(data), VersionId: 'v1' };
+            async send() {
+                sent = true;
+                return { ETag: '"etag"', VersionId: 'v1' };
             },
             async deleteObject(req) {
                 deleted.push(req);
@@ -180,11 +207,36 @@ mocha.describe('namespace_s3 SHA-512', function() {
             }, {}),
             err => err.rpc_code === 'BAD_DIGEST_CHECKSUM',
         );
-        assert.deepStrictEqual(deleted, [{
-            Bucket: 'target',
-            Key: 'obj',
-            VersionId: 'v1',
-        }]);
+        assert.strictEqual(sent, false);
+        assert.deepStrictEqual(deleted, []);
+    });
+
+    mocha.it('sends a matching trailing SHA-512 after the body is checked', async function() {
+        const data = Buffer.from('put-body');
+        const digest = sha512_b64(data);
+        let request;
+        const ns = namespace_with({
+            async send(cmd) {
+                request = cmd.input;
+                await read_stream(cmd.input.Body);
+                return { ETag: '"etag"', ChecksumSHA512: digest };
+            },
+        });
+        const res = await ns.upload_object({
+            bucket: 'target',
+            key: 'obj',
+            size: data.length,
+            source_stream: buffer_utils.buffer_to_read_stream(data),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                _chunked_decoder: {
+                    get_trailers: () => ['x-amz-checksum-sha512:' + digest],
+                },
+            },
+        }, {});
+        assert.strictEqual(request.ChecksumAlgorithm, 'SHA512');
+        assert.strictEqual(request.ChecksumSHA512, digest);
+        assert.strictEqual(res.checksum_params.checksum_value, digest);
     });
 
     mocha.it('returns SHA-512 from ListParts when the target part has one', async function() {
@@ -322,12 +374,13 @@ mocha.describe('namespace_s3 SHA-512', function() {
         ]);
     });
 
-    mocha.it('rejects a trailing SHA-512 that does not match on UploadPart', async function() {
+    mocha.it('rejects a trailing SHA-512 on UploadPart before the part is stored', async function() {
         const data = Buffer.from('part-body');
+        let uploaded = false;
         const ns = namespace_with({
-            async uploadPart(req) {
-                await read_stream(req.Body);
-                return { ETag: '"etag"', ChecksumSHA512: sha512_b64(data) };
+            async uploadPart() {
+                uploaded = true;
+                return { ETag: '"etag"' };
             },
         });
         await assert.rejects(
@@ -347,5 +400,38 @@ mocha.describe('namespace_s3 SHA-512', function() {
             }, {}),
             err => err.rpc_code === 'BAD_DIGEST_CHECKSUM',
         );
+        assert.strictEqual(uploaded, false);
+    });
+
+    mocha.it('fills an ETag-only SHA-512 complete from ListParts', async function() {
+        let request;
+        const ns = namespace_with({
+            async listParts() {
+                return {
+                    IsTruncated: false,
+                    Parts: [
+                        { PartNumber: 1, ChecksumSHA512: 'digest-1' },
+                        { PartNumber: 2, ChecksumSHA512: 'digest-2' },
+                    ],
+                };
+            },
+            async completeMultipartUpload(req) {
+                request = req;
+                return { ETag: '"etag"', ChecksumSHA512: 'composite', ChecksumType: 'COMPOSITE' };
+            },
+        });
+        await ns.complete_object_upload({
+            bucket: 'target',
+            key: 'obj',
+            obj_id: 'upload-1',
+            multiparts: [
+                { num: 1, etag: 'aaa' },
+                { num: 2, etag: 'bbb' },
+            ],
+        }, {});
+        assert.deepStrictEqual(request.MultipartUpload.Parts, [
+            { PartNumber: 1, ETag: '"aaa"', ChecksumSHA512: 'digest-1' },
+            { PartNumber: 2, ETag: '"bbb"', ChecksumSHA512: 'digest-2' },
+        ]);
     });
 });

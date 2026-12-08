@@ -2,6 +2,9 @@
 'use strict';
 
 const _ = require('lodash');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const util = require('util');
 
 const dbg = require('../util/debug_module')(__filename);
@@ -345,8 +348,9 @@ class NamespaceS3 {
                 throw err;
             }
         } else {
+            const prepared = await read_sha512_trailer_body(params.source_stream, params.checksum_params);
             let count = 1;
-            checksum_hasher = stream_checksum_hasher(params.checksum_params);
+            checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
                 this.stats?.update_namespace_write_stats({
                     namespace_resource_id: this.namespace_resource_id,
@@ -363,17 +367,17 @@ class NamespaceS3 {
             const request = {
                 Bucket: this.bucket,
                 Key: params.key,
-                Body: params.source_stream.pipe(count_stream),
+                Body: prepared.body.pipe(count_stream),
                 ContentLength: params.size,
                 ContentType: params.content_type,
                 ContentMD5: params.md5_b64,
                 StorageClass: params.storage_class,
                 Metadata: params.xattr,
                 Tagging,
-                ...checksum_request_fields(params.checksum_params),
+                ...checksum_request_fields(prepared.checksum_params),
             };
             this._assign_encryption_to_request(params, request);
-             try {
+            try {
                 const cmd = new PutObjectCommand(request);
                 // Capture Date header on this command only
                 cmd.middlewareStack.add(
@@ -398,6 +402,8 @@ class NamespaceS3 {
                 });
                 this._translate_error_code(params, err);
                 throw err;
+            } finally {
+                if (prepared.cleanup) await prepared.cleanup();
             }
         }
         dbg.log0('NamespaceS3.upload_object:', this.bucket, inspect(params), 'res', inspect(res), 'Date', date);
@@ -499,8 +505,9 @@ class NamespaceS3 {
             dbg.log0('NamespaceS3.upload_multipart uploadPartCopy:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.CopyPartResult.ETag);
         } else {
+            const prepared = await read_sha512_trailer_body(params.source_stream, params.checksum_params);
             let count = 1;
-            checksum_hasher = stream_checksum_hasher(params.checksum_params);
+            checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
                 this.stats?.update_namespace_write_stats({
                     namespace_resource_id: this.namespace_resource_id,
@@ -518,10 +525,10 @@ class NamespaceS3 {
                 Key: params.key,
                 UploadId: params.obj_id,
                 PartNumber: params.num,
-                Body: params.source_stream.pipe(count_stream),
+                Body: prepared.body.pipe(count_stream),
                 ContentMD5: params.md5_b64,
                 ContentLength: params.size,
-                ...checksum_request_fields(params.checksum_params),
+                ...checksum_request_fields(prepared.checksum_params),
             };
 
             this._assign_encryption_to_request(params, request);
@@ -536,6 +543,8 @@ class NamespaceS3 {
                 });
                 this._translate_error_code(params, err);
                 throw err;
+            } finally {
+                if (prepared.cleanup) await prepared.cleanup();
             }
             dbg.log0('NamespaceS3.upload_multipart uploadPart:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.ETag);
@@ -578,15 +587,23 @@ class NamespaceS3 {
         await this._prepare_sts_client();
 
         try {
-            // ListParts is a separate permission from complete. An ordinary upload has no
-            // part checksum, so it must complete without that call. The complete request
-            // does not repeat the upload algorithm. A part ChecksumSHA512 is the signal
-            // that this is a SHA-512 complete and a missing part digest should be filled.
-            const fill_missing_sha512 = params.multiparts.some(p => p.checksum_value) &&
-                params.multiparts.some(p => !p.checksum_value);
-            const part_checksums = fill_missing_sha512 ?
-                await this._sha512_checksums_for_complete(params) :
-                undefined;
+            // The complete body does not say whether the upload used SHA-512.
+            // ETag-only parts still need their digests when the target stored them,
+            // which is what UploadPartCopy and an ETag-only client leave out.
+            // ListParts is a separate permission. A denial means this is handled as
+            // an ordinary upload and completed with ETags only.
+            const any_checksum = params.multiparts.some(p => p.checksum_value);
+            let part_checksums;
+            if (params.multiparts.some(p => !p.checksum_value)) {
+                try {
+                    part_checksums = await this._sha512_checksums_for_complete(params);
+                } catch (err) {
+                    // A mixed complete cannot be filled without ListParts.
+                    // An ETag-only complete still has to work when ListParts is not allowed.
+                    if (any_checksum) throw err;
+                    dbg.warn('NamespaceS3.complete_object_upload checksum ListParts failed', err);
+                }
+            }
             const res = await this.s3.completeMultipartUpload({
                 Bucket: this.bucket,
                 Key: params.key,
@@ -1048,6 +1065,44 @@ class NamespaceS3 {
         return by_num;
     }
 
+}
+
+/**
+ * A trailing SHA-512 is not known until the body has been read.
+ * Check it before the target write, so a mismatch does not replace the object or leave a part.
+ * @param {import('stream').Readable} source_stream
+ * @param {object} [checksum_params]
+ */
+async function read_sha512_trailer_body(source_stream, checksum_params) {
+    const pending = checksum_params?.checksum_algorithm === 'SHA512' &&
+        !checksum_params.checksum_value &&
+        checksum_params.checksum_type !== checksum_utils.CHECKSUM_TYPE.COMPOSITE;
+    if (!pending) return { body: source_stream, checksum_params };
+
+    const hasher = checksum_utils.create_checksum_hasher('SHA512');
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nb-sha512-'));
+    const file = path.join(dir, 'body');
+    const cleanup = () => fs.promises.rm(dir, { recursive: true, force: true });
+    try {
+        await stream_utils.pipeline([
+            source_stream,
+            stream_utils.get_tap_stream(data => hasher.update(data)),
+            fs.createWriteStream(file),
+        ]);
+        const verified = checksum_utils.sha512_checksum_params(hasher.digest('base64'), checksum_params);
+        return {
+            body: fs.createReadStream(file),
+            checksum_params: {
+                ...checksum_params,
+                checksum_value: verified.checksum_value,
+                checksum_type: verified.checksum_type,
+            },
+            cleanup,
+        };
+    } catch (err) {
+        await cleanup();
+        throw err;
+    }
 }
 
 /** SHA-512 fields for one body. A composite is not that body's digest, so it is left out. */

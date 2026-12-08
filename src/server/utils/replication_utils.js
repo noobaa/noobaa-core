@@ -2,12 +2,24 @@
 'use strict';
 
 const _ = require('lodash');
+const P = require('../../util/promise');
 const dbg = require('../../util/debug_module')(__filename);
 const SensitiveString = require('../../util/sensitive_string');
 const system_store = require('../system_services/system_store').get_instance();
 const replication_store = require('../system_services/replication_store').instance();
 const prom_reporting = require('../analytic_services/prometheus_reporting');
 const auth_server = require('../common_services/auth_server');
+
+/**
+ * @typedef {typeof REPLICATION_TASK_TYPE.SCAN | typeof REPLICATION_TASK_TYPE.LOG} ReplicationTaskType
+*/
+
+const REPLICATION_TASK_TYPE = Object.freeze({
+    SCAN: 'scan',
+    // TODO: Log-based replication over the queue is not implemented yet
+    LOG: 'log',
+});
+
 
 const PARTIAL_SINGLE_BUCKET_REPLICATION_DEFAULTS = {
     replication_id: '',
@@ -252,7 +264,21 @@ function get_copy_type() {
     return 'MIX';
 }
 
-async function copy_objects(scanner_semaphore, client, copy_type, src_bucket_name, dst_bucket_name, keys_diff_map, replication_id) {
+/**
+ * copy_objects copies one diff by calling the replication server over RPC.
+ * The replication service runs in the bg process, so the server picks the S3 connection the copy runs
+ * through (the endpoint pods, or - when REPLICATION_COPY_USE_LOCAL_ENDPOINT is set - this process's own
+ * local S3 endpoint). See replication_server.copy_objects.
+ * @param {*} scanner_semaphore
+ * @param {*} client
+ * @param {string} copy_type
+ * @param {nb.SensitiveString} src_bucket_name
+ * @param {nb.SensitiveString} dst_bucket_name
+ * @param {nb.BucketDiffKeysDiff | {}} keys_diff_map
+ * @param {string} replication_id
+ */
+async function copy_objects(scanner_semaphore, client, copy_type, src_bucket_name, dst_bucket_name,
+    keys_diff_map, replication_id) {
     const keys_length = Object.keys(keys_diff_map || {});
     if (!keys_length.length) {
         return { num_of_objects: 0, size_of_objects: 0 };
@@ -298,6 +324,68 @@ async function copy_objects(scanner_semaphore, client, copy_type, src_bucket_nam
         }
     }
     return res ?? { num_of_objects: 0, size_of_objects: 0 };
+}
+
+/**
+ * copy_single_object copies a single object version from src_bucket to dst_bucket through the noobaa
+ * S3 connection (copyObject). version_id is undefined to copy the current object.
+ * @param {{ copyObject: Function }} noobaa_con
+ * @param {string} src_bucket
+ * @param {string} dst_bucket
+ * @param {string} key
+ * @param {string} [version_id]
+ * @returns {Promise<any>}
+ */
+function copy_single_object(noobaa_con, src_bucket, dst_bucket, key, version_id) {
+    return noobaa_con.copyObject({
+        Bucket: dst_bucket,
+        CopySource: encodeURI(version_id ? `/${src_bucket}/${key}?versionId=${version_id}` : `/${src_bucket}/${key}`),
+        Key: key,
+    });
+}
+
+/**
+ * copy_keys_diff moves one diff's keys/versions from src to dst through the noobaa S3 connection.
+ * The connection is the endpoint pods' one (replication server RPC handler) or the bg executor's own
+ * local S3 endpoint, so both paths move data identically.
+ * @param {nb.SensitiveString} src_bucket_name
+ * @param {nb.SensitiveString} dst_bucket_name
+ * @param {nb.BucketDiffKeysDiff | {}} keys_diff_map
+ * @param {{ noobaa_con: { copyObject: Function } }} copier
+ * @returns {Promise<{ num_of_objects: number, size_of_objects: number }>}
+ */
+async function copy_keys_diff(src_bucket_name, dst_bucket_name, keys_diff_map, { noobaa_con }) {
+    const copy_res = { num_of_objects: 0, size_of_objects: 0 };
+    const src = src_bucket_name.unwrap();
+    const dst = dst_bucket_name.unwrap();
+    const keys = Object.keys(keys_diff_map);
+    // The concurrency can only be on the keys as the order of the versions matters.
+    await P.map_with_concurrency(100, keys, async key => {
+        const versions = keys_diff_map[key];
+        if (versions.length === 1) {
+            // A single version - copy the current object (no versionId).
+            try {
+                await copy_single_object(noobaa_con, src, dst, key);
+                copy_res.num_of_objects += 1;
+                // Size is in ContentLength (HeadObject) or Size (ListObjectVersions).
+                copy_res.size_of_objects += versions[0].ContentLength || versions[0].Size || 0;
+            } catch (err) {
+                dbg.error('replication_utils copy_keys_diff: got error:', dst, key, err);
+            }
+        } else {
+            // Multiple versions - replicate the oldest version first.
+            for (let i = versions.length - 1; i >= 0; i--) {
+                try {
+                    await copy_single_object(noobaa_con, src, dst, key, versions[i].VersionId);
+                    copy_res.num_of_objects += 1;
+                    copy_res.size_of_objects += versions[i].ContentLength || versions[i].Size || 0;
+                } catch (err) {
+                    dbg.error('replication_utils copy_keys_diff: got error:', dst, key, err);
+                }
+            }
+        }
+    });
+    return copy_res;
 }
 
 //TODO: probably need to handle it also, getting an objects and not keys array
@@ -372,5 +460,7 @@ exports.get_object_md = get_object_md;
 exports.find_src_and_dst_buckets = find_src_and_dst_buckets;
 exports.get_copy_type = get_copy_type;
 exports.copy_objects = copy_objects;
+exports.copy_keys_diff = copy_keys_diff;
 exports.delete_objects = delete_objects;
 exports._denormalize_log_replication_info = _denormalize_log_replication_info;
+exports.REPLICATION_TASK_TYPE = REPLICATION_TASK_TYPE;

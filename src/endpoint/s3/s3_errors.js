@@ -675,6 +675,7 @@ S3Error.RPC_ERRORS_TO_S3 = Object.freeze({
     NO_SUCH_OBJECT_LOCK_CONFIGURATION: S3Error.NoSuchObjectLockConfiguration,
     OBJECT_LOCK_CONFIGURATION_NOT_FOUND_ERROR: S3Error.ObjectLockConfigurationNotFoundError,
     INVALID_REQUEST: S3Error.InvalidRequest,
+    ENTITY_TOO_LARGE: S3Error.EntityTooLarge,
     NOT_IMPLEMENTED: S3Error.NotImplemented,
     INVALID_ACCESS_KEY_ID: S3Error.InvalidAccessKeyId,
     DEACTIVATED_ACCESS_KEY_ID: S3Error.InvalidAccessKeyId,

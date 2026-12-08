@@ -70,9 +70,9 @@ const nsfs_node_config_schema = {
             maximum: 2147483647,
             doc: 'max time (ms) one GET response chunk may wait for the client socket to drain ' +
                 'before the connection is torn down and its nsfs buffer-pool buffers are released. ' +
-                '0 disables (default). Guards the nsfs buffer pool against stalled readers, but also ' +
+                '0 disables. Guards the nsfs buffer pool against stalled readers, but also ' +
                 'cuts off clients slower than one buffer per this interval. ' +
-                'Range 0 - 2147483647. hot reload'
+                'Range 0 - 2147483647. hot reload; default is 10 minutes.'
         },
         NSFS_OPEN_READ_MODE: {
             type: 'string',

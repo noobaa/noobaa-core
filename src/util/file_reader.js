@@ -7,6 +7,7 @@ const config = require('../../config');
 const nb_native = require('./nb_native');
 const stream_utils = require('./stream_utils');
 const native_fs_utils = require('./native_fs_utils');
+const FileWriter = require('./file_writer');
 
 /** @typedef {import('./buffer_utils').MultiSizeBuffersPool} MultiSizeBuffersPool */
 
@@ -153,6 +154,8 @@ class FileReader extends stream.Readable {
                     'read_into_stream: target stream closed');
             }
         };
+        const is_file_writer = target_stream instanceof FileWriter;
+        const timeout = is_file_writer ? 0 : config.NSFS_GET_DRAIN_TIMEOUT;
 
         try {
             while (this.pos < this.end) {
@@ -204,7 +207,7 @@ class FileReader extends stream.Readable {
                     // connection. wait_drain also rejects if the target closes first, so this
                     // can never hang on a dead connection while holding a buffer.
                     drain_promise = stream_utils.wait_drain(target_stream,
-                        { signal: this.signal, timeout: config.NSFS_GET_DRAIN_TIMEOUT });
+                        { signal: this.signal, timeout });
                     drain_promise.catch(() => undefined); // this avoids UnhandledPromiseRejection
                 }
             }

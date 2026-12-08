@@ -207,7 +207,7 @@ describe('nsfs GET buffer release', () => {
         expect(free_buffers(pool)).toBe(POOL_BUFFERS);
     });
 
-    // NSFS_GET_DRAIN_TIMEOUT bounds that stall. Default is 0 (off), because the
+    // NSFS_GET_DRAIN_TIMEOUT bounds that stall. Because the
     // timer restarts per chunk, so any value also caps the slowest client the
     // endpoint will serve.
     it('with NSFS_GET_DRAIN_TIMEOUT tears down a stalled reader and returns its buffers', async () => {

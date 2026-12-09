@@ -250,4 +250,67 @@ mocha.describe('system_store', function() {
         assert.strictEqual(seed_account.name.unwrap(), existing_account_name);
     });
 
+    // DFBUGS-12607: refresh() runs as RPC middleware on every request. In the
+    // START_REFRESH_THRESHOLD tier it used to call `this.load().catch(_.noop)` unconditionally,
+    // so a load that never settles collected a new queued load on every request - one incident
+    // accumulated 11,688 of them.
+    mocha.describe('background load guard', function() {
+
+        // The constructor schedules an initial load ~100ms later (initial_load -> P.delay(100) ->
+        // initial_load_from_mount -> load). Left alone it would take _load_serial, or call a
+        // test's load() stub, in the middle of a test. The delayed call resolves
+        // initial_load_from_mount off the instance, so stubbing it here disarms it.
+        function make_store() {
+            const store = new SystemStore({ source: SOURCE.DB, skip_define_for_tests: true });
+            store.initial_load_from_mount = async () => undefined;
+            return store;
+        }
+
+        mocha.it('should keep only one background load in flight', async function() {
+            const store = make_store();
+            let calls = 0;
+            let finish_load;
+            store.load = () => {
+                calls += 1;
+                return new Promise(resolve => { finish_load = resolve; });
+            };
+
+            const first = store._start_background_load();
+            store._start_background_load();
+            store._start_background_load();
+
+            assert.strictEqual(calls, 1, `expected a single load, got ${calls}`);
+            assert.ok(store._background_load, 'latch should be held while the load is in flight');
+
+            finish_load();
+            await first;
+
+            assert.strictEqual(store._background_load, undefined,
+                'latch must be cleared once the load settles');
+
+            // a later refresh must be able to start a fresh load
+            store._start_background_load();
+            assert.strictEqual(calls, 2, 'a new load should start after the previous one settled');
+            finish_load();
+        });
+
+        mocha.it('should clear the latch when the background load rejects', async function() {
+            const store = make_store();
+            let calls = 0;
+            store.load = () => {
+                calls += 1;
+                return Promise.reject(new Error('load failed'));
+            };
+
+            // must not reject - refresh() callers rely on this being fire-and-forget
+            await store._start_background_load();
+
+            assert.strictEqual(store._background_load, undefined,
+                'a rejected load must not latch _background_load permanently');
+
+            await store._start_background_load();
+            assert.strictEqual(calls, 2, 'a failed load must not block later attempts');
+        });
+    });
+
 });

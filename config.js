@@ -1468,6 +1468,12 @@ config.S3_TABLES_ADMISSION_TIMEOUT_MS = 30 * 1000;
 // cap takes a few seconds, so this only catches a defect - one that would otherwise hold
 // the fork's one worker, and its commit's reservation, for good.
 config.S3_TABLES_TRANSFORM_TIMEOUT_MS = 60 * 1000;
+// How long an admitted commit may take to deliver its request body (§8.3). The commit's
+// reservation is held while the body is read, so a client that stalls mid-body holds
+// it; past this the read fails, the commit is refused and the reservation released.
+// The endpoint's requestTimeout (300 s) is the only other bound. Never longer than
+// S3_TABLES_ADMISSION_TIMEOUT_MS: the commit path uses the shorter of the two.
+config.S3_TABLES_BODY_READ_TIMEOUT_MS = 20 * 1000;
 
 /////////////////////////
 ///  OBJECT_SERVICES  ///

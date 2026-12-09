@@ -943,6 +943,7 @@ operator from an annotation on the NooBaa CR.
 | Commit memory budget | `config.S3_TABLES_MEM_FRACTION = 0.25` - share of each fork's memory for the worker heap, its index and in-flight commit buffers; revisit against §12 test 19 | §8.3 |
 | Commit admission wait | `config.S3_TABLES_ADMISSION_TIMEOUT_MS = 30 s` - how long a commit waits for room in the memory budget before `429`; a commit arriving while a whole budget already waits gets the `429` at once | §8.3 |
 | Transform deadline | `config.S3_TABLES_TRANSFORM_TIMEOUT_MS = 60 s` - how long one transform may run before its worker is terminated and the commit fails with `409` (`TransientFailure`) | §8.3 |
+| Body read deadline | `config.S3_TABLES_BODY_READ_TIMEOUT_MS = 20 s` - how long an admitted commit may take to deliver its body before it fails `400` and releases its reservation; never longer than the admission wait | §8.3 |
 | Metadata size limits | `config.S3_TABLES_MAX_METADATA_PARSE_BYTES = 50 MB` - the most the catalog reads or writes, and what the commit buffer budget is sized against; `config.S3_TABLES_MAX_METADATA_BYTES = 50 MB` - growth cap: a larger document is written only if it did not grow | §8.1, §8.3 |
 | Parse caps | `config.S3_TABLES_MAX_PARSED_BYTES = 1 MiB` - the most of a stored document one commit parses; `config.S3_TABLES_MAX_COMMIT_BYTES = 1 MiB` - the commit request body; `config.S3_TABLES_MAX_RAW_ELEMENTS = 1,000,000` - elements in a document's large arrays. The worker heap is sized from them | §8.1, §8.3 |
 | TLS-configurable list | add `'TABLES'` | `config.js:81-88` |
@@ -1006,7 +1007,10 @@ and its query parameters - against the Apache Iceberg REST OpenAPI spec, pinned 
 Iceberg release, before the SDK acts on it. Query parameters are validated before the
 SDK is called. A body is validated when it is read, and `updateTable`'s body is read
 only once the commit is admitted (§8.3): the facade hands the SDK a reader for the body,
-and that reader verifies the digest and validates the shape. Semantic rules stay where they are: in the
+and that reader verifies the digest. `updateTable`'s shape is validated in the worker,
+beside the transform, because its body is the one a commit reads under admission and
+the worker parses it anyway (§8.3); the other three bodies are small and are validated
+where they are read. Semantic rules stay where they are: in the
 facade for AWS dialect refusals, and in the SDK and the metadata engine for everything
 that depends on table state.
 
@@ -2088,7 +2092,7 @@ likely way to corrupt a user's table.
 | allow-list | unknown update action or requirement type | **`400`** | no - required by the REST spec, which states servers "are required to fail with a 400 status code if any unknown updates or requirements are received" |
 | auth | bad signature, no permission | `403` | no |
 | pointer read | no such table or namespace | `404` | no |
-| metadata fetch | `If-Match` fails - current `metadata.json` was modified outside the catalog | **`409`** | **definitely not** - the table needs operator attention; counted as `metadata_integrity_failures`. The client's reload then fails with `503` |
+| metadata fetch | `If-Match` fails - current `metadata.json` was modified outside the catalog | **`409`** | **definitely not** - the table needs operator attention; counted as `s3_tables_metadata_integrity_failures`. The client's reload then fails with `503` |
 | transform | the document or the request is over a size limit or a parse cap (§8.1) | `400` | no |
 | requirement check | assertion false | **`409`** | no - reload, rebase, retry |
 | transform | worker died | **`409`** | **definitely not** - the transform is pure |
@@ -2167,7 +2171,8 @@ leaves one `metadata.json` of a few kilobytes to a few megabytes - the price of 
 crash-safety property. `DeleteTable` likewise removes the pointer without purging
 data files. Reclaiming both belongs to deferred maintenance work, which needs Avro
 manifest *reading* to compute reachability - something nothing in this design does.
-Two counters ship instead, `commit_conflicts` and `orphaned_metadata_writes`, so the
+Two counters ship instead, `s3_tables_commit_conflicts` and
+`s3_tables_orphaned_metadata_writes`, so the
 preview tells us whether the rate is interesting.
 
 ## 8. The metadata engine
@@ -2786,8 +2791,11 @@ commit that does not fit waits for a bounded time and is then rejected as `Throt
   past it Node closes the socket, the read throws, and `admit()` releases the
   reservation as it does on any throw - a client that disconnects is released the
   same way. 300 s is long for a charge that can be 100 MB, so the commit path adds a
-  body read deadline of its own, separate from the admission timeout and no longer
-  than it ([implementation plan](s3-tables-implementation-plan.md), story 12).
+  body read deadline of its own, `config.S3_TABLES_BODY_READ_TIMEOUT_MS` (20 s),
+  separate from the admission timeout and never longer than it. A client that stalls
+  past it fails `InvalidRequest`; one that disconnects fails `TransientFailure`. The
+  reader stops buffering but leaves the socket to the facade, so the error can still
+  be rendered.
 - **A body with no `Content-Length` is charged the request body limit.** A chunked
   request does not state its size, so the charge is the most the facade would accept:
   `S3_TABLES_MAX_COMMIT_BYTES`, 1 MiB (§8.1). The reader enforces the limit while it
@@ -2812,26 +2820,28 @@ commit that does not fit waits for a bounded time and is then rejected as `Throt
   could satisfy would block every waiter behind it until it timed out. The sizes are
   already known, so it costs no read.
 
-*Open for story 12.* Three questions are left to the first real call site, which is
-`commit_table`:
+*Settled by story 12a.* Three questions were left to the first real call site,
+`s3_tables_commit_path.js`:
 
-- **What the facade's shape validation costs on the main thread.** It parses the
+- **What the facade's shape validation costs on the main thread.** It would parse the
   request body there, and the heap that needs follows the number of JSON values, not
   the bytes: at the 1 MiB body limit the worst case is about 80 MB, in one native call
-  on the event loop. Either the limit is acceptable as it is for that parse, or the
-  shape check moves into the worker with the transform.
-- **Where the semaphore lives.** It is in `s3_tables_commit_worker_host.js`, beside the
-  heap limit it is carved from, while every caller is in `s3_table_sdk`. The alternative
-  is to extract the whole budget - sizing, semaphore and both admission checks - into
-  its own module that the host and the SDK each consume.
-- **What a commit does when the pointer moved while it waited.** The size has to be
-  known before admission, so the pointer read that finds it comes first. A commit can
-  then wait up to the timeout, and another commit can move the pointer meanwhile.
-  Fetching and transforming the document it sized would spend the reservation on a
-  commit that must lose the swap. The commit path has to read the pointer again once
-  admitted; what it does when the location changed - start over with the new size, or
-  fail as `CommitConflict` - is decided there, together with where the per-table
-  commit serialization (§14) sits relative to admission.
+  on the event loop - the stall the worker exists to avoid. So `updateTable`'s shape
+  check runs in the worker with the transform, which parses the body anyway, and the
+  body reader returns bytes only (§3.8).
+- **Where the semaphore lives.** It stays in `s3_tables_commit_worker_host.js`. Its
+  budget is what is left of one derivation that also sizes the worker heap and the
+  index, and the commit path needs only `admit(bytes, fn)`; extracting it would split
+  that derivation across two modules for nothing at the call site.
+- **What a commit does when the pointer moved while it waited.** It reads the pointer
+  again once admitted. Unchanged, it carries on. Moved, it stats the new document: no
+  larger than the one charged, it carries on against it; larger, it fails as
+  `CommitConflict` - no second admission and no loop, since a table that moves faster
+  than a commit is admitted is contended and the client's retry is the back-off. The
+  per-table commit serialization (§7.1) sits **outside** admission: a commit queued
+  behind another on the same table holds no reservation, and its wait is bounded by
+  the admission timeout too. With the lock outside, only another fork or pod can move
+  the pointer during the wait.
 
 **The budget is per fork, carved from a shared pod.** Every fork has its own worker
 and its own admission limit, so sizing each from the pod's memory limit would let N

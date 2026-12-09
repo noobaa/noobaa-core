@@ -47,12 +47,13 @@ Short, time-boxed investigations whose findings unblock a story. Details in
 | 9 | [Metadata engine worker](#9-metadata-engine-worker) | 7 |
 | 10 | [`s3_table_sdk`: skeleton, authorization, table buckets, namespaces](#10-s3_table_sdk-skeleton-authorization-table-buckets-namespaces) | 4, 5, 6b |
 | 11 | [`s3_table_sdk`: table CRUD](#11-s3_table_sdk-table-crud) | 7, 10 |
-| 12 | [Commit path (`commit_table`)](#12-commit-path-commit_table) | 6b, 8, 9, 11 |
+| 12a | [Commit path: the commit protocol](#12a-the-commit-protocol) | 8, 9 |
+| 12b | [Commit path: `commit_table`](#12b-commit_table-in-s3_table_sdk) | 6b, 11, 12a |
 | 13 | [IRC facade: config, namespaces, tables](#13-irc-facade-config-namespaces-tables) | 2, 11 |
-| 14 | [IRC facade: `updateTable`](#14-irc-facade-updatetable) | 12, 13 |
+| 14 | [IRC facade: `updateTable`](#14-irc-facade-updatetable) | 12b, 13 |
 | 15 | [S3Tables facade: router, errors, table buckets](#15-s3tables-facade-router-errors-table-buckets) | 2, 10, Spike B |
 | 16 | [S3Tables facade: namespaces and tables](#16-s3tables-facade-namespaces-and-tables) | 11, 15 |
-| 17 | [`UpdateTableMetadataLocation`](#17-updatetablemetadatalocation) | 12, 14, 16, Spike B |
+| 17 | [`UpdateTableMetadataLocation`](#17-updatetablemetadatalocation) | 12b, 14, 16, Spike B |
 | 18 | [Differential conformance CI](#18-differential-conformance-ci) | 14 |
 | 19 | [Client matrix CI](#19-client-matrix-ci) | 14, 17 |
 | 20 | [User documentation](#20-user-documentation) | 19 |
@@ -78,7 +79,9 @@ other - so they can run start to finish in parallel. The tracks join in two plac
 
 - **Story 11** needs track C's engine (7) to build a new table's initial metadata.
 - **Story 12**, the commit path, needs tracks B (6b, 11) and C (8, 9) - v3 row lineage
-  included, because the default format-version cap is 3.
+  included, because the default format-version cap is 3. It is split so the join is
+  small: **12a**, the commit protocol against injected collaborators, needs track C
+  only; **12b** wires it to track B's store and SDK.
 
 Everything after that - the facades (13-17) and hardening (18-20) - builds on the
 joined result. Track A only becomes a hard dependency at the facades (13, 15). The
@@ -111,21 +114,22 @@ flowchart LR
     end
 
     S7 --> S11
-    S6b --> S12["12 Commit path"]
-    S8 --> S12
-    S9 --> S12
-    S11 --> S12
+    S8 --> S12a["12a Commit protocol"]
+    S9 --> S12a
+    S6b --> S12b["12b commit_table"]
+    S11 --> S12b
+    S12a --> S12b
 
     S2 --> S13["13 IRC: CRUD"]
     S11 --> S13
-    S12 --> S14["14 IRC: updateTable"]
+    S12b --> S14["14 IRC: updateTable"]
     S13 --> S14
     S2 --> S15["15 S3Tables: buckets"]
     S10 --> S15
     S11 --> S16["16 S3Tables: tables"]
     S15 --> S16
     SB --> S17
-    S12 --> S17["17 UpdateTableMetadataLocation"]
+    S12b --> S17["17 UpdateTableMetadataLocation"]
     S14 --> S17
     S16 --> S17
 
@@ -294,14 +298,22 @@ core release that contains every story above - never before.
   `CreateTable` / `RenameTable` part of [test 21] pass; rename moves no bytes; a load
   of an overwritten `metadata.json` fails.
 
-**12. Commit path (`commit_table`)**
-- Scope: uncached pointer read → fetch bytes with `If-Match` → worker transform →
-  write `metadata.json` → `_swap_pointer` storing the new location and ETag ([§7.1]);
-  per-table `KeysSemaphore`; [§7.2] error classification; `commit_conflicts`,
-  `orphaned_metadata_writes` and `metadata_integrity_failures` counters, reported
-  through the endpoint's Prometheus report ([§7.2], [§7.4]).
-- Done when: [test 2] (cross-fork), [test 4], [test 5] (SDK level), [test 18], the
-  integrated half of [test 19] and the commit half of [test 16] pass.
+**12a. Commit path: the commit protocol**
+- Scope: the declarative commit against injected collaborators - pointer read → stat
+  and admit → re-read the pointer → read the body → fetch bytes with `If-Match` →
+  worker transform → write `metadata.json` → swap storing the new location and ETag
+  ([§7.1]); per-table `KeysSemaphore`; [§7.2] error classification; the bounded body
+  reader; the three commit counters, reported through the endpoint's Prometheus
+  report ([§7.2], [§7.4]).
+- Done when: [test 4], [test 5] (SDK level), [test 18] and [test 2] (forks simulated
+  in one process) pass against an in-memory store with a real compare-and-swap.
+
+**12b. Commit path: `commit_table` in `s3_table_sdk`**
+- Scope: `commit_table` building the commit context (story 11), authorizing (story
+  10), adapting `BucketSpaceNB` and `object_sdk` - as the table bucket's owner - to
+  12a's interfaces ([§7.1]).
+- Done when: [test 2] (cross-fork), [test 18] against a real overwrite, the integrated
+  half of [test 19] and the commit half of [test 16] pass.
 
 ### Facades
 
@@ -1096,68 +1108,103 @@ Acceptance criteria:
 
 ### 12. Commit path (`commit_table`)
 
-*Depends on: 6b, 8, 9, 11 · Design: [§3.3], [§3.4], [§7.1], [§7.2], [§7.4]*
+*Design: [§3.3], [§3.4], [§7.1], [§7.2], [§7.4], [§8.3]*
+
+Story 12 joins tracks B and C, and track B was not done when track C was. So it is
+split in two: **12a** is the whole commit protocol, written against interfaces and
+tested against an in-memory store; **12b** connects it to the real store and SDK. 12a
+owns every step order and every error classification, so 12b is wiring.
+
+#### 12a. The commit protocol
+
+*Depends on: 8, 9*
 
 Work:
-- Implement the declarative commit: fresh pointer read, fetch current metadata bytes
-  conditional on the stored ETag, transform in the worker, write a new uniquely named
-  `metadata.json`, swap on the version token - storing the new file's ETag with the
-  new location.
-- **Take admission before reading the request body or fetching the document**
-  ([§8.3]): read the current document's size - `read_object_md`, or the pointer record
-  if story 6a adds a size column - add the body's `Content-Length`, or the request
-  body limit when there is none, and charge the engine's byte budget with twice the
-  sum - the output is at most as large as both inputs together.
-  Then read the body through the reader the facade passed in, and fetch the document,
-  both *inside* the reservation. Reserving after a read bounds nothing, because the
-  buffer already exists. The whole commit runs inside the host's `admit(bytes, fn)`,
-  which releases however `fn` exits and throws on a size that is not a number.
-- **Enforce the request body limit** (`S3_TABLES_MAX_COMMIT_BYTES`, [§8.1]) in the
-  reader, and decide whether the facade's shape validation may parse a body of that
-  size on the main thread or moves into the worker ([§8.3]).
-- **Bound the body read in time** ([§8.3]). The reservation is held through the read,
-  and the only bound today is the endpoint's 300 s `requestTimeout`. Add a deadline of
-  its own (a new `S3_TABLES_BODY_READ_TIMEOUT_MS`, no longer than the admission
-  timeout) that fails the read, so `admit()` releases. Test a client that stalls
-  mid-body and one that disconnects: both release the reservation.
-- **Read the pointer again once admitted** ([§8.3]). The commit may have waited up to
-  the admission timeout, and the pointer may have moved. Decide here what a moved
-  pointer means - start over with the new size, or fail as a commit conflict - and
-  where the per-table serialization below sits relative to admission.
-- **Decide where the admission semaphore belongs.** Story 9 left it in `s3_tables_commit_worker_host.js`,
-  beside the heap limit it is carved from, while every caller is here in the SDK. The
-  alternative is to extract sizing, semaphore and both admission checks into their own
-  module that the host and the SDK each consume. This story is the first real call
-  site, so it is the one that can judge: if `commit_table` reads naturally with the
-  budget as its own collaborator, move it; the pieces move as a unit.
-- Serialize commits to the same table within a fork, so same-fork races fail before
-  writing an orphan.
-- Classify every failure per the [§7.2] table. On a commit, `500` only for an
-  unobserved swap and never `503` - Iceberg's Java client reads `503` as commit state
-  unknown. Provable no-ops are rendered as definitely not committed: `409` for a
-  transient failure or a failed ETag match (which also needs operator attention), `429`
-  for admission rejection.
-- Return the new location and metadata without re-parsing.
-- Refuse commits where the persistence layer cannot perform a conditional swap.
-- Add counters for commit conflicts, orphaned metadata writes and metadata integrity
-  failures, and report them through the endpoint's existing Prometheus report
-  (`noobaa_endpoint_report.js`), so an operator can read the rates §14 relies on.
-- Run all catalog object I/O as the table bucket's owner account, after the SDK's
-  `s3tables:` authorization ([§7.1]).
+- **`s3_tables_commit_path.js`: `CommitPath.commit()`**, with the pointer store, the
+  `metadata.json` I/O and the worker host passed in. The store contract is 6b's swap:
+  `update_table_metadata_location` returns `swapped`, `not_swapped` or `no_such_table`,
+  and a throw means the outcome is unknown.
+- **Admission before either input is read** ([§8.3]): read the pointer, stat the
+  current document (`read_object_md` in 12b) - its size, and its ETag checked against
+  the pointer's - add the body's `Content-Length`, or the body limit when there is
+  none, and run the rest inside the host's `admit(bytes, fn)`.
+- **Read the pointer again once admitted.** If the version token is unchanged, carry
+  on. If it moved, stat the new document: carry on against it when it is no larger
+  than the one charged, otherwise fail as `CommitConflict`. No second admission and no
+  loop - a table that moves faster than a commit can be admitted is contended, and the
+  client's retry is the back-off.
+- **The bounded body reader** (`s3_tables_commit_body.js`): the size limit while it
+  reads, a deadline of its own (`S3_TABLES_BODY_READ_TIMEOUT_MS`, 20 s, capped at the
+  admission timeout), and the payload digest when the signature covers it. A stalled
+  client fails `InvalidRequest`; a disconnect fails `TransientFailure`; either way
+  `admit()` releases. The facade passes `stream_body(req, ...)` in place of the bytes.
+- **A unique file name** `<location>/metadata/<5-digit version>-<uuid>.metadata.json`
+  ([§3.3]), written unconditioned; the swap decides.
+- **Per-table serialization outside admission**: a `KeysSemaphore(1)` per table, taken
+  before the pointer read, so a queued commit holds no reservation and, when it runs,
+  reads what the previous one left. Its wait is bounded by the admission timeout and
+  refused as `Throttled`.
+- **[§7.2] classification in one place**: semantic errors pass through; anything else
+  before the swap is `TransientFailure`; a throw or an unknown reply from the swap is
+  `CommitStateUnknown` - the only source of it.
+- **Refuse commits** when the store does not declare `supports_table_pointer_swap`.
+- **Three counters** on the endpoint report: `s3_tables_commit_conflicts`,
+  `s3_tables_orphaned_metadata_writes`, `s3_tables_metadata_integrity_failures`.
+
+Decisions this story was asked to make ([§8.3]):
+- **The admission semaphore stays in `s3_tables_commit_worker_host.js`.** Its budget is
+  what is left of one derivation that also sizes the worker heap and index, and the
+  commit path needs only `admit(bytes, fn)`. Moving it would split that derivation
+  across two modules for no gain at the call site.
+- **The `updateTable` shape check moves into the worker.** At the 1 MiB body limit a
+  main-thread `JSON.parse` can need about 80 MB of heap in one native call - the stall
+  the worker exists to avoid - and the worker parses the body anyway. Story 14 adds the
+  validator there; the reader returns bytes only.
+- **A pointer that moved while waiting** is handled as above: proceed when the charge
+  still covers it, `CommitConflict` otherwise.
+
+Acceptance criteria:
+- [test 5] (SDK level): every [§7.2] row produces the expected semantic error, with
+  nothing written before a failure that precedes the write, and the pointer unchanged
+  on every failure.
+- [test 4]: a crash between the metadata write and the swap leaves the table loading at
+  the previous version, and the next commit builds on it.
+- [test 18]: a current `metadata.json` overwritten over S3 fails the commit with the
+  metadata integrity error, counted, before admission; an overwrite between the stat
+  and the read is caught by `If-Match`.
+- [test 2], in one process: N `CommitPath` instances - forks without a shared lock -
+  racing over M rounds give exactly one success per round, and every retry lands.
+- Same-fork commits to one table run one at a time, without conflicts.
+- A client that stalls mid-body, and one that disconnects, release the reservation.
+- All three counters increase when their events occur and appear in the endpoint's
+  Prometheus report.
+
+#### 12b. `commit_table` in `s3_table_sdk`
+
+*Depends on: 6b, 11, 12a*
+
+Work:
+- Add `commit_table` to `s3_table_sdk`: resolve the pointer by namespace and name
+  (story 11), authorize `s3tables:PutTableData` (story 10), build the commit context
+  (story 11) and call `CommitPath.commit()` on **one `CommitPath` per process**,
+  built on the process's host - the per-table lock lives in the instance, so one per
+  request would serialize nothing.
+- Adapt `BucketSpaceNB`'s `get_table` and `update_table_metadata_location` (6b) to the
+  pointer store, and `object_sdk` - `read_object_md`, `read_object_stream` with
+  `If-Match`, `upload_object` - to the `metadata.json` I/O, all as the table bucket's
+  owner account ([§7.1]). Map an `If-Match` failure or a missing object to
+  `MetadataIntegrity`.
+- **If 6a adds a `metadata_size` column**, the stat before admission becomes the
+  pointer read; the stat's ETag check then moves to the `If-Match` read alone.
 
 Acceptance criteria:
 - [test 2]: N clients racing over M rounds across forks give exactly one success per
   round; every retry lands; sequence numbers and snapshot log are correct at the end.
-- [test 4]: a crash between the metadata write and the swap leaves the table loading at
-  the previous version.
-- [test 5] (SDK level): every [§7.2] row produces the expected semantic error.
 - [test 18]: after the current `metadata.json` is overwritten over S3, both load and
   commit fail with the metadata integrity error and nothing is committed.
 - [test 19], integrated half: concurrent commits at the 50 MB cap, spread across every
   fork while ordinary S3 traffic runs, are rejected by admission control before the
   forks together reach the pod's memory limit (the worker half is story 9).
-- All three counters increase when their events occur and appear in the endpoint's
-  Prometheus report.
 - [test 16], commit half: the commit suite passes with and without a local metadata
   server.
 
@@ -1211,7 +1258,7 @@ Acceptance criteria:
 
 ### 14. IRC facade: `updateTable`
 
-*Depends on: 12, 13 · Design: [§7], [§7.2], [§7.3]*
+*Depends on: 12b, 13 · Design: [§7], [§7.2], [§7.3]*
 
 Work:
 - Route `updateTable` to the commit path.
@@ -1220,9 +1267,12 @@ Work:
   409, throttled 429, unknown state 500, unknown action 400 - never 503.
 - Enforce the request size limit before buffering the body.
 - Do not read `updateTable`'s body in the facade. Verify SigV4 from the headers
-  ([§3.6]), then pass the SDK a reader that reads the body as bytes, stops at the
-  size limit, checks the digest against the signed payload hash and validates the
-  shape ([§3.8]). The SDK calls it once the commit is admitted ([§8.3]).
+  ([§3.6]), then pass the SDK `stream_body(req, ...)` from story 12a, which reads the
+  body as bytes, stops at the size limit and checks the digest against the signed
+  payload hash. The SDK calls it once the commit is admitted ([§8.3]).
+- Validate `updateTable`'s shape ([§3.8]) **in the worker**, beside the transform, not
+  on the main thread - story 12a's decision: at the 1 MiB body limit one main-thread
+  parse can need about 80 MB of heap.
 
 Acceptance criteria:
 - A full PyIceberg lifecycle passes: create, append, scan, append, add column, set
@@ -1291,7 +1341,7 @@ Acceptance criteria:
 
 ### 17. `UpdateTableMetadataLocation`
 
-*Depends on: 12, 14, 16, [Spike B](#spike-b-aws-catalog-client-library-arn-check) · Design: [§3.3], [§6.1.4], [§6.3], [§7.2], [§15]*
+*Depends on: 12b, 14, 16, [Spike B](#spike-b-aws-catalog-client-library-arn-check) · Design: [§3.3], [§6.1.4], [§6.3], [§7.2], [§15]*
 
 Story 14 is a dependency because the acceptance criteria compare the imperative commit
 with the IRC path: IRC visibility, identical rejection, and commits over both

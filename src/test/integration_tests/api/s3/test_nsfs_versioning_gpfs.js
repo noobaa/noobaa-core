@@ -12,7 +12,7 @@ const nb_native = require('../../../../util/nb_native');
 const size_utils = require('../../../../util/size_utils');
 const NamespaceFS = require('../../../../sdk/namespace_fs');
 const buffer_utils = require('../../../../util/buffer_utils');
-const { get_process_fs_context } = require('../../../../util/native_fs_utils');
+const { get_process_fs_context, get_bucket_tmpdir_full_path } = require('../../../../util/native_fs_utils');
 
 const XATTR_VERSION_ID = 'user.noobaa.version_id';
 const XATTR_PREV_VERSION_ID = 'user.noobaa.prev_version_id';
@@ -47,6 +47,7 @@ mocha.describe('namespace_fs gpfs- versioning', async function() {
     const key = 'key3.txt';
     const gpfs_bucket_path = `${gpfs_root_path}/${gpfs_nsr}/${gpfs_bucket}`;
     const versions_path = path.join(gpfs_bucket_path, '.versions/');
+    const uploads_path = path.join(get_bucket_tmpdir_full_path(gpfs_bucket_path, '1'), 'uploads');
     let second_put_ver_id;
     const dummy_object_sdk = make_dummy_object_sdk(true);
     const ns_obj = new NamespaceFS({ bucket_path: gpfs_bucket_path, bucket_id: '1', namespace_resource_id: undefined, fs_backend: 'GPFS' });
@@ -150,6 +151,9 @@ mocha.describe('namespace_fs gpfs- versioning', async function() {
 
         // .versions/ exist
         await fs_utils.file_must_exist(versions_path);
+        // on GPFS the delete marker is created as a tmpfile in .versions/ and published with
+        // linkfileat - the bucket wide tmpdir uploads/ dir should never be created
+        await fs_utils.file_must_not_exist(uploads_path);
         // find second latest version and compare with the latest before the put
         const new_second_latest_version_id_by_stat = await find_max_version_past(gpfs_bucket_path, key, '', [delete_marker_version_id]);
         assert.equal(latest_version.version_id, new_second_latest_version_id_by_stat);

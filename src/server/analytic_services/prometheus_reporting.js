@@ -78,24 +78,23 @@ function get_disk_usage_report(statfs_map) {
 }
 
 function setup_statfs_monitor() {
-    // avoid piling up statfs calls on the threadpool when a path is hanging
-    let in_progress = false;
+    // avoid piling up statfs calls on the threadpool when a path is hanging.
+    // tracked per path so a hanging path does not block updates of the healthy ones.
+    const pending_paths = new Set();
     setInterval(async () => {
-        if (in_progress) return;
-        in_progress = true;
-        try {
-            const fs_context = get_process_fs_context();
-            await Promise.all(config.NSFS_GLACIER_METRICS_STATFS_PATHS?.map(async path => {
-                try {
-                    nsfs_metrics_statfs_path_cache[path] = await nb_native().fs.statfs(fs_context, path);
-                    dbg.log4('updated \'nsfs_metrics_statfs_path_cache\' with', nsfs_metrics_statfs_path_cache);
-                } catch (error) {
-                    dbg.warn('failed to updated \'nsfs_metrics_statfs_path_cache\':', error);
-                }
-            }) || []);
-        } finally {
-            in_progress = false;
-        }
+        const fs_context = get_process_fs_context();
+        await Promise.all(config.NSFS_GLACIER_METRICS_STATFS_PATHS?.map(async path => {
+            if (pending_paths.has(path)) return;
+            pending_paths.add(path);
+            try {
+                nsfs_metrics_statfs_path_cache[path] = await nb_native().fs.statfs(fs_context, path);
+                dbg.log4('updated \'nsfs_metrics_statfs_path_cache\' with', nsfs_metrics_statfs_path_cache);
+            } catch (error) {
+                dbg.warn('failed to updated \'nsfs_metrics_statfs_path_cache\':', error);
+            } finally {
+                pending_paths.delete(path);
+            }
+        }) || []);
     }, config.NSFS_GLACIER_METRICS_STATFS_INTERVAL).unref();
 }
 

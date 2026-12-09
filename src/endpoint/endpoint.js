@@ -726,6 +726,11 @@ async function fork_message_request_handler(msg) {
         );
     } catch (err) {
         dbg.error('fork_message_request_handler: failed to start fork health server on port', msg.health_port, err);
+        // primary: propagate so main() reports the crash instead of reporting a successful start.
+        if (cluster.isPrimary) throw err;
+        // worker: already reported ready to the primary, so exit and let the primary restart it
+        // (see cluster.on('exit') in fork_utils.start_workers).
+        process.exit(1);
     }
 }
 

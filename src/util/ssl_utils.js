@@ -25,7 +25,7 @@ class CertInfo extends EventEmitter {
     async file_notification(event, filename) {
         try {
             const cert_on_disk = await _read_ssl_certificate(this.dir);
-            if (this.cert.key === cert_on_disk.key) {
+            if (this.cert.key === cert_on_disk.key && this.cert.cert === cert_on_disk.cert) {
                 return;
             }
 

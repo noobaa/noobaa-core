@@ -68,8 +68,9 @@ function register_rpc() {
 /**
  * register_rpc, then route this process's own bg calls in-process (fcall). The executor copies replicated
  * objects itself for the local copy path, so client.replication.* resolves here (next to the local S3
- * endpoint) and not via router.bg/BG_ADDR to another bg pod. register_rpc binds the bg http port first
- * (it reads the port from router.bg), so fcall is set only after it resolves; routing is per call.
+ * endpoint) and not via router.bg/BG_ADDR to another bg pod. Called after SystemStore load so the
+ * :8445 bind (kube TCP readiness) does not race ahead of init; fcall is set only after register_rpc
+ * resolves. Routing is per call.
  * @returns {Promise<void>}
  */
 async function register_rpc_by_executor() {
@@ -290,11 +291,7 @@ async function main() {
     // Applies MGMT_ADDR / MD_ADDR / BG_ADDR / HOSTED_AGENTS_ADDR to the process RPC router.
     server_rpc.rpc.router = api.new_router_from_env(process.env);
 
-    const register_rpc_fn = mode === BG_WORKERS_MODES.EXECUTOR ? register_rpc_by_executor : register_rpc;
-    await Promise.all([
-        db_client.instance().connect(),
-        register_rpc_fn(),
-    ]);
+    await db_client.instance().connect();
 
     //Set KeepAlive to all http/https agents in bg_workers
     http_utils.update_http_agents({ keepAlive: true });
@@ -304,7 +301,6 @@ async function main() {
         await setup_bg_workers_executor();
         return;
     }
-
 
     register_bg_worker({
         name: 'cluster_heartbeat_writer',
@@ -329,6 +325,8 @@ async function main() {
     await system_store.wait_for_load();
     dbg.log0('BGWorkers SystemStore loaded, starting master workers');
     run_master_workers();
+    // Bind last so readinessProbe tcpSocket :8445 means store loaded + workers armed.
+    await register_rpc();
 }
 
 /**
@@ -349,6 +347,10 @@ async function setup_bg_workers_executor() {
     try {
         dbg.log0('BGWorkers executor waiting for SystemStore load...');
         await system_store.wait_for_load();
+
+        // Bind after store load (same readiness contract as default mode), then fcall, before
+        // draining queues so handlers are registered when the first message runs.
+        await register_rpc_by_executor();
 
         // Local copy path (REPLICATION_COPY_USE_LOCAL_ENDPOINT): serve an S3 endpoint in-process so the
         // executor copies replicated objects itself, and hand the endpoint to the replication server (which

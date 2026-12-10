@@ -254,8 +254,9 @@ class ObjectsReclaimer {
             // stay queued and come back on a later cycle, still oldest first.
             //
             // This filter is an optimisation, not the safety check: the stamps
-            // come from the page read above, which may be stale. Whether a chunk
-            // is really ripe is re-decided inside the delete statement, so the
+            // come from the page read above, and a chunk can be handed back and
+            // re-stamped between that read and the delete. Whether a chunk is
+            // really ripe is re-decided inside the delete statement, so the
             // worst a stale page can do here is cost a statement that writes
             // nothing - which is why had_work comes from the row count and not
             // from the size of this list.

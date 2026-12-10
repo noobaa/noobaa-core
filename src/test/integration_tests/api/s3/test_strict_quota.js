@@ -318,6 +318,91 @@ mocha.describe('strict bucket quota', function() {
         });
     });
 
+    mocha.it('aborting a multipart upload releases its parts once reclaimed', async function() {
+        // A part reserves its bytes as soon as it lands, while the parent
+        // object is still an in-progress upload. Aborting only soft-deletes
+        // the parent, which contributes nothing while upload_started is set,
+        // so those bytes are still reserved when the reclaimer arrives - and
+        // the reclaimer releasing them rests on an implementation detail:
+        // objectmultiparts has INSERT and UPDATE quota triggers but no DELETE
+        // one, so the release happens on the update that sets `deleted` and
+        // nowhere else. A reclaim path that hard-deletes the row without
+        // tombstoning it first strands the bytes for good, and the bucket
+        // eventually refuses uploads it has the room for.
+        const bucket = 'sq-tc12b';
+        await quota.with_buckets(s3, [bucket], async () => {
+            await quota.set_strict(bucket, { bytes: KB4 * 8 });
+            const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'aborted' });
+            await quota.upload_part(s3, bucket, 'aborted', opened.UploadId, 1, KB4, 7);
+            quota.refresh_cache(bucket);
+            await quota.assert_usage(bucket, KB4, 0);
+
+            await s3.abortMultipartUpload({
+                Bucket: bucket, Key: 'aborted', UploadId: opened.UploadId,
+            });
+            quota.refresh_cache(bucket);
+            // the abort alone releases nothing: the parent is an upload, so it
+            // never held these bytes to give back
+            await quota.assert_usage(bucket, KB4, 0);
+
+            await quota.reclaim_deleted();
+            quota.refresh_cache(bucket);
+            await quota.assert_usage(bucket, 0, 0);
+
+            // and the bucket is usable for its full size again
+            await quota.put_object(s3, bucket, 'after', KB4 * 8, 1);
+            quota.refresh_cache(bucket);
+            await quota.assert_usage(bucket, KB4 * 8, 1);
+        });
+    });
+
+    mocha.it('deleting a completed multipart object releases its size exactly once',
+        async function() {
+            // The other side of the test above. Here the parent did hold the
+            // bytes and gave them back on its own soft-delete, so the reclaimer
+            // must not release them a second time - a double release underflows
+            // the counter and hands the bucket more room than it has. This is
+            // what pins the reclaimer's tombstone step to multiparts whose
+            // parent is still an upload.
+            const bucket = 'sq-tc12c';
+            await quota.with_buckets(s3, [bucket], async () => {
+                await quota.set_strict(bucket, { bytes: KB4 * 8 });
+                const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'done' });
+                const part1 = await quota.upload_part(s3, bucket, 'done', opened.UploadId, 1, KB4, 1);
+                const part2 = await quota.upload_part(s3, bucket, 'done', opened.UploadId, 2, KB4, 2);
+                await s3.completeMultipartUpload({
+                    Bucket: bucket, Key: 'done', UploadId: opened.UploadId,
+                    MultipartUpload: {
+                        Parts: [
+                            { ETag: part1.ETag, PartNumber: 1 },
+                            { ETag: part2.ETag, PartNumber: 2 },
+                        ],
+                    },
+                });
+                quota.refresh_cache(bucket);
+                await quota.assert_usage(bucket, KB4 * 2, 1);
+
+                await s3.deleteObject({ Bucket: bucket, Key: 'done' });
+                quota.refresh_cache(bucket);
+                await quota.assert_usage(bucket, 0, 0);
+
+                await quota.reclaim_deleted();
+                quota.refresh_cache(bucket);
+                await quota.assert_usage(bucket, 0, 0);
+
+                // a second release would have driven the counter below zero and
+                // left room the bucket does not have - check it still refuses
+                await quota.put_object(s3, bucket, 'fill', KB4 * 8, 3);
+                quota.refresh_cache(bucket);
+                await quota.assert_usage(bucket, KB4 * 8, 1);
+                await quota.expect_error(
+                    () => quota.put_object(s3, bucket, 'over', KB4, 4),
+                    'QuotaExceeded',
+                    403,
+                );
+            });
+        });
+
     mocha.it('overwriting an object counts only the size difference', async function() {
         const bucket = 'sq-tc14';
         await quota.with_buckets(s3, [bucket], async () => {

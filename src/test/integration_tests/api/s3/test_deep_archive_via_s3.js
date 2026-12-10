@@ -386,6 +386,19 @@ mocha.describe('deep_archive_via_s3', function() {
     let original_reclaim_grace;
 
     mocha.before(async function() {
+        // Captured first, before anything that can throw: mocha still runs the
+        // after hook when a before hook fails, and restoring an undefined here
+        // would leave config.RECLAIM_GRACE undefined for every later suite in
+        // the process - find_unreclaimed_objects then throws on an Invalid Date.
+        //
+        // ObjectsReclaimer ignores objects deleted less than config.RECLAIM_GRACE
+        // ago, so that an upload that read an object as live still has time to
+        // commit its mapping. These tests delete through S3 and reclaim in the
+        // same breath, with no upload in flight, so the wait would only mean the
+        // reclaimer never sees the object at all.
+        original_reclaim_grace = config.RECLAIM_GRACE;
+        config.RECLAIM_GRACE = 0;
+
         const account_info = await rpc_client.account.read_account({ email: EMAIL });
         const credentials = {
             accessKeyId: account_info.access_keys[0].access_key.unwrap(),
@@ -404,13 +417,6 @@ mocha.describe('deep_archive_via_s3', function() {
         config.ARCHIVE_TARGET_BUCKET_CHECK_ENABLED = false;
         original_archive_policy_check_enabled = config.ARCHIVE_POLICY_STORAGE_CLASS_CHECK_ENABLED;
         config.ARCHIVE_POLICY_STORAGE_CLASS_CHECK_ENABLED = false;
-        // ObjectsReclaimer ignores objects deleted less than config.RECLAIM_GRACE
-        // ago, so that an upload that read an object as live still has time to
-        // commit its mapping. These tests delete through S3 and reclaim in the
-        // same breath, with no upload in flight, so the wait would only mean the
-        // reclaimer never sees the object at all.
-        original_reclaim_grace = config.RECLAIM_GRACE;
-        config.RECLAIM_GRACE = 0;
         await s3.createBucket({ Bucket: ARCHIVE_TARGET_BUCKET });
         await rpc_client.account.add_external_connection({
             name: ARCHIVE_CONNECTION,

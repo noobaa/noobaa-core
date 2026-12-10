@@ -868,6 +868,7 @@ interface MultiTableBulkOp {
     transaction_lock?: string;
     insert_many(entries: { table: DBCollection, docs: object[] }[]): this;
     update_many(table: DBCollection, selector: object, update: object): this;
+    delete_many(table: DBCollection, selector: object): this;
     insert(table: DBCollection, doc: object): this;
     findAndUpdateOne(table: DBCollection, find: object, update: object): this;
     findAndRemoveOne(table: DBCollection, find: object): this;
@@ -889,6 +890,8 @@ interface BulkOpResult {
     nMatched: number;
     nModified: number;
     nRemoved: number;
+    /** row count per statement, in the order they were added */
+    rowCounts: number[];
 }
 
 interface DBSequence {

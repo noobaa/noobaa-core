@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3500]*/
+/*eslint max-lines: ["error", 3600]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */
@@ -1163,8 +1163,13 @@ class MDStore {
      * Which of these objects may no longer be given new parts or multiparts -
      * the ones that are deleted, or gone from the table entirely.
      *
-     * This is the exact negation of what find_unreclaimed_objects picks up, and
-     * it is the only thing standing between an in-flight upload and a permanent
+     * Deliberately stricter than the negation of what find_unreclaimed_objects
+     * picks up: that one waits out config.RECLAIM_GRACE and skips objects
+     * already reclaimed, while this one refuses every deleted row whatever its
+     * age or state - the extra rows are objects the reclaimer has not reached
+     * yet, and no upload has business mapping onto one of those either.
+     *
+     * It is the only thing standing between an in-flight upload and a permanent
      * leak: once the reclaimer has marked an object reclaimed it never looks at
      * it again, so a mapping that lands afterwards is unreachable - the chunk
      * sweep sees a live part and keeps the chunk, the scrubber only stamps
@@ -2122,6 +2127,10 @@ class MDStore {
      * of the two partial indexes on obj; a predicate spanning both states
      * implies neither and would scan the table.
      *
+     * The exception is a multipart still holding strict-quota bytes, which is
+     * tombstoned first so the quota trigger fires - see the comment on that
+     * statement for why it is scoped as narrowly as it is.
+     *
      * Same guards as stamp_chunks_pending_delete: a chunk already queued keeps
      * its stamp, so a re-run batch cannot push the clock forward, and dedup_key
      * is dropped so no new upload can pick the chunk as a dedup target.
@@ -2148,6 +2157,10 @@ class MDStore {
         // high and IN gets a hash join over every live chunk (9s on 3.3M).
         // ARRAY() runs the subquery first as an InitPlan, then the chunks are
         // fetched by _id (60ms).
+        //
+        // Its row count is this call's answer, so it is read back by position -
+        // the bulk's nModified folds in the multipart soft-delete below.
+        const stamp_statement = bulk.length;
         bulk.add_query(
             `UPDATE ${this._chunks.name} c` +
             ` SET data = (c.data - 'dedup_key') || ${stamp_json}::jsonb` +
@@ -2162,6 +2175,49 @@ class MDStore {
             ` AND p.data->>'obj' NOT IN (${ids_sql}))`
         );
 
+        // Tombstone the multiparts that are still holding strict-quota bytes,
+        // before the hard delete below takes them away.
+        //
+        // objectmultiparts has INSERT and UPDATE quota triggers but no DELETE
+        // one (see objectmultiparts_quota_usage.sql), so a part's reserved
+        // bytes come back on the update that sets `deleted` and on nothing
+        // else. Dropping the row outright strands them in quotausages for good,
+        // and the bucket eventually refuses uploads it has the room for.
+        //
+        // Both halves of the predicate are there to keep this off the rows that
+        // would gain nothing, because the write is not cheap - it is a second
+        // version of every row this transaction is about to delete, plus a
+        // trigger firing on each:
+        //
+        //  - `triggers ? 'quota'` - only strict-quota buckets stamp that, and
+        //    without it every other deployment pays for accounting it does not
+        //    do (~3x the statement cost of this whole method at 10 multiparts
+        //    per object, for nothing).
+        //  - the parent is still an upload - which is the only state in which
+        //    the bytes are still held. A completed multipart object released
+        //    them when its own row was soft-deleted, and the trigger's parent
+        //    lookup declines to release them twice, so tombstoning those rows
+        //    is a write whose trigger is guaranteed to post zero. This mirrors
+        //    the first branch of that lookup; the second (a live
+        //    multipart_upload parent) cannot apply here, since every object in
+        //    this batch is already deleted.
+        //
+        // None of it applies to objectparts, which has no quota trigger at all,
+        // nor to rows already tombstoned - those were released when they were.
+        const multiparts = this._multiparts.name;
+        bulk.add_query(
+            `UPDATE ${multiparts} SET data = data || ` +
+            `${escapeLiteral(JSON.stringify({ deleted: now.toISOString() }))}::jsonb` +
+            ` WHERE ${of_batch} AND ${live}` +
+            ` AND data->'triggers' ? 'quota'` +
+            // left(...)::char(24) keeps the _id index - text against char(24)
+            // gives a sequential scan. Same cast as the trigger body.
+            ` AND EXISTS (SELECT 1 FROM ${this._objects.name} o` +
+            ` WHERE o._id = left(${multiparts}.data->>'obj', 24)::char(24)` +
+            ` AND o.data->'upload_started' IS NOT NULL` +
+            ` AND o.data->'upload_started' <> 'null'::jsonb)`
+        );
+
         for (const table of [this._parts, this._multiparts]) {
             bulk.delete_many(table, { obj: { $in: obj_ids, $exists: true }, deleted: null });
             bulk.delete_many(table, { obj: { $in: obj_ids, $exists: true }, deleted: { $exists: true } });
@@ -2169,8 +2225,9 @@ class MDStore {
 
         const res = await bulk.execute();
         if (!res.ok) throw res.err || new Error('release_mappings_of_objects: bulk operation failed');
-        dbg.log1('release_mappings_of_objects: objects', obj_ids.length, 'chunks queued', res.nModified);
-        return res.nModified;
+        const chunks_queued = res.rowCounts[stamp_statement];
+        dbg.log1('release_mappings_of_objects: objects', obj_ids.length, 'chunks queued', chunks_queued);
+        return chunks_queued;
     }
 
 
@@ -2525,6 +2582,11 @@ class MDStore {
      * Reads the partial pending_delete index, which holds only the queued chunks,
      * so the sweep never looks at the live ones however big the table grows.
      *
+     * Reads the primary. A lagging replica would hand the sweep stamps the
+     * primary has already cleared or replaced; the delete statement re-decides
+     * ripeness per row so that only costs a no-op, but it would cost one every
+     * cycle.
+     *
      * @param {number} limit
      * @returns {Promise<{_id: nb.ID, pending_delete: Date}[]>}
      */
@@ -2536,7 +2598,7 @@ class MDStore {
             projection: { _id: 1, pending_delete: 1 },
             sort: { pending_delete: 1 },
             limit,
-            preferred_pool: 'default',
+            preferred_pool: this._postgres_pool,
         });
         return chunks.map(chunk => ({ _id: chunk._id, pending_delete: chunk.pending_delete }));
     }
@@ -2589,13 +2651,13 @@ class MDStore {
      * blocks hanging under a deleted chunk. The blocks are only marked here -
      * agent_blocks_reclaimer removes them from storage later.
      *
-     * Ripeness is decided here, in the statement, not by the caller. The caller
-     * reads its page of candidates from a replica, which may be lagging, so the
-     * stamp it saw is not necessarily the stamp on the row: the chunk could have
-     * been handed back and re-stamped since, and would then still have "a" stamp
-     * while its own grace has barely started. Testing `pending_delete < cutoff`
-     * in the predicate makes ripeness a property of the row at the moment of the
-     * write, so a stale page can only cost a no-op.
+     * Ripeness is decided here, in the statement, not by the caller. The page
+     * the caller works from was read before this write, so the stamp it saw is
+     * not necessarily the stamp on the row: the chunk could have been handed
+     * back and re-stamped in between, and would then still have "a" stamp while
+     * its own grace has barely started. Testing `pending_delete < cutoff` in the
+     * predicate makes ripeness a property of the row at the moment of the write,
+     * so a stale page can only cost a no-op.
      *
      * Same reason the blocks are not simply addressed by chunk_ids: any id the
      * chunk statement skips must keep its blocks, or a live chunk is left with
@@ -2603,15 +2665,14 @@ class MDStore {
      * it. The subquery names exactly the rows the statement above just wrote,
      * which inside this transaction are the chunks carrying this call's `now`.
      *
-     * Both statements go in one transaction so a crash can never leave live
-     * blocks hanging under a deleted chunk. The blocks are only marked here -
-     * agent_blocks_reclaimer removes them from storage later.
-     *
-     * On deadlocks: this is the only transaction in the system that writes both
-     * datachunks and datablocks, and only the single reclaimer worker runs it,
-     * so it never races a transaction holding the same rows in the other order.
-     * Everything else that writes a chunk (stamp_chunks_pending_delete) is a
-     * lone auto-committing statement, which cannot be a link in a wait cycle.
+     * On deadlocks: nothing can be waiting on the rows this holds. The other
+     * transactions over both tables - insert_mappings_in_transaction and
+     * delete_and_insert_deferred - only INSERT, and a brand new row holds no
+     * lock anyone can wait on. release_mappings_of_objects does update chunks,
+     * concurrently with this (see run_batch), but its predicate
+     * (pending_delete IS NULL) is disjoint from this one's
+     * (pending_delete < cutoff). Every other chunk write is a lone
+     * auto-committing statement, which cannot be a link in a wait cycle.
      *
      * @param {nb.ID[]} chunk_ids
      * @param {Date} [now]

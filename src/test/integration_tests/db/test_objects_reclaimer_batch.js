@@ -14,6 +14,7 @@ const MDStore = require('../../../server/object_services/md_store').MDStore;
 const db_client = require('../../../util/db_client');
 const map_deleter = require('../../../server/object_services/map_deleter');
 const map_server = require('../../../server/object_services/map_server');
+const system_store = require('../../../server/system_services/system_store').get_instance();
 const { ObjectsReclaimer } = require('../../../server/bg_services/objects_reclaimer');
 
 /**
@@ -360,10 +361,10 @@ mocha.describe('objects reclaimer - batch', function() {
         });
 
         /**
-         * The page of candidates is read from a replica, so the stamp the sweep
-         * saw is not necessarily the stamp on the row. Both tests below hand the
-         * delete a chunk it was told is ripe and that is not, which is exactly
-         * what a lagging replica produces.
+         * The page of candidates is read before the delete runs, so the stamp
+         * the sweep saw is not necessarily the stamp on the row by then. Both
+         * tests below hand the delete a chunk it was told is ripe and that is
+         * not, which is exactly what that window produces.
          */
 
         mocha.it('refuses a chunk whose stamp was replaced by a newer one', async function() {
@@ -595,14 +596,25 @@ mocha.describe('objects reclaimer - batch', function() {
          * the reclaimer has already finished with. Sending either of these to
          * the replica for speed silently removes the guarantee, so the pool
          * choice is pinned here rather than left to a comment.
+         *
+         * The sweep's queue read is pinned for a weaker reason - the delete
+         * statement re-decides ripeness per row, so a lagging page would only
+         * cost a no-op - but it is pinned all the same, because the cost would
+         * be paid on every cycle forever and nothing would show it.
          */
         mocha.it('asks the primary, never a replica', async function() {
-            /** record the pool every find() inside fn asks for */
+            /**
+             * The pool every find() inside fn resolves to. An omitted
+             * preferred_pool is not "no pool" - PostgresTable#get_pool falls
+             * back to the table's own pool_key - so the two spellings have to
+             * be compared after that fallback, or pinning one of them says
+             * nothing about the other.
+             */
             async function pools_used(table, fn) {
                 const pools = [];
                 const original = table.find;
                 table.find = function(query, options) {
-                    pools.push(options && options.preferred_pool);
+                    pools.push((options && options.preferred_pool) || table.pool_key);
                     return original.call(this, query, options);
                 };
                 try {
@@ -613,16 +625,25 @@ mocha.describe('objects reclaimer - batch', function() {
                 return pools;
             }
 
+            const primary = md_store._postgres_pool;
+            assert.notStrictEqual(primary, 'read_only', 'precondition: md_store writes to the primary');
+
             assert.deepStrictEqual(
                 await pools_used(md_store._objects,
                     () => md_store.find_objects_not_writable([md_store.make_md_id()])),
-                [undefined],
+                [primary],
                 'the object guard must not read a pool that can lag behind the primary');
             assert.deepStrictEqual(
                 await pools_used(md_store._chunks,
                     () => md_store.find_chunks_not_referenceable([md_store.make_md_id()])),
-                [undefined],
+                [primary],
                 'nor the chunk guard');
+            assert.deepStrictEqual(
+                await pools_used(md_store._chunks,
+                    () => md_store.find_chunks_pending_delete(1)),
+                [primary],
+                'nor the sweep, which would otherwise burn a delete statement per ' +
+                'cycle on stamps the primary has already cleared');
         });
     });
 
@@ -732,6 +753,138 @@ mocha.describe('objects reclaimer - batch', function() {
     });
 
     ////////////////////////////////////////////////////////////////////////
+    mocha.describe('copy_object_mapping guards the source chunks', function() {
+
+        /**
+         * Server-side copy is the second path that points new parts at chunks
+         * it does not write, and unlike dedup it is not covered by anything in
+         * PutMapping - it reaches MDStore#insert_parts directly. The guard
+         * therefore has to live in the handler, and this is the test that it
+         * is actually wired in rather than only available.
+         *
+         * This one goes through the real RPC, so its fixtures belong to the
+         * coretest system and bucket rather than the suite's private ids: the
+         * handler loads the destination upload through the bucket and would
+         * reject anything else before reaching the guard.
+         */
+        const rpc_client = coretest.rpc_client;
+        const BUCKET = 'first.bucket';
+        let real_system_id;
+        let real_bucket_id;
+        /** @type {nb.ID[]} */
+        const created_object_ids = [];
+        /** @type {nb.ID[]} */
+        const created_chunk_ids = [];
+
+        mocha.before(async function() {
+            const bucket_info = await rpc_client.bucket.read_bucket_sdk_info({ name: BUCKET });
+            real_bucket_id = MDStore.instance().make_md_id(String(bucket_info._id));
+            real_system_id = system_store.data.systems[0]._id;
+        });
+
+        // these rows are under the real system, so the suite-level cleanup -
+        // which deletes by the synthetic system_id - will not catch them
+        mocha.after(async function() {
+            const store = MDStore.instance();
+            if (created_object_ids.length) {
+                await store._parts.deleteMany({ obj: { $in: created_object_ids } });
+                await store._objects.deleteMany({ _id: { $in: created_object_ids } });
+            }
+            if (created_chunk_ids.length) {
+                await store._chunks.deleteMany({ _id: { $in: created_chunk_ids } });
+            }
+        });
+
+        /** a readable source object in the real bucket, with one part on one chunk */
+        async function make_source_object() {
+            const store = MDStore.instance();
+            const frag_id = store.make_md_id();
+            const digest = Buffer.from(`digest-${store.make_md_id()}`);
+            const chunk_id = store.make_md_id();
+            await store.insert_chunks([{
+                _id: chunk_id, system: real_system_id, bucket: real_bucket_id,
+                size: 100, frag_size: 100, digest, dedup_key: digest,
+                frags: [{ _id: frag_id }],
+            }]);
+            const obj = {
+                _id: store.make_md_id(), system: real_system_id, bucket: real_bucket_id,
+                key: `copy-src-${Date.now().toString(36)}-${store.make_md_id()}`,
+                create_time: new Date(), content_type: 'application/octet-stream',
+                size: 100, num_parts: 1,
+            };
+            await store.insert_object(obj);
+            await store.insert_parts([make_part_in(store, obj._id, chunk_id)]);
+            created_object_ids.push(obj._id);
+            created_chunk_ids.push(chunk_id);
+            return { obj, chunk_id };
+        }
+
+        function make_part_in(store, obj_id, chunk_id) {
+            return {
+                _id: store.make_md_id(), system: real_system_id, bucket: real_bucket_id,
+                obj: obj_id, chunk: chunk_id, start: 0, end: 100, seq: 0,
+            };
+        }
+
+        async function start_upload() {
+            const key = `copy-dst-${Date.now().toString(36)}-${MDStore.instance().make_md_id()}`;
+            const { obj_id } = await rpc_client.object.create_object_upload({
+                bucket: BUCKET, key, content_type: 'application/octet-stream',
+            });
+            created_object_ids.push(MDStore.instance().make_md_id(obj_id));
+            return { obj_id, key };
+        }
+
+        mocha.it('refuses a copy whose source chunk is queued for deletion', async function() {
+            const { obj: source, chunk_id } = await make_source_object();
+            const { obj_id, key } = await start_upload();
+            await MDStore.instance().stamp_chunks_pending_delete([chunk_id]);
+
+            await assert.rejects(rpc_client.object.copy_object_mapping({
+                bucket: BUCKET, key, obj_id,
+                copy_source: { obj_id: String(source._id) },
+            }), /** @param {any} err */ err => {
+                assert.strictEqual(err.rpc_code, 'NO_SUCH_OBJECT');
+                return true;
+            });
+
+            // the point of failing is that nothing is written: a part on a
+            // chunk the sweep is about to delete would be a silent data loss
+            // that no later pass goes looking for
+            const parts = await MDStore.instance().find_all_parts_of_object(
+                { _id: MDStore.instance().make_md_id(obj_id) });
+            assert.strictEqual(parts.length, 0,
+                'the destination must not keep a part on a chunk on its way out');
+        });
+
+        mocha.it('refuses a copy whose source chunk is already deleted', async function() {
+            const { obj: source, chunk_id } = await make_source_object();
+            const { obj_id, key } = await start_upload();
+            await MDStore.instance().delete_chunks_by_ids([chunk_id]);
+
+            await assert.rejects(rpc_client.object.copy_object_mapping({
+                bucket: BUCKET, key, obj_id,
+                copy_source: { obj_id: String(source._id) },
+            }), /source data was reclaimed/);
+        });
+
+        mocha.it('lets an ordinary copy through', async function() {
+            const { obj: source } = await make_source_object();
+            const { obj_id, key } = await start_upload();
+
+            const res = await rpc_client.object.copy_object_mapping({
+                bucket: BUCKET, key, obj_id,
+                copy_source: { obj_id: String(source._id) },
+            });
+
+            assert.strictEqual(res.num_parts, 1, 'a healthy source still copies');
+            const parts = await MDStore.instance().find_all_parts_of_object(
+                { _id: MDStore.instance().make_md_id(obj_id) });
+            assert.strictEqual(parts.length, 1);
+        });
+    });
+
+    ////////////////////////////////////////////////////////////////////////
     mocha.describe('end to end', function() {
 
         mocha.it('releases a batch and leaves no chunk or block behind', async function() {
@@ -792,6 +945,43 @@ mocha.describe('objects reclaimer - batch', function() {
                 const row = await read_chunk(chunk._id, store);
                 assert.ok(!row.deleted, 'the part is live, so the chunk stays');
                 assert.ok(!row.pending_delete, 'and it leaves the queue');
+            });
+
+        mocha.it('run_batch drains the chunk queue with no object left to reclaim',
+            async function() {
+                // The two halves of a cycle are independent jobs. The sweep
+                // drains what *earlier* cycles queued, so wiring it behind
+                // "did reclaim_deleted_objects find anything" would strand the
+                // queue the moment the object side goes quiet - which is the
+                // steady state of a system that is not deleting anything.
+                const reclaimer = new ObjectsReclaimer({ name: 'test_run_batch', client: undefined });
+                const store = MDStore.instance();
+                config.RECLAIM_GRACE = 5 * 60 * 1000;
+
+                // leave the object side with nothing to do, including whatever
+                // an earlier suite left in the shared tables
+                for (let i = 0; i < 10; i++) {
+                    const { had_work } = await reclaimer.reclaim_deleted_objects();
+                    if (!had_work) break;
+                }
+                assert.ok(!(await reclaimer.reclaim_deleted_objects()).had_work,
+                    'precondition: no object is waiting to be reclaimed');
+
+                // a chunk queued by an earlier cycle, already past its grace.
+                // Its own object was deleted just now, so the object half will
+                // not pick that up for another RECLAIM_GRACE either.
+                const { obj, chunk } = await make_deleted_object({ store });
+                await map_deleter.delete_object_mappings(obj);
+                await store.update_chunk_by_id(chunk._id,
+                    { pending_delete: new Date(Date.now() - config.RECLAIM_GRACE - 60 * 1000) });
+
+                const delay = await reclaimer.run_batch();
+
+                assert.ok((await read_chunk(chunk._id, store)).deleted,
+                    'run_batch must sweep whatever reclaim_deleted_objects found');
+                assert.strictEqual(delay, config.OBJECT_RECLAIMER_BATCH_DELAY,
+                    'and report the cycle as work, so the next one follows promptly ' +
+                    'instead of waiting out the empty delay');
             });
     });
 });

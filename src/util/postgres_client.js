@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 2400]*/
+/*eslint max-lines: ["error", 2500]*/
 /*eslint no-use-before-define: ["error", { "classes": false }]*/
 'use strict';
 
@@ -503,9 +503,14 @@ class BulkOp {
         let nMatched = 0;
         let nModified = 0;
         let nRemoved = 0;
+        // Per statement, in order. The n* totals fold every statement of the
+        // same command together, which is no use to a caller that batched
+        // several and wants the count of one. @type {number[]}
+        const rowCounts = [];
         try {
             const results = await this.transaction.execute_batch(this._get_batch_text());
             for (const res of results) {
+                rowCounts.push(res.rowCount);
                 if (res.command === 'UPDATE') {
                     nModified += res.rowCount;
                     nMatched += res.rowCount;
@@ -530,6 +535,7 @@ class BulkOp {
             nMatched,
             nModified,
             nRemoved,
+            rowCounts,
             // nUpserted is not used in our code. returning 0
             nUpserted: 0,
             getInsertedIds: not_implemented,

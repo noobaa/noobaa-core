@@ -128,10 +128,12 @@ class MapBuilder {
          * config.RECLAIM_GRACE to commit its part. The reclaimer's sweep
          * rechecks them and either deletes them or hands them back.
          *
-         * This is also the backstop for a reclaim batch that died after deleting
-         * an object's parts but before queuing their chunks: nothing else
-         * records that link, so without this pass those chunks would sit
-         * partless forever.
+         * This is also the backstop for any chunk that lost its last part
+         * without being queued - a path from an older version, or one whose
+         * stamp never ran. The batch reclaim itself cannot leave that state
+         * behind, since it deletes the parts and stamps their chunks in one
+         * transaction, but nothing else records the link once the parts are
+         * gone, so without this pass such a chunk would sit partless forever.
          * @type {nb.Chunk[] }
          */
         const chunks_to_stamp = [];

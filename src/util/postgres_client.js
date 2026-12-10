@@ -492,8 +492,18 @@ class BulkOp {
         this.queries.push(text);
     }
 
+    /**
+     * Statements prepended to the batch that the caller never queued. They come
+     * back from execute_batch like any other result, so execute() has to know
+     * how many to drop before the counts line up with this.queries.
+     * @returns {string[]}
+     */
+    _prologue() {
+        return [];
+    }
+
     _get_batch_text() {
-        return this.queries.join('; ');
+        return [...this._prologue(), ...this.queries].join('; ');
     }
 
     async execute() {
@@ -503,14 +513,18 @@ class BulkOp {
         let nMatched = 0;
         let nModified = 0;
         let nRemoved = 0;
-        // Per statement, in order. The n* totals fold every statement of the
-        // same command together, which is no use to a caller that batched
-        // several and wants the count of one. @type {number[]}
+        // One per queued statement, in order. The n* totals fold every
+        // statement of the same command together, which is no use to a caller
+        // that batched several and wants the count of one. @type {number[]}
         const rowCounts = [];
         try {
-            const results = await this.transaction.execute_batch(this._get_batch_text());
+            // the prologue is dropped first: it is not something the caller
+            // queued, and leaving it in would shift every index past it
+            const prologue = this._prologue().length;
+            const results = (await this.transaction.execute_batch(this._get_batch_text()))
+                .slice(prologue);
             for (const res of results) {
-                rowCounts.push(res.rowCount);
+                rowCounts.push(res.rowCount ?? 0);
                 if (res.command === 'UPDATE') {
                     nModified += res.rowCount;
                     nMatched += res.rowCount;
@@ -659,14 +673,14 @@ class MultiTableBulkOp extends BulkOp {
     }
 
     // Prepend the advisory lock in the batch text only — do not mutate
-    // this.queries, so execute() error reporting stays tied to real ops.
-    _get_batch_text() {
-        if (!this.transaction_lock || !this.queries.length) return super._get_batch_text();
+    // this.queries, so execute() error reporting and rowCounts stay tied to
+    // real ops.
+    _prologue() {
+        if (!this.transaction_lock || !this.queries.length) return [];
         return [
             `SET LOCAL lock_timeout = ${config.POSTGRES_LOCK_TIMEOUT_MS}`,
             `SELECT pg_advisory_xact_lock(hashtext(${escapeLiteral(this.transaction_lock)}))`,
-            ...this.queries,
-        ].join('; ');
+        ];
     }
 
     /**

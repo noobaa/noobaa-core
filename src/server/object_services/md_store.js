@@ -2137,7 +2137,9 @@ class MDStore {
      *
      * @param {nb.ID[]} obj_ids
      * @param {Date} [now]
-     * @returns {Promise<number>} how many chunks this call queued
+     * @returns {Promise<number>} rows updated - the chunks this call queued,
+     *      plus any multipart it tombstoned for quota (strict-quota buckets
+     *      only). For logging; no caller branches on it.
      */
     async release_mappings_of_objects(obj_ids, now = new Date()) {
         if (!obj_ids || !obj_ids.length) return 0;
@@ -2157,10 +2159,6 @@ class MDStore {
         // high and IN gets a hash join over every live chunk (9s on 3.3M).
         // ARRAY() runs the subquery first as an InitPlan, then the chunks are
         // fetched by _id (60ms).
-        //
-        // Its row count is this call's answer, so it is read back by position -
-        // the bulk's nModified folds in the multipart soft-delete below.
-        const stamp_statement = bulk.length;
         bulk.add_query(
             `UPDATE ${this._chunks.name} c` +
             ` SET data = (c.data - 'dedup_key') || ${stamp_json}::jsonb` +
@@ -2225,9 +2223,12 @@ class MDStore {
 
         const res = await bulk.execute();
         if (!res.ok) throw res.err || new Error('release_mappings_of_objects: bulk operation failed');
-        const chunks_queued = res.rowCounts[stamp_statement];
-        dbg.log1('release_mappings_of_objects: objects', obj_ids.length, 'chunks queued', chunks_queued);
-        return chunks_queued;
+        // nModified is the two UPDATEs above - the deletes are counted apart,
+        // in nRemoved. So it is the chunks queued, plus any multipart this
+        // batch had to tombstone for quota, which only strict-quota buckets
+        // ever produce. Nothing acts on it; it is a progress number.
+        dbg.log1('release_mappings_of_objects: objects', obj_ids.length, 'rows modified', res.nModified);
+        return res.nModified;
     }
 
 

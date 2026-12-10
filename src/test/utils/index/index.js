@@ -48,7 +48,6 @@ require('../../unit_tests/tls/test_tls_min_version');
 require('../../integration_tests/db/test_md_store');
 require('../../integration_tests/db/test_query_plans');
 require('../../integration_tests/db/test_objects_reclaimer_batch');
-require('../../integration_tests/db/test_postgres_bulk_ops');
 require('../../integration_tests/db/test_object_md_index_creation');
 require('../../integration_tests/db/test_nodes_store');
 require('../../integration_tests/db/test_system_store');

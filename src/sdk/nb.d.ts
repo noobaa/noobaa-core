@@ -890,8 +890,6 @@ interface BulkOpResult {
     nMatched: number;
     nModified: number;
     nRemoved: number;
-    /** row count per queued statement, in the order they were added */
-    rowCounts: number[];
 }
 
 interface DBSequence {

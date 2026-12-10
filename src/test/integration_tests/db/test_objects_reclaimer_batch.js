@@ -139,6 +139,11 @@ mocha.describe('objects reclaimer - batch', function() {
      * The reclaimer's per-batch mapping work, against the private tables.
      * Mirrors ObjectsReclaimer#_reclaim_mappings, which cannot be called here
      * because it uses the singleton.
+     *
+     * `stamped` is the call's row count. It also covers multiparts tombstoned
+     * for quota, but none of these fixtures carry a quota trigger - that is
+     * only set on a strict-quota bucket - so here it is the chunks queued and
+     * nothing else. See test_strict_quota for the side that does.
      */
     async function reclaim_mappings(store, obj_ids) {
         const stamped = await store.release_mappings_of_objects(obj_ids);

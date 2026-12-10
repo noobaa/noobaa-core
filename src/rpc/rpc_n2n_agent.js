@@ -210,12 +210,6 @@ class RpcN2NAgent extends EventEmitter {
      */
     update_n2n_config(n2n_config) {
         dbg.log0('UPDATE N2N CONFIG', n2n_config);
-        if (config.ROLLBACK_N2N_TO_ICE && config.N2N_TLS_DISABLED && _.get(n2n_config, 'tcp_tls') === true) {
-            // An older core can push its persisted tcp_tls=true with otherwise unchanged settings.
-            n2n_config = _.omit(n2n_config, ['tcp_tls', 'wss_port']);
-            const current = _.pick(this.get_plain_n2n_config(), Object.keys(n2n_config));
-            if (_.isEqual(n2n_config, current)) return;
-        }
         _.each(n2n_config, (val, key) => {
             if (key === 'wss_port') return;
             if (config.ROLLBACK_N2N_TO_ICE && key === 'tcp_permanent_passive') {

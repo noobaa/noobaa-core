@@ -252,6 +252,7 @@ function start_dial_attempt(endpoint, session_id, connid) {
         // N2N peers connect directly over both ws: and wss:.
         // An all-zero mask lets ws skip the copy+XOR on send and the unmask on receive.
         // This deliberately departs from RFC 6455's requirement for an unpredictable mask per frame.
+        // This is added for performance
         generateMask: (/** @type {Buffer} */ mask) => mask.fill(0),
         headers: {
             [SESSION_HEADER]: session_id,

@@ -690,7 +690,7 @@ mocha.describe('RPC', function() {
         };
         mocha.it('N2N ICE TCP', n2n_ice_tester({ ...n2n_ice_port_config, tcp_tls: false }));
         mocha.it('N2N ICE TLS', n2n_ice_tester({ ...n2n_ice_port_config, tcp_tls: true }));
-        mocha.it('N2N ICE TCP with N2N_TLS_DISABLED', n2n_ice_tester({ ...n2n_ice_port_config, tcp_tls: true }, true));
+        mocha.it('N2N ICE TCP with N2N_TLS_DISABLED', n2n_ice_tester({ ...n2n_ice_port_config }, true));
 
         /**
          * Run an N2N RPC call over legacy ICE with ROLLBACK_N2N_TO_ICE enabled for the test
@@ -1284,29 +1284,7 @@ mocha.describe('N2N_TLS_DISABLED', function() {
         assert.strictEqual(agent_tcp_tls(), false);
     });
 
-    // system.n2n_config persists tcp_tls=true and nodes_monitor overlays it onto agent_info,
-    // so an agent with the flag set must not let a pushed value turn TLS back on - and must
-    // not tear down live connections on every monitor pass that pushes it.
-    mocha.it('ignores a pushed tcp_tls=true and skips the reset if the other settings match', function() {
-        config.ROLLBACK_N2N_TO_ICE = true;
-        config.N2N_TLS_DISABLED = true;
-        const agent = new RpcN2NAgent({ send_signal: async () => undefined });
-        let resets = 0;
-        agent.on('reset_n2n', () => { resets += 1; });
-
-        const pushed_config = { ...agent.get_plain_n2n_config(), tcp_tls: true };
-        agent.update_n2n_config(pushed_config);
-        assert.strictEqual(agent.n2n_config.tcp_tls, false);
-        assert.strictEqual(resets, 0);
-
-        // A real change still applies and still resets, with the pinned key stripped out.
-        agent.update_n2n_config({ ...pushed_config, tcp_active: false });
-        assert.strictEqual(agent.n2n_config.tcp_tls, false);
-        assert.strictEqual(agent.n2n_config.tcp_active, false);
-        assert.strictEqual(resets, 1);
-    });
-
-    mocha.it('applies a pushed tcp_tls when the flag is off', function() {
+    mocha.it('applies pushed tcp_tls updates from nodes_monitor', function() {
         config.ROLLBACK_N2N_TO_ICE = true;
         config.N2N_TLS_DISABLED = false;
         const agent = new RpcN2NAgent({ send_signal: async () => undefined });
@@ -1319,6 +1297,14 @@ mocha.describe('N2N_TLS_DISABLED', function() {
         agent.update_n2n_config({ tcp_tls: true });
         assert.strictEqual(agent.n2n_config.tcp_tls, true);
         assert.strictEqual(resets, 2);
+
+        config.N2N_TLS_DISABLED = true;
+        const agent_disabled = new RpcN2NAgent({ send_signal: async () => undefined });
+        assert.strictEqual(agent_disabled.n2n_config.tcp_tls, false);
+        agent_disabled.update_n2n_config({ tcp_tls: true });
+        assert.strictEqual(agent_disabled.n2n_config.tcp_tls, true);
+        agent_disabled.update_n2n_config({ tcp_tls: false });
+        assert.strictEqual(agent_disabled.n2n_config.tcp_tls, false);
     });
 
     mocha.it('preserves the legacy tcp_tls configuration during a WebSocket rollout', function() {

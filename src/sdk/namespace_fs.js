@@ -1207,8 +1207,14 @@ class NamespaceFS {
                 // is queued by node and its callback - the one that returns this buffer to
                 // the pool - would never run. See stream_utils.is_writable_closed.
                 throw_if_res_closed();
-                buffer_pool_cleanup = null; // cleanup is now in the socket responsibility
+                // Hand the buffer over only once res.write() has actually taken it. If
+                // write() throws synchronously it never runs `callback`, so clearing
+                // buffer_pool_cleanup first would drop the buffer: nothing would return it
+                // to the pool and the `finally` below would have nothing left to call.
+                // There is no await between the two lines, so the buffer cannot be
+                // double-released either.
                 const write_ok = res.write(data, null, callback);
+                buffer_pool_cleanup = null; // cleanup is now in the socket responsibility
                 if (!write_ok) {
                     // Bound the wait: a stalled reader that never drains would otherwise pin
                     // this buffer, and the next one taken above, for the life of the

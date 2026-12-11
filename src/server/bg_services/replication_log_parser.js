@@ -839,6 +839,13 @@ function _parse_noobaa_log(log, obj_prefix_filter, sync_deletions) {
 /**
  * Extracts and normalizes an S3 object key from a logged key or path string.
  *
+ * Bucket logging may store either:
+ * - a raw object key from `req.params.key` (e.g. DeleteObjects `Deleted.Key`), where
+ *   characters like `?` are part of the key (e.g. `report?draft`), or
+ * - a URI path / request URL (`/{bucket}/key?versionId=...`), where `?` starts a query string.
+ *
+ * Query stripping applies only to URI paths that begin with `/{source_bucket}/`.
+ *
  * @param {string} object_key - The raw object key or URI path from logs.
  * @param {string} source_bucket - The source bucket name to strip from the prefix.
  * @returns {string} The normalized and URL-decoded S3 object key, or empty string if invalid.
@@ -848,21 +855,26 @@ function extract_object_key(object_key, source_bucket) {
         return '';
     }
 
-    // strip query string if present
-    const queryIdx = object_key.indexOf('?');
-    const urlPath = queryIdx >= 0 ? object_key.slice(0, queryIdx) : object_key;
-
-    // strip the leading /{bucket}/ prefix if present
     const bucketPrefix = `/${source_bucket}/`;
-    let key;
-    if (urlPath.startsWith(bucketPrefix)) {
-        key = urlPath.slice(bucketPrefix.length);
-    } else {
-        // fallback: strip leading slash
-        key = urlPath.startsWith('/') ? urlPath.slice(1) : urlPath;
+    // URI form from request paths / originalUrl — not a bare raw key.
+    const is_uri_path = object_key.startsWith(bucketPrefix);
+
+    let path = object_key;
+    if (is_uri_path) {
+        const queryIdx = path.indexOf('?');
+        if (queryIdx >= 0) {
+            path = path.slice(0, queryIdx);
+        }
     }
 
-    // decode percent encoding
+    let key;
+    if (path.startsWith(bucketPrefix)) {
+        key = path.slice(bucketPrefix.length);
+    } else {
+        // Raw key, or path without a matching bucket prefix: keep `?` in the key.
+        key = path.startsWith('/') ? path.slice(1) : path;
+    }
+
     try {
         return decodeURIComponent(key);
     } catch {

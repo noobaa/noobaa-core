@@ -70,6 +70,8 @@ response_expires.setMilliseconds(0);
 
 // currently will pass only when running locally
 mocha.describe('bucket operations - namespace_fs', function() {
+    // The NC run shares one process. A few RPC calls can pass mocha's 2s default.
+    this.timeout(10000); // eslint-disable-line no-invalid-this
     const nsr = 'nsr';
     const bucket_name = 'src-bucket';
     const bucket_path = '/src';

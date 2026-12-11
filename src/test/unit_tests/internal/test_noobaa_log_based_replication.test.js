@@ -6,6 +6,7 @@ process.env.DISABLE_INIT_RANDOM_SEED = "true";
 
 const { Readable } = require('node:stream');
 const log_parser = require('../../../server/bg_services/replication_log_parser');
+const { get_bucket_log_record } = require('../../../endpoint/s3/s3_bucket_logging');
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -53,8 +54,17 @@ describe('extract_object_key', () => {
         expect(extract('/data-bucket/folder/sub/file.txt', 'data-bucket')).toBe('folder/sub/file.txt');
     });
 
-    it('strips a query string before extracting the key', () => {
+    it('strips a query string from a URI path before extracting the key', () => {
         expect(extract('/data-bucket/my-key?versionId=abc&X-Amz-Token=foo', 'data-bucket')).toBe('my-key');
+    });
+
+    it('preserves ? in a raw object key (not a URI path)', () => {
+        // DeleteObjects / req.params.key can be a raw key like report?draft
+        expect(extract('report?draft', 'data-bucket')).toBe('report?draft');
+    });
+
+    it('preserves ? in a raw nested object key', () => {
+        expect(extract('folder/report?draft', 'data-bucket')).toBe('folder/report?draft');
     });
 
     it('decodes percent-encoded characters', () => {
@@ -85,6 +95,38 @@ describe('extract_object_key', () => {
     it('handles a key that is just the bucket prefix root (empty key after stripping)', () => {
         // /data-bucket/ → empty string after stripping
         expect(extract('/data-bucket/', 'data-bucket')).toBe('');
+    });
+});
+
+// ─── producer (bucket logging) → NooBaa parser ───────────────────────────────
+
+describe('producer to NooBaa parser raw keys', () => {
+    const parse = log_parser._noobaa_parse_log_stream;
+
+    it('preserves report?draft from get_bucket_log_record through the NooBaa parser', async () => {
+        // Mirrors DeleteObjects logging: req.params.key is the raw Deleted.Key
+        const source_bucket_info = {
+            bucket_owner: 'admin@test.io',
+            bucket_info: {
+                logging: { log_bucket: 'logs-bucket', log_prefix: 'logs/' },
+            },
+        };
+        const req = {
+            method: 'DELETE',
+            params: { bucket: 'data-bucket', key: 'report?draft' },
+            originalUrl: '/data-bucket?delete',
+            headers: { 'x-forwarded-for': '203.0.113.1' },
+            request_id: 'req-raw-key',
+            log_ts: new Date('2026-10-28T09:00:00.000Z'),
+        };
+        const produced = get_bucket_log_record('post_bucket_delete', source_bucket_info, req, { statusCode: 204 });
+        expect(produced.object_key).toBe('report?draft');
+        expect(produced.noobaa_bucket_logging).toBe(true);
+
+        const logs = await parse(make_log_stream([produced]), 'data-bucket', undefined, true);
+        expect(logs).toHaveLength(1);
+        expect(logs[0].action).toBe('delete');
+        expect(logs[0].key).toBe('report?draft');
     });
 });
 

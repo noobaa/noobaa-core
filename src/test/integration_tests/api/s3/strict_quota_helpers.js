@@ -333,6 +333,24 @@ async function delete_live_multiparts(upload_id) {
     await MDStore.instance().delete_multiparts_of_object({ _id: _upload_md_id(upload_id) });
 }
 
+/**
+ * Backdate an in-progress upload so a lifecycle AbortIncompleteMultipartUpload
+ * rule considers it expired.
+ *
+ * The rule's age test is on upload_started, not create_time, and it reads the
+ * time out of that value's own bytes - MDStore#remove_pending_multiparts
+ * compares `days_after_initiation` against the first 8 hex digits of
+ * data->>'upload_started' decoded as a unix timestamp. So aging the upload
+ * means handing it an id minted at the older time, which is what this builds:
+ * 8 hex digits of timestamp and the remaining 16 left at zero, the same layout
+ * object_server gives it when it sets upload_started to the object's own _id.
+ */
+async function age_upload(upload_id, days) {
+    const seconds = Math.floor((Date.now() - (days * 24 * 60 * 60 * 1000)) / 1000);
+    const aged = MDStore.instance().make_md_id(seconds.toString(16).padStart(8, '0') + '0'.repeat(16));
+    await MDStore.instance().update_object_by_id(_upload_md_id(upload_id), { upload_started: aged });
+}
+
 async function run_async_quota_cycle() {
     // One aggregator slice that includes objects written before this call.
     // Production waits out MD_GRACE and walks in 30s steps. The snapshot gate
@@ -440,6 +458,7 @@ exports.upload_part = upload_part;
 exports.reclaim_deleted = reclaim_deleted;
 exports.count_live_multiparts = count_live_multiparts;
 exports.delete_live_multiparts = delete_live_multiparts;
+exports.age_upload = age_upload;
 exports.run_async_quota_cycle = run_async_quota_cycle;
 exports.age_object = age_object;
 exports.run_lifecycle = run_lifecycle;

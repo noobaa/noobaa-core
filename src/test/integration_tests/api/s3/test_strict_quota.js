@@ -318,35 +318,44 @@ mocha.describe('strict bucket quota', function() {
         });
     });
 
-    mocha.it('aborting a multipart upload releases its parts once reclaimed', async function() {
-        // A part reserves its bytes as soon as it lands, while the parent
-        // object is still an in-progress upload. Aborting only soft-deletes
-        // the parent, which contributes nothing while upload_started is set,
-        // so those bytes are still reserved when the reclaimer arrives - and
-        // the reclaimer releasing them rests on an implementation detail:
+    mocha.it('an upload expired by lifecycle releases its parts once reclaimed', async function() {
+        // A part reserves its bytes as soon as it lands, while the parent object
+        // is still an in-progress upload. Abort is not the way into that state
+        // any more - abort_object_upload soft-deletes the multiparts itself for
+        // a quota-tagged upload, which is what the test above this one pins.
+        //
+        // Lifecycle is. AbortIncompleteMultipartUpload goes through
+        // MDStore#remove_pending_multiparts, one statement against objectmds
+        // alone, so it soft-deletes the parent and leaves the multiparts live
+        // with their bytes still reserved. Releasing those is then the
+        // reclaimer's job, and it rests on an implementation detail:
         // objectmultiparts has INSERT and UPDATE quota triggers but no DELETE
         // one, so the release happens on the update that sets `deleted` and
-        // nowhere else. A reclaim path that hard-deletes the row without
-        // tombstoning it first strands the bytes for good, and the bucket
+        // nowhere else. A reclaim that hard-deletes the rows without
+        // tombstoning them first strands the bytes for good, and the bucket
         // eventually refuses uploads it has the room for.
         const bucket = 'sq-tc12b';
         await quota.with_buckets(s3, [bucket], async () => {
             await quota.set_strict(bucket, { bytes: KB4 * 8 });
-            const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'aborted' });
-            await quota.upload_part(s3, bucket, 'aborted', opened.UploadId, 1, KB4, 7);
+            const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'abandoned' });
+            await quota.upload_part(s3, bucket, 'abandoned', opened.UploadId, 1, KB4, 7);
             quota.refresh_cache(bucket);
             await quota.assert_usage(bucket, KB4, 0);
 
-            await s3.abortMultipartUpload({
-                Bucket: bucket, Key: 'aborted', UploadId: opened.UploadId,
+            // old enough for the rule below to consider it abandoned
+            await quota.age_upload(opened.UploadId, 2);
+            await rpc_client.object.delete_incomplete_multiparts({
+                bucket, days_after_initiation: 1,
             });
             quota.refresh_cache(bucket);
-            // the abort alone releases nothing: the parent is an upload, so it
-            // never held these bytes to give back
+            // lifecycle only touched the parent, so the parts are still charged
+            assert.strictEqual(await quota.count_live_multiparts(opened.UploadId), 1,
+                'precondition: the multipart is still live, so its bytes are still reserved');
             await quota.assert_usage(bucket, KB4, 0);
 
             await quota.reclaim_deleted();
             quota.refresh_cache(bucket);
+            assert.strictEqual(await quota.count_live_multiparts(opened.UploadId), 0);
             await quota.assert_usage(bucket, 0, 0);
 
             // and the bucket is usable for its full size again

@@ -9,7 +9,7 @@
 const stream = require('stream');
 const assert = require('assert');
 
-const stream_utils = require('../../../util/stream_utils');
+const stream_utils = require('../../util/stream_utils');
 
 /** A writable that accepts nothing, so write() returns false and it stays stuck. */
 function stuck_writable() {

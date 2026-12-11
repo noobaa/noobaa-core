@@ -79,6 +79,10 @@ class BucketsReclaimer {
                 dbg.error(`got error when trying to update DB :`, err);
                 has_errors = true;
             }
+            // The objects are soft-deleted only now, and each soft delete re-creates
+            // quotausages rows through the quota trigger. Clean them up after the
+            // buckets are removed, when nothing can re-create them anymore.
+            await P.all(this.buckets_to_delete.map(bucket_id => this._delete_quota_usage(system, bucket_id)));
         }
 
         if (has_errors) {
@@ -86,6 +90,19 @@ class BucketsReclaimer {
         }
         return config.BUCKET_RECLAIMER_BATCH_DELAY;
 
+    }
+
+    async _delete_quota_usage(system, bucket_id) {
+        try {
+            await this.client.object.delete_quota_usage({ scope_id: bucket_id }, {
+                auth_token: auth_server.make_auth_token({
+                    system_id: system._id,
+                    role: 'admin',
+                })
+            });
+        } catch (err) {
+            dbg.warn(`BucketsReclaimer: failed deleting quota usage of bucket ${bucket_id}`, err);
+        }
     }
 
     _can_run() {

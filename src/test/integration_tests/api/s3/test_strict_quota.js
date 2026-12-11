@@ -14,6 +14,8 @@ const { NodeHttpHandler } = require('@smithy/node-http-handler');
 const config = require('../../../../../config');
 const P = require('../../../../util/promise');
 const http_utils = require('../../../../util/http_utils');
+const system_store = require('../../../../server/system_services/system_store').get_instance();
+const { BucketsReclaimer } = require('../../../../server/bg_services/buckets_reclaimer');
 const quota = require('./strict_quota_helpers');
 
 const { rpc_client, EMAIL } = coretest;
@@ -744,6 +746,48 @@ mocha.describe('strict bucket quota', function() {
             const info = await rpc_client.bucket.read_bucket({ name: bucket });
             assert.strictEqual(info.quota.quantity.value, 2);
             assert.strictEqual(info.quota.mode, undefined);
+        });
+    });
+
+    mocha.it('delete_bucket_and_objects removes the quotausages rows of the deleted bucket only', async function() {
+        const deleted = 'sq-wipe-del';
+        const kept = 'sq-wipe-keep';
+        await quota.with_buckets(s3, [deleted, kept], async () => {
+            await quota.set_strict(deleted, { bytes: KB4 * 8 });
+            await quota.set_strict(kept, { bytes: KB4 * 8 });
+            await quota.put_object(s3, deleted, 'a', KB4, 1);
+            await quota.put_object(s3, deleted, 'b', KB4, 2);
+            await quota.put_object(s3, kept, 'a', KB4, 3);
+            await quota.assert_usage(deleted, KB4 * 2, 2);
+            await quota.assert_usage(kept, KB4, 1);
+
+            // The bucket is renamed by the wipe, so keep its id.
+            const deleted_id = quota.bucket_of(deleted)._id;
+            const kept_id = quota.bucket_of(kept)._id;
+            assert.ok(await quota.count_usage_rows(deleted_id) > 0, 'expected quotausages rows before the wipe');
+            const kept_rows = await quota.count_usage_rows(kept_id);
+            assert.ok(kept_rows > 0, 'expected quotausages rows for the other bucket');
+
+            await rpc_client.bucket.delete_bucket_and_objects({ name: deleted });
+
+            // The wipe only marks the bucket as deleting. BucketsReclaimer soft-deletes
+            // the objects (the quota trigger re-creates rows with negative deltas) and
+            // then removes the bucket and its quotausages rows.
+            const buckets_reclaimer = new BucketsReclaimer({
+                name: 'strict-quota-test-buckets-reclaimer',
+                client: rpc_client,
+            });
+            const bucket_exists = () => system_store.data.buckets.some(b => String(b._id) === String(deleted_id));
+            for (let i = 0; i < 100 && bucket_exists(); i++) {
+                await buckets_reclaimer.run_batch();
+            }
+            assert.ok(!bucket_exists(), 'expected BucketsReclaimer to remove the deleting bucket');
+
+            assert.strictEqual(await quota.count_usage_rows(deleted_id), 0,
+                'quotausages rows of the wiped bucket must be removed');
+            assert.strictEqual(await quota.count_usage_rows(kept_id), kept_rows,
+                'quotausages rows of other buckets must not change');
+            await quota.assert_usage(kept, KB4, 1);
         });
     });
 });

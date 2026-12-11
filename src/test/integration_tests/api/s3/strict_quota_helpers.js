@@ -135,6 +135,18 @@ async function usage(name) {
     };
 }
 
+// Number of raw quotausages shard rows of a bucket. usage() sums them and
+// returns zeros when there are none, so it cannot tell a missing row apart.
+async function count_usage_rows(bucket_id) {
+    const md_store = MDStore.instance();
+    const res = await db_client.instance().executeSQL(
+        `SELECT COUNT(*) AS count FROM ${md_store._quota_usage.name} WHERE scope_type = $1 AND scope_id = $2`,
+        ['bucket', String(bucket_id)],
+        { preferred_pool: md_store._postgres_pool }
+    );
+    return Number(res.rows[0].count);
+}
+
 async function assert_usage(name, bytes, objects) {
     const row = await usage(name);
     assert.strictEqual(row.bytes, BigInt(bytes), `${name} used_bytes`);
@@ -383,6 +395,7 @@ exports.read_object = read_object;
 exports.expect_error = expect_error;
 exports.expect_rpc = expect_rpc;
 exports.usage = usage;
+exports.count_usage_rows = count_usage_rows;
 exports.assert_usage = assert_usage;
 exports.refresh_cache = refresh_cache;
 exports.inventory = inventory;

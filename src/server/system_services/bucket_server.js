@@ -1353,20 +1353,28 @@ async function delete_bucket(req) {
             system: req.system._id,
             bucket: bucket._id
         });
-
-        try {
-            await server_rpc.client.object.delete_quota_usage({
-                scope_id: bucket._id
-            }, {
-                auth_token: auth_server.make_auth_token({
-                    system_id: req.system._id,
-                    role: 'admin',
-                })
-            });
-        } catch (err) {
-            dbg.warn('Error deleting quota usage configuration rules', err, err.stack);
-        }
+        await delete_bucket_quota_usage(req, bucket);
     });
+}
+
+ /**
+ * Delete the all the bucket related shard from quotausages schema 
+ * @param {Object} req
+ * @param {Object} bucket
+ */
+async function delete_bucket_quota_usage(req, bucket) {
+    try {
+        await server_rpc.client.object.delete_quota_usage({
+            scope_id: bucket._id
+        }, {
+            auth_token: auth_server.make_auth_token({
+                system_id: req.system._id,
+                role: 'admin',
+            })
+        });
+    } catch (err) {
+        dbg.warn('Error deleting quota usage configuration rules', err, err.stack);
+    }
 }
 
 /**

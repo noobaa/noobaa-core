@@ -818,7 +818,6 @@ class BucketSpaceFS extends BucketSpaceSimpleFS {
             const { name, policy } = params;
             dbg.log0('BucketSpaceFS.put_bucket_policy: Bucket name, policy', name, policy);
             const bucket = await this.config_fs.get_bucket_by_name(name);
-            nsfs_schema_utils.validate_bucket_schema(_.omitBy({ ...bucket, s3_policy: policy }, _.isUndefined));
             await access_policy_utils.validate_bucket_policy(policy, bucket.name, async principal =>
                 this.config_fs.is_account_exists_by_principal(principal, { silent_if_missing: true }));
             const stored_policy = await access_policy_utils.normalize_bucket_policy_for_storage(

@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3050]*/
+/*eslint max-lines: ["error", 3100]*/
 'use strict';
 
 require('../../util/fips');

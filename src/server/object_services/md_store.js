@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3600]*/
+/*eslint max-lines: ["error", 3700]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */

@@ -1007,14 +1007,22 @@ async function start_https_server(https_port, server_type, request_handler, nsfs
     const ssl_cert_info = await ssl_utils.get_ssl_cert_info(server_type, nsfs_config_root);
     const https_server = await ssl_utils.create_https_server(ssl_cert_info, true, request_handler, server_type);
     https_server.on('connection', http_server_connections_logger);
-    ssl_cert_info.on('update', updated_ssl_cert_info => {
+    const on_cert_update = updated_ssl_cert_info => {
         dbg.log0(`Setting updated ${server_type} ssl certs for endpoint.`);
         const updated_ssl_options = { ...updated_ssl_cert_info.cert, honorCipherOrder: true };
         ssl_utils.apply_tls_config(updated_ssl_options, server_type);
         https_server.setSecureContext(updated_ssl_options);
-    });
+    };
+    ssl_cert_info.on('update', on_cert_update);
     dbg.log0(`Starting ${server_type} server on HTTPS port ${https_port}`);
-    await listen_port(https_port, https_server, server_type);
+    try {
+        await listen_port(https_port, https_server, server_type);
+    } catch (err) {
+        // the (possibly cached) cert info must not retain a server that failed to start
+        ssl_cert_info.off('update', on_cert_update);
+        https_server.close();
+        throw err;
+    }
     dbg.log0(`Started ${server_type} HTTPS server successfully`);
     return https_server;
 }
@@ -1067,15 +1075,23 @@ function listen_port(port, server, server_type, host) {
     return new Promise((resolve, reject) => {
         if (server_type !== 'METRICS' && server_type !== 'BG_METRICS' && server_type !== 'FORK_HEALTH') {
             setup_endpoint_server(server);
+        } else {
+            // Non-endpoint servers (metrics, fork health) do not get the endpoint setup, so make sure
+            // sockets that stall (e.g. client that never reads the response) are eventually destroyed.
+            server.timeout = config.ENDPOINT_HTTP_SERVER_REQUEST_TIMEOUT;
+            server.requestTimeout = config.ENDPOINT_HTTP_SERVER_REQUEST_TIMEOUT;
         }
         const local_ip = host || process.env.LOCAL_IP || undefined;
-        server.listen(port, local_ip, err => {
-            if (err) {
-                dbg.error('ENDPOINT FAILED to listen', err);
-                reject(err);
-            } else {
-                resolve();
-            }
+        // the listen callback is only a 'listening' listener and never receives an error,
+        // listen errors (EADDRINUSE etc.) are emitted as 'error' events on the server.
+        const on_listen_error = err => {
+            dbg.error('ENDPOINT FAILED to listen', err);
+            reject(err);
+        };
+        server.once('error', on_listen_error);
+        server.listen(port, local_ip, () => {
+            server.off('error', on_listen_error);
+            resolve();
         });
     });
 }

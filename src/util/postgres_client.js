@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 2400]*/
+/*eslint max-lines: ["error", 2500]*/
 /*eslint no-use-before-define: ["error", { "classes": false }]*/
 'use strict';
 
@@ -674,6 +674,12 @@ class MultiTableBulkOp extends BulkOp {
      */
     update_many(table, selector, update) {
         this.add_query(build_update_one_sql(table.name, table.schema, selector, update));
+        return this;
+    }
+
+    /** DELETE every row the selector matches (as findAndRemoveOne, despite its name) */
+    delete_many(table, selector) {
+        this.add_query(build_remove_one_sql(table.name, table.schema, selector));
         return this;
     }
 }

@@ -277,12 +277,45 @@ async function upload_part(s3, bucket, key, upload_id, part_number, size, fill) 
     return { ETag: res.ETag, PartNumber: part_number, body };
 }
 
+/**
+ * Reclaim every deleted object there is to reclaim, not just one page.
+ *
+ * One run_batch() is one page of config.OBJECT_RECLAIMER_BATCH_SIZE candidates,
+ * read off deleted_unreclaimed_index and so ordered oldest-deleted-first. The
+ * caller's object is the newest one in the database, so a single batch only
+ * reaches it when the whole suite is run alone. Under the full index - one
+ * process, one coretest database, no background workers to drain anything -
+ * every earlier suite has left its deleted objects behind, the page fills with
+ * those, and the object under test is never looked at. That failed on CI only
+ * and could not be reproduced locally.
+ *
+ * So drain to empty. run_batch reports which of the three delays applies, and
+ * EMPTY is the one that means it found no objects and no ripe chunks.
+ */
 async function reclaim_deleted() {
     const reclaimer = new ObjectsReclaimer({
         name: 'strict-quota-test',
         client: rpc_client,
     });
-    await reclaimer.run_batch();
+    // ObjectsReclaimer ignores objects deleted less than config.RECLAIM_GRACE
+    // ago, to leave an in-flight upload time to commit its mapping. A test that
+    // deletes and then calls this would otherwise reclaim nothing at all.
+    const original_reclaim_grace = config.RECLAIM_GRACE;
+    config.RECLAIM_GRACE = 0;
+    try {
+        // Bounded so a batch that keeps reporting work - an error loop, say -
+        // fails the test on its own assertion rather than hanging the run.
+        const max_batches = 100;
+        let batches = 0;
+        while (batches < max_batches) {
+            batches += 1;
+            const delay = await reclaimer.run_batch();
+            if (delay === config.OBJECT_RECLAIMER_EMPTY_DELAY) return;
+        }
+        throw new Error(`reclaim_deleted: still finding work after ${max_batches} batches`);
+    } finally {
+        config.RECLAIM_GRACE = original_reclaim_grace;
+    }
 }
 
 function _upload_md_id(upload_id) {
@@ -298,6 +331,24 @@ async function count_live_multiparts(upload_id) {
 // After abort those rows are already deleted, so this must not move quotausages.
 async function delete_live_multiparts(upload_id) {
     await MDStore.instance().delete_multiparts_of_object({ _id: _upload_md_id(upload_id) });
+}
+
+/**
+ * Backdate an in-progress upload so a lifecycle AbortIncompleteMultipartUpload
+ * rule considers it expired.
+ *
+ * The rule's age test is on upload_started, not create_time, and it reads the
+ * time out of that value's own bytes - MDStore#remove_pending_multiparts
+ * compares `days_after_initiation` against the first 8 hex digits of
+ * data->>'upload_started' decoded as a unix timestamp. So aging the upload
+ * means handing it an id minted at the older time, which is what this builds:
+ * 8 hex digits of timestamp and the remaining 16 left at zero, the same layout
+ * object_server gives it when it sets upload_started to the object's own _id.
+ */
+async function age_upload(upload_id, days) {
+    const seconds = Math.floor((Date.now() - (days * 24 * 60 * 60 * 1000)) / 1000);
+    const aged = MDStore.instance().make_md_id(seconds.toString(16).padStart(8, '0') + '0'.repeat(16));
+    await MDStore.instance().update_object_by_id(_upload_md_id(upload_id), { upload_started: aged });
 }
 
 async function run_async_quota_cycle() {
@@ -407,6 +458,7 @@ exports.upload_part = upload_part;
 exports.reclaim_deleted = reclaim_deleted;
 exports.count_live_multiparts = count_live_multiparts;
 exports.delete_live_multiparts = delete_live_multiparts;
+exports.age_upload = age_upload;
 exports.run_async_quota_cycle = run_async_quota_cycle;
 exports.age_object = age_object;
 exports.run_lifecycle = run_lifecycle;

@@ -34,9 +34,19 @@ const REPLICATION_DEFAULTS = Object.freeze({
 
 mocha.describe('bg_task_executor', function() {
     const worker_count = config.BG_EXECUTOR_WORKERS;
-    const initial_load = system_store.is_finished_initial_load;
-    const initial_data = system_store.data;
     const task_queues = bg_queues_utils.BG_TASK_QUEUES;
+
+    // Captured when the suite starts, not while it is being defined. Describe
+    // bodies all run during file loading, before any hook, and at that point
+    // system_store has not loaded yet - so capturing here would restore
+    // `undefined` after every test and leave the singleton wiped for every
+    // later suite in the same mocha process.
+    let initial_load;
+    let initial_data;
+    mocha.before(function() {
+        initial_load = system_store.is_finished_initial_load;
+        initial_data = system_store.data;
+    });
 
     mocha.afterEach(function() {
         bg_queues_utils.BG_TASK_QUEUES = task_queues;

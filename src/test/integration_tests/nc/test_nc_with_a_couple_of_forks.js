@@ -329,6 +329,7 @@ const s3_uid6001 = generate_s3_client(access_details.access_key,
                     { io_stats: { read_count: 1 } },
                     { op_stats: { get_object: { count: 1 } } },
                     { iam_stats: { list_users: { count: 1 } } },
+                    { iam_account_stats: { alice: { request_count: 1, error_count: 1 } } },
                     { fs_workers_stats: { read: { count: 1 } } },
                     { nsfs_config_root: '/some/path' },
                     { ready_to_start_fork_server: true }

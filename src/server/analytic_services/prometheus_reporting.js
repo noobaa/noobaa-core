@@ -10,6 +10,7 @@ const { NodeJsReport } = require('./prometheus_reports/nodejs_report');
 const { NooBaaCoreReport } = require('./prometheus_reports/noobaa_core_report');
 const { NooBaaEndpointReport } = require('./prometheus_reports/noobaa_endpoint_report');
 const stats_aggregator = require('../system_services/stats_aggregator');
+const stats_collector_utils = require('../../util/stats_collector_utils');
 const AggregatorRegistry = require('prom-client').AggregatorRegistry;
 const aggregatorRegistry = new AggregatorRegistry();
 const http_utils = require('../../util/http_utils');
@@ -30,6 +31,7 @@ const BUCKET_METRIC_URL = '/metrics/bucket/';
 let io_stats_complete = {};
 let ops_stats_complete = {};
 let iam_ops_stats_complete = {};
+let iam_account_stats_complete = {};
 let fs_worker_stats_complete = {};
 let nc_buckets_stats = {};
 
@@ -132,6 +134,7 @@ async function start_server(
                     nsfs_counters: io_stats_complete,
                     op_stats_counters: ops_stats_complete,
                     iam_op_stats_counters: iam_ops_stats_complete,
+                    iam_account_stats_counters: iam_account_stats_complete,
                     fs_worker_stats_counters: fs_worker_stats_complete,
                     disk_usage: get_disk_usage_report(nsfs_metrics_statfs_path_cache),
                 };
@@ -291,6 +294,10 @@ async function metrics_nsfs_stats_handler() {
         }
     }
 
+    const iam_account_stats_counters = stats_collector_utils.format_iam_account_stats_counters(
+        stats_aggregator.get_iam_account_stats(false)
+    );
+
     const fs_worker_stats_counters = {};
     const fs_worker_stats = stats_aggregator.get_fs_workers_stats(false);
     // Building the report per fs worker name key and value
@@ -305,6 +312,7 @@ async function metrics_nsfs_stats_handler() {
         nsfs_counters: nsfs_io_stats,
         op_stats_counters: op_stats_counters,
         iam_op_stats_counters: iam_op_stats_counters,
+        iam_account_stats_counters: iam_account_stats_counters,
         fs_worker_stats_counters: fs_worker_stats_counters,
         disk_usage: get_disk_usage_report(nsfs_metrics_statfs_path_cache),
     };
@@ -354,6 +362,10 @@ function set_iam_ops_stats(ops_stats) {
     iam_ops_stats_complete = iam_op_stats_counters;
 }
 
+function set_iam_account_stats(account_stats) {
+    iam_account_stats_complete = stats_collector_utils.format_iam_account_stats_counters(account_stats);
+}
+
 function set_fs_worker_stats(fs_worker_stats) {
     const fs_worker_stats_counters = {};
     // Building the report per op name key and value
@@ -379,5 +391,6 @@ exports.start_server = start_server;
 exports.set_io_stats = set_io_stats;
 exports.set_ops_stats = set_ops_stats;
 exports.set_iam_ops_stats = set_iam_ops_stats;
+exports.set_iam_account_stats = set_iam_account_stats;
 exports.set_fs_worker_stats = set_fs_worker_stats;
 exports.set_nc_buckets_stats = set_nc_buckets_stats;

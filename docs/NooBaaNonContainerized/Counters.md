@@ -10,8 +10,9 @@
     1. [I/O Counters](#io-counters-nsfs_counters)
     2. [S3 Operation Counters](#s3-operation-counters-op_stats_counters)
     3. [IAM Operation Counters](#iam-operation-counters-iam_op_stats_counters)
-    4. [FS Worker Counters](#fs-worker-counters-fs_worker_stats_counters)
-    5. [Disk Usage](#disk-usage-disk_usage)
+    4. [IAM Account Counters](#iam-account-counters-iam_account_stats_counters)
+    5. [FS Worker Counters](#fs-worker-counters-fs_worker_stats_counters)
+    6. [Disk Usage](#disk-usage-disk_usage)
 8. [Notes and Behavior](#notes-and-behavior)
 9. [Examples](#examples)
     1. [System-wide Metrics Example](#system-wide-metrics-example)
@@ -73,6 +74,7 @@ When run without `--bucket`, the output JSON has the following top-level structu
       "nsfs_counters":          { ... },
       "op_stats_counters":      { ... },
       "iam_op_stats_counters":  { ... },
+      "iam_account_stats_counters": { ... },
       "fs_worker_stats_counters": { ... },
       "disk_usage":             { ... }
     }
@@ -85,6 +87,7 @@ When run without `--bucket`, the output JSON has the following top-level structu
 | `nsfs_counters` | Aggregate I/O read/write counts and bytes across all NSFS namespaces. |
 | `op_stats_counters` | Per-operation timing and error counters for S3 operations. |
 | `iam_op_stats_counters` | Per-operation timing and error counters for IAM operations. |
+| `iam_account_stats_counters` | Per root-account count of IAM requests handled and IAM requests that failed. |
 | `fs_worker_stats_counters` | Per-operation timing and error counters for native FS worker calls. |
 | `disk_usage` | Optional map of filesystem path → disk usage percentage (only populated when `NSFS_GLACIER_METRICS_STATFS_PATHS` is configured). |
 
@@ -311,6 +314,27 @@ Per-operation timing statistics for IAM API calls. Each IAM operation listed in 
 
 ---
 
+### IAM Account Counters (`iam_account_stats_counters`)
+
+Per root account, two monotonic counters of IAM API calls handled since the NooBaa process started. The key is the root account name from `accounts_by_name`. An IAM user call is counted on the owning root account.
+
+```json
+"iam_account_stats_counters": {
+  "alice": { "noobaa_nsfs_request_count": 120, "noobaa_nsfs_error_count": 4 }
+}
+```
+
+| Field | Description |
+|---|---|
+| `noobaa_nsfs_request_count` | IAM requests handled for the account. Authentication succeeded and an IAM operation was selected. |
+| `noobaa_nsfs_error_count` | Those requests whose IAM response was an error. |
+
+An account that has not handled an IAM request is absent. Absence means zero. Requests that fail before the account is known (bad signature, unknown access key, malformed body) are not counted. These counters stay in memory and reset on process restart. A scrape does not reset them. The owner name used for an IAM user is cached until that restart, so a rename of the root account shows up on this map after the process restarts.
+
+`noobaa_nsfs_error_count` is the value Scale health monitoring compares with its default or customer threshold. NooBaa does not raise that alert.
+
+---
+
 ### FS Worker Counters (`fs_worker_stats_counters`)
 
 Per-operation timing statistics for native filesystem calls made by NSFS FS workers.
@@ -383,6 +407,7 @@ If `NSFS_GLACIER_METRICS_STATFS_PATHS` is empty or unset, this field is an empty
 
 - **Only observed operations appear.** A counter group for an operation is absent from the output if that operation has not been performed since the last process start or stat reset.
 - **Timing counters require at least one success.** An operation that has only failed invocations will not appear in `op_stats_counters`, `iam_op_stats_counters`, or `fs_worker_stats_counters` until at least one successful call is recorded.
+- **IAM account counters keep error-only traffic.** An account whose IAM calls all fail appears in `iam_account_stats_counters` with `noobaa_nsfs_request_count` equal to `noobaa_nsfs_error_count`.
 - **Metrics are in-memory and ephemeral.** Restarting the NooBaa service process resets all counters to zero.
 - **Requires running metrics server.** The command will fail with `MetricsStatusFailed` if the metrics server is not listening on `EP_METRICS_SERVER_PORT` (default `7004`).
 - **Root permissions required.** Like all `noobaa-cli` commands.
@@ -438,6 +463,12 @@ Sample output:
         "noobaa_nsfs_iam_op_list_users_avg_time_milisec": 0,
         "noobaa_nsfs_iam_op_list_users_count": 2,
         "noobaa_nsfs_iam_op_list_users_error_count": 0
+      },
+      "iam_account_stats_counters": {
+        "alice": {
+          "noobaa_nsfs_request_count": 2,
+          "noobaa_nsfs_error_count": 0
+        }
       },
       "fs_worker_stats_counters": {
         "noobaa_nsfs_fs_worker_stat_min_time_milisec": 29,

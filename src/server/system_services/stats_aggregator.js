@@ -56,6 +56,8 @@ let nsfs_io_counters = _new_namespace_nsfs_stats();
 let op_stats = {};
 // Will hold the iam op stats (op name, min/max/avg time, count, error count)
 let iam_stats = {};
+// Per root-account IAM request and failure counts. Monotonic until process restart.
+let iam_account_stats = {};
 let fs_workers_stats = {};
 const nsfs_buckets_stats = {};
 
@@ -1279,6 +1281,7 @@ async function update_nsfs_stats(req) {
     if (_nsfs_counters.io_stats) _update_io_stats(_nsfs_counters.io_stats);
     if (_nsfs_counters.op_stats) _update_ops_stats(_nsfs_counters.op_stats);
     if (_nsfs_counters.iam_stats) _update_iam_stats(_nsfs_counters.iam_stats);
+    if (_nsfs_counters.iam_account_stats) _update_iam_account_stats(_nsfs_counters.iam_account_stats);
     if (_nsfs_counters.fs_workers_stats) _update_fs_stats(_nsfs_counters.fs_workers_stats);
 }
 
@@ -1287,12 +1290,14 @@ async function standalone_update_nsfs_stats(_nsfs_counters = {}) {
     if (_nsfs_counters.io_stats) _update_io_stats(_nsfs_counters.io_stats);
     if (_nsfs_counters.op_stats) _update_ops_stats(_nsfs_counters.op_stats);
     if (_nsfs_counters.iam_stats) _update_iam_stats(_nsfs_counters.iam_stats);
+    if (_nsfs_counters.iam_account_stats) _update_iam_account_stats(_nsfs_counters.iam_account_stats);
     if (_nsfs_counters.fs_workers_stats) _update_fs_stats(_nsfs_counters.fs_workers_stats);
     if (_nsfs_counters.bucket_counters) stats_collector_utils.merge_stats(nsfs_buckets_stats, _nsfs_counters.bucket_counters);
     if (cluster_module.isWorker) {
         process.send({ io_stats: _nsfs_counters.io_stats });
         process.send({ op_stats: _nsfs_counters.op_stats });
         process.send({ iam_stats: _nsfs_counters.iam_stats });
+        process.send({ iam_account_stats: _nsfs_counters.iam_account_stats });
         process.send({ fs_workers_stats: _nsfs_counters.fs_workers_stats });
         process.send({ nc_buckets: _nsfs_counters.bucket_counters });
     }
@@ -1321,6 +1326,10 @@ function _update_iam_stats(stats) {
             stats_collector_utils.update_nsfs_stats(iam_op_name, iam_stats, stats[iam_op_name]);
         }
     }
+}
+
+function _update_iam_account_stats(stats) {
+    stats_collector_utils.add_iam_account_stats(iam_account_stats, stats);
 }
 
 function _update_fs_stats(fs_stats) {
@@ -1366,6 +1375,15 @@ function get_iam_stats(reset_nsfs_counters = true) {
     return nsfs_iam_stats;
 }
 
+// Will return the current per-account IAM counters and reset them when asked.
+function get_iam_account_stats(reset_nsfs_counters = true) {
+    const current = iam_account_stats;
+    if (reset_nsfs_counters) {
+        iam_account_stats = {};
+    }
+    return current;
+}
+
 // Will return the current fs_workers_stats and reset it.
 function get_fs_workers_stats(reset_nsfs_counters = true) {
     const nsfs_fs_workers_stats = fs_workers_stats;
@@ -1399,6 +1417,7 @@ exports.get_object_usage_stats = get_object_usage_stats;
 exports.get_nsfs_io_stats = get_nsfs_io_stats;
 exports.get_op_stats = get_op_stats;
 exports.get_iam_stats = get_iam_stats;
+exports.get_iam_account_stats = get_iam_account_stats;
 exports.get_fs_workers_stats = get_fs_workers_stats;
 exports.get_nsfs_bucket_stats = get_nsfs_bucket_stats;
 //OP stats collection

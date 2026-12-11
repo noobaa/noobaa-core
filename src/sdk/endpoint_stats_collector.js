@@ -40,9 +40,15 @@ const merge_func = require('../util/stats_collector_utils').merge_stats;
  * }} EndpointStats
  * 
  * @typedef {{
+ *      request_count?: number;
+ *      error_count?: number;
+ * }} IamAccountStats
+ *
+ * @typedef {{
  *      io_stats?: IoStats;
  *      op_stats?: { [op: string]: OpStats }
  *      iam_stats?: { [op: string]: OpStats }
+ *      iam_account_stats?: { [account_name: string]: IamAccountStats }
  *      fs_workers_stats?: { [op: string]: OpStats }
  * }} NsfsStats
  * 
@@ -229,6 +235,23 @@ class EndpointStatsCollector {
         if (bucket_name) {
             this.prom_metrics_report.inc('hub_write_bytes', { bucket_name }, size);
         }
+    }
+
+    /**
+     * Count one IAM request handled for an account.
+     * error is 1 when the IAM response is a failure.
+     * @param {{ account_name: string, error?: number }} params
+     */
+    update_iam_account_counters({ account_name, error = 0 }) {
+        if (!account_name) return;
+        this.nsfs_stats_collector.update({
+            iam_account_stats: {
+                [account_name]: {
+                    request_count: 1,
+                    error_count: error ? 1 : 0,
+                }
+            }
+        });
     }
 
     update_ops_counters({ time, stats_type, op_name, error = 0, trigger_send = true }) {

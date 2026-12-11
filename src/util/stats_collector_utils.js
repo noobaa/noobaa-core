@@ -69,6 +69,44 @@ function update_nsfs_stats(op_name, stats, new_data) {
     }
 }
 
+/**
+ * Add per-account IAM request deltas onto target.
+ * Error-only batches are kept: a failure still counts when every request in the batch failed.
+ * @param {{ [account_name: string]: { request_count?: number, error_count?: number } }} target
+ * @param {{ [account_name: string]: { request_count?: number, error_count?: number } }} updates
+ */
+function add_iam_account_stats(target, updates) {
+    if (!updates) return target;
+    for (const [account_name, stat] of Object.entries(updates)) {
+        if (!account_name || !stat) continue;
+        const request_count = stat.request_count || 0;
+        const error_count = stat.error_count || 0;
+        if (!request_count && !error_count) continue;
+        const current = target[account_name] || { request_count: 0, error_count: 0 };
+        current.request_count += request_count;
+        current.error_count += error_count;
+        target[account_name] = current;
+    }
+    return target;
+}
+
+/**
+ * Public /metrics/nsfs_stats shape for per-account IAM counters.
+ * @param {{ [account_name: string]: { request_count?: number, error_count?: number } }} account_stats
+ * @returns {{ [account_name: string]: { noobaa_nsfs_request_count: number, noobaa_nsfs_error_count: number } }}
+ */
+function format_iam_account_stats_counters(account_stats) {
+    const iam_account_stats_counters = {};
+    for (const [account_name, stat] of Object.entries(account_stats || {})) {
+        if (!account_name || !stat) continue;
+        iam_account_stats_counters[account_name] = {
+            noobaa_nsfs_request_count: stat.request_count || 0,
+            noobaa_nsfs_error_count: stat.error_count || 0,
+        };
+    }
+    return iam_account_stats_counters;
+}
+
 function merge_func(data, updates) {
     return _.mergeWith(data, updates, (value, update, key, object, source) => {
         if (typeof update === 'number') {
@@ -86,4 +124,6 @@ function merge_func(data, updates) {
 exports.op_names = op_names;
 exports.iam_op_names = iam_op_names;
 exports.update_nsfs_stats = update_nsfs_stats;
+exports.add_iam_account_stats = add_iam_account_stats;
+exports.format_iam_account_stats_counters = format_iam_account_stats_counters;
 exports.merge_stats = merge_func;

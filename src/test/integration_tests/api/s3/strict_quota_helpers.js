@@ -277,6 +277,21 @@ async function upload_part(s3, bucket, key, upload_id, part_number, size, fill) 
     return { ETag: res.ETag, PartNumber: part_number, body };
 }
 
+/**
+ * Reclaim every deleted object there is to reclaim, not just one page.
+ *
+ * One run_batch() is one page of config.OBJECT_RECLAIMER_BATCH_SIZE candidates,
+ * read off deleted_unreclaimed_index and so ordered oldest-deleted-first. The
+ * caller's object is the newest one in the database, so a single batch only
+ * reaches it when the whole suite is run alone. Under the full index - one
+ * process, one coretest database, no background workers to drain anything -
+ * every earlier suite has left its deleted objects behind, the page fills with
+ * those, and the object under test is never looked at. That failed on CI only
+ * and could not be reproduced locally.
+ *
+ * So drain to empty. run_batch reports which of the three delays applies, and
+ * EMPTY is the one that means it found no objects and no ripe chunks.
+ */
 async function reclaim_deleted() {
     const reclaimer = new ObjectsReclaimer({
         name: 'strict-quota-test',
@@ -288,7 +303,16 @@ async function reclaim_deleted() {
     const original_reclaim_grace = config.RECLAIM_GRACE;
     config.RECLAIM_GRACE = 0;
     try {
-        await reclaimer.run_batch();
+        // Bounded so a batch that keeps reporting work - an error loop, say -
+        // fails the test on its own assertion rather than hanging the run.
+        const max_batches = 100;
+        let batches = 0;
+        while (batches < max_batches) {
+            batches += 1;
+            const delay = await reclaimer.run_batch();
+            if (delay === config.OBJECT_RECLAIMER_EMPTY_DELAY) return;
+        }
+        throw new Error(`reclaim_deleted: still finding work after ${max_batches} batches`);
     } finally {
         config.RECLAIM_GRACE = original_reclaim_grace;
     }

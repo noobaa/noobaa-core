@@ -197,6 +197,82 @@ mocha.describe('strict bucket quota', function() {
         });
     });
 
+    mocha.it('aborting a multipart upload releases every completed part immediately', async function() {
+        const bucket = 'sq-abort-mpu';
+        await quota.with_buckets(s3, [bucket], async () => {
+            // kept + first part 1 + part 2 + replaced part 1
+            await quota.set_strict(bucket, { bytes: KB4 * 5 });
+            const kept = await quota.put_object(s3, bucket, 'kept', KB4, 1);
+            quota.refresh_cache(bucket);
+
+            const empty = await s3.createMultipartUpload({ Bucket: bucket, Key: 'empty' });
+            await s3.abortMultipartUpload({
+                Bucket: bucket,
+                Key: 'empty',
+                UploadId: empty.UploadId,
+            });
+            await quota.assert_usage(bucket, KB4, 1);
+
+            const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'big' });
+            await quota.upload_part(s3, bucket, 'big', opened.UploadId, 1, KB4, 2);
+            await quota.upload_part(s3, bucket, 'big', opened.UploadId, 2, KB4 * 2, 3);
+            // Replacing a part leaves the previous copy charged until it is deleted.
+            await quota.upload_part(s3, bucket, 'big', opened.UploadId, 1, KB4, 4);
+            await quota.assert_usage(bucket, KB4 * 5, 1);
+            quota.refresh_cache(bucket);
+            await quota.expect_error(
+                () => quota.put_object(s3, bucket, 'overflow', KB4, 5),
+                'QuotaExceeded',
+                403,
+            );
+
+            await s3.abortMultipartUpload({
+                Bucket: bucket,
+                Key: 'big',
+                UploadId: opened.UploadId,
+            });
+
+            await quota.assert_usage(bucket, KB4, 1);
+            assert.strictEqual(await quota.count_live_multiparts(opened.UploadId), 0);
+            await quota.assert_matches_bucket(s3, bucket);
+            assert.deepStrictEqual(await quota.read_object(s3, bucket, 'kept'), kept);
+
+            // The reclaimer deletes multipart rows later. They are already deleted,
+            // so this must not subtract the part sizes a second time.
+            await quota.delete_live_multiparts(opened.UploadId);
+            await quota.assert_usage(bucket, KB4, 1);
+
+            quota.refresh_cache(bucket);
+            const after = await quota.put_object(s3, bucket, 'after', KB4, 6);
+            await quota.assert_usage(bucket, KB4 * 2, 2);
+            assert.deepStrictEqual(await quota.read_object(s3, bucket, 'after'), after);
+        });
+    });
+
+    mocha.it('aborting a multipart upload started under strict quota releases parts after a switch to async', async function() {
+        const bucket = 'sq-abort-after-async';
+        await quota.with_buckets(s3, [bucket], async () => {
+            await quota.set_strict(bucket, { bytes: KB4 * 8 });
+            const kept = await quota.put_object(s3, bucket, 'kept', KB4, 1);
+            const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'big' });
+            await quota.upload_part(s3, bucket, 'big', opened.UploadId, 1, KB4 * 2, 2);
+            await quota.assert_usage(bucket, KB4 * 3, 1);
+
+            await quota.set_quota_mode(bucket, 'async');
+            await quota.assert_usage(bucket, KB4 * 3, 1);
+
+            await s3.abortMultipartUpload({
+                Bucket: bucket,
+                Key: 'big',
+                UploadId: opened.UploadId,
+            });
+
+            await quota.assert_usage(bucket, KB4, 1);
+            assert.strictEqual(await quota.count_live_multiparts(opened.UploadId), 0);
+            assert.deepStrictEqual(await quota.read_object(s3, bucket, 'kept'), kept);
+        });
+    });
+
     mocha.it('a multipart upload started under strict quota still adds its full size after a switch to async', async function() {
         const bucket = 'sq-mpu-async';
         await quota.with_buckets(s3, [bucket], async () => {
@@ -558,6 +634,89 @@ mocha.describe('strict bucket quota', function() {
         });
     });
 
+
+    mocha.it('an empty bucket accepts suspended strict quota and later limits are enforced', async function() {
+        const bucket = 'sq-suspended-strict';
+        const bytes = KB4 * 4;
+        const objects = 2;
+        await quota.with_buckets(s3, [bucket], async () => {
+            await quota.set_quota_mode(bucket, 'strict');
+            let info = await rpc_client.bucket.read_bucket({ name: bucket });
+            assert.deepStrictEqual(info.quota, { mode: 'strict' });
+
+            const first = await quota.put_object(s3, bucket, 'a', KB4, 1);
+            await quota.assert_usage(bucket, KB4, 1);
+            // Snapshot while usage is still under the limits applied below.
+            // Later writes pass that snapshot because suspended quota has no limits.
+            await quota.run_async_quota_cycle();
+            const over = await quota.put_object(s3, bucket, 'over', KB4 * 4, 2);
+            await quota.assert_usage(bucket, KB4 * 5, 2);
+            const opened = await s3.createMultipartUpload({ Bucket: bucket, Key: 'parted' });
+            const part = await quota.upload_part(s3, bucket, 'parted', opened.UploadId, 1, KB4, 3);
+            await s3.completeMultipartUpload({
+                Bucket: bucket,
+                Key: 'parted',
+                UploadId: opened.UploadId,
+                MultipartUpload: {
+                    Parts: [{ ETag: part.ETag, PartNumber: 1 }],
+                },
+            });
+            await quota.assert_usage(bucket, KB4 * 6, 3);
+            await quota.put_object(s3, bucket, 'after-stats', KB4, 4);
+            await quota.assert_usage(bucket, KB4 * 7, 4);
+
+            await quota.set_strict(bucket, { bytes, objects });
+            info = await rpc_client.bucket.read_bucket({ name: bucket });
+            assert.strictEqual(info.quota.mode, 'strict');
+            assert.strictEqual(info.quota.size.value, 1);
+            assert.strictEqual(info.quota.quantity.value, objects);
+            quota.refresh_cache(bucket);
+            await quota.expect_error(
+                () => quota.put_object(s3, bucket, 'rejected', KB4, 6),
+                'QuotaExceeded',
+                403,
+            );
+            await quota.assert_usage(bucket, KB4 * 7, 4);
+            assert.deepStrictEqual(await quota.read_object(s3, bucket, 'a'), first);
+            assert.deepStrictEqual(await quota.read_object(s3, bucket, 'over'), over);
+            await s3.deleteObject({ Bucket: bucket, Key: 'a' });
+            await quota.assert_usage(bucket, KB4 * 6, 3);
+            await quota.assert_matches_bucket(s3, bucket);
+        });
+    });
+
+    mocha.it('mode-only strict requires an empty bucket unless strict enforcement is already enabled', async function() {
+        const bucket = 'sq-suspend-empty';
+        await quota.with_buckets(s3, [bucket], async () => {
+            await rpc_client.bucket.update_bucket({
+                name: bucket,
+                quota: {
+                    size: { value: 1, unit: 'G' },
+                    quantity: { value: 10 },
+                    mode: 'async',
+                },
+            });
+            await quota.put_object(s3, bucket, 'async-obj', 32, 1);
+            await quota.expect_rpc(
+                () => quota.set_quota_mode(bucket, 'strict'),
+                'INVALID_BUCKET_STATE',
+            );
+            let info = await rpc_client.bucket.read_bucket({ name: bucket });
+            assert.strictEqual(info.quota.mode, undefined);
+            assert.strictEqual(info.quota.quantity.value, 10);
+
+            await s3.deleteObject({ Bucket: bucket, Key: 'async-obj' });
+            await quota.set_strict(bucket, { bytes: KB4 * 4, objects: 2 });
+            await quota.put_object(s3, bucket, 'a', KB4, 2);
+            await quota.assert_usage(bucket, KB4, 1);
+            await quota.set_quota_mode(bucket, 'strict');
+            info = await rpc_client.bucket.read_bucket({ name: bucket });
+            assert.deepStrictEqual(info.quota, { mode: 'strict' });
+
+            await quota.put_object(s3, bucket, 'past-old-limit', KB4 * 4, 3);
+            await quota.assert_usage(bucket, KB4 * 5, 2);
+        });
+    });
 
     mocha.it('async quota still rejects from the storage_stats snapshot', async function() {
         const bucket = 'sq-tc25';

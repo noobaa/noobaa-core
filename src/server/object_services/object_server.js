@@ -701,6 +701,9 @@ async function check_strict_quota_usage(bucket, obj_key, obj_size, objects) {
         if (err.rpc_code === 'QUOTA_EXCEEDED') {
             const { size, count } = await adjust_object_size_for_quota({bucket, obj_key, size: obj_size});
             if (size >= 0) await quota_usage_cache.check_quota_usage(bucket, { bytes: size, objects: count });
+        } else {
+            dbg.error('check_strict_quota_usage failed with error', err);
+            throw err;
         }
     }
 }
@@ -753,10 +756,16 @@ async function abort_object_upload(req) {
     //and only then delete. Thus not having currently allocated parts deleted,
     //while continuing to ul resulting in a partial file
     const obj = await find_object_upload(req);
-    await MDStore.instance().delete_object_by_id(obj._id);
     // The upload has ended - drop any stale cached entry so that a racing
     // create_multipart (served from object_md_cache) won't see upload_started
     // still set and insert an orphan multipart row for a deleted object.
+    // Part bytes follow the upload's quota tag. The tag stays after the bucket
+    // leaves strict mode, so abort releases those parts in this transaction.
+    if (obj.triggers?.includes('quota')) {
+        await MDStore.instance().delete_object_and_multiparts_by_id(obj._id);
+    } else {
+        await MDStore.instance().delete_object_by_id(obj._id);
+    }
     object_md_cache.invalidate_key(String(obj._id));
 }
 

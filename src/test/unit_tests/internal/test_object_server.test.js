@@ -544,6 +544,77 @@ describe('object_server - update_bulk_delete_results', () => {
     });
 });
 
+describe('object_server - abort_object_upload', () => {
+    const obj_id = '507f1f77bcf86cd799439011';
+    let md;
+
+    beforeEach(() => {
+        md = {
+            is_valid_md_id: jest.fn().mockReturnValue(true),
+            make_md_id: jest.fn(id => id),
+            find_object_by_id: jest.fn(),
+            delete_object_by_id: jest.fn().mockResolvedValue(undefined),
+            delete_object_and_multiparts_by_id: jest.fn().mockResolvedValue(undefined),
+        };
+        jest.spyOn(MDStore, 'instance').mockReturnValue(md);
+    });
+
+    afterEach(() => {
+        jest.restoreAllMocks();
+    });
+
+    function make_req(bucket_quota) {
+        return {
+            system: {
+                _id: 'system-id',
+                buckets_by_name: {
+                    'test-bucket': {
+                        _id: 'bucket-id',
+                        quota: bucket_quota,
+                    },
+                },
+            },
+            rpc_params: {
+                bucket: new SensitiveString('test-bucket'),
+                key: 'obj',
+                obj_id,
+            },
+        };
+    }
+
+    function upload(triggers) {
+        return {
+            _id: obj_id,
+            system: 'system-id',
+            bucket: 'bucket-id',
+            key: 'obj',
+            upload_started: obj_id,
+            triggers,
+        };
+    }
+
+    test('releases multiparts when the upload is tagged for quota after the bucket leaves strict mode', async () => {
+        md.find_object_by_id.mockResolvedValue(upload(['quota']));
+
+        await object_server.abort_object_upload(make_req(undefined));
+
+        expect(md.delete_object_and_multiparts_by_id).toHaveBeenCalledWith(obj_id);
+        expect(md.delete_object_by_id).not.toHaveBeenCalled();
+    });
+
+    test('leaves multipart cleanup for later when the upload has no quota tag', async () => {
+        md.find_object_by_id.mockResolvedValue(upload(undefined));
+
+        await object_server.abort_object_upload(make_req({
+            mode: 'strict',
+            size: { value: 1, unit: 'G' },
+        }));
+
+        expect(md.delete_object_by_id).toHaveBeenCalledWith(obj_id);
+        expect(md.delete_object_and_multiparts_by_id).not.toHaveBeenCalled();
+    });
+});
+
 describe('object_server._is_object_locked', () => {
     const { _is_object_locked } = object_server.__testing;
     const future = new Date(Date.now() + 24 * 60 * 60 * 1000);

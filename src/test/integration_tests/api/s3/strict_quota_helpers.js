@@ -69,7 +69,9 @@ async function set_async_count(name, objects) {
     });
 }
 
-// Mode only. The server keeps the size and quantity already stored on the bucket.
+// { mode: 'async' } keeps the stored size and quantity.
+// { mode: 'strict' } stores suspended strict quota. From async or no quota
+// the bucket must be empty. From enabled strict it may already have objects.
 async function set_quota_mode(name, mode) {
     await rpc_client.bucket.update_bucket({
         name,
@@ -109,6 +111,16 @@ async function expect_error(fn, code, status) {
     } catch (err) {
         assert.strictEqual(err_code(err), code, err.message);
         if (status) assert.strictEqual(err.$metadata.httpStatusCode, status);
+        return;
+    }
+    assert.fail(`expected ${code}`);
+}
+
+async function expect_rpc(fn, code) {
+    try {
+        await fn();
+    } catch (err) {
+        assert.strictEqual(err.rpc_code, code, err.message);
         return;
     }
     assert.fail(`expected ${code}`);
@@ -261,6 +273,21 @@ async function reclaim_deleted() {
     await reclaimer.run_batch();
 }
 
+function _upload_md_id(upload_id) {
+    return MDStore.instance().make_md_id(upload_id);
+}
+
+async function count_live_multiparts(upload_id) {
+    const rows = await MDStore.instance().find_all_multiparts_of_object(_upload_md_id(upload_id));
+    return rows.length;
+}
+
+// The object reclaimer soft-deletes multipart rows that abort left behind.
+// After abort those rows are already deleted, so this must not move quotausages.
+async function delete_live_multiparts(upload_id) {
+    await MDStore.instance().delete_multiparts_of_object({ _id: _upload_md_id(upload_id) });
+}
+
 async function run_async_quota_cycle() {
     // One aggregator slice that includes objects written before this call.
     // Production waits out MD_GRACE and walks in 30s steps. The snapshot gate
@@ -354,6 +381,7 @@ exports.make_body = make_body;
 exports.put_object = put_object;
 exports.read_object = read_object;
 exports.expect_error = expect_error;
+exports.expect_rpc = expect_rpc;
 exports.usage = usage;
 exports.assert_usage = assert_usage;
 exports.refresh_cache = refresh_cache;
@@ -364,6 +392,8 @@ exports.remove_created_buckets = remove_created_buckets;
 exports.with_buckets = with_buckets;
 exports.upload_part = upload_part;
 exports.reclaim_deleted = reclaim_deleted;
+exports.count_live_multiparts = count_live_multiparts;
+exports.delete_live_multiparts = delete_live_multiparts;
 exports.run_async_quota_cycle = run_async_quota_cycle;
 exports.age_object = age_object;
 exports.run_lifecycle = run_lifecycle;

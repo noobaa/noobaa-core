@@ -55,7 +55,8 @@ function _quota_exceeded_message(scope) {
 }
 
 /**
- * Admit bytes/objects against the cached counter. Throws error when the sum of used_bytes/used_objects and 
+ * Admit bytes/objects against the cached counter only when the strict quota enabled. 
+ * Throws error when the sum of used_bytes/used_objects and 
  * next byte/objects is greater than the quota limit. else return.
  *
  * @param {object} scope
@@ -64,7 +65,11 @@ function _quota_exceeded_message(scope) {
  */
 async function check_quota_usage(scope, delta = {}) {
     const quota = new Quota(scope?.quota);
-    if (!quota.is_strict()) return null;
+    if (!quota.is_strict_enabled()) {
+        // Suspended writes still update quotausages. Drop a snapshot taken
+        // while enforcement was on so the next enabled check reads that sum.
+        return null;
+    }
     // Callers pass bytes; complete_multipart passes size. Missing Content-Length must not throw inside BigInt().
     const bytes = Math.max(0, Number(delta.bytes ?? delta.size) || 0);
     const objects = Math.max(0, Number(delta.objects) || 0);

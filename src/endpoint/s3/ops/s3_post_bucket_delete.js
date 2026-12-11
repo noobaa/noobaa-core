@@ -18,7 +18,7 @@ async function post_bucket_delete(req) {
     if (!delete_data) throw new S3Error(S3Error.MalformedXML);
     const delete_list = req.body.Delete.Object;
     if (!delete_list) throw new S3Error(S3Error.MalformedXML);
-    const quiet = req.body.Delete.Quiet?.[0];
+    const quiet = req.body.Delete.Quiet?.[0] === 'true';
 
     if (delete_list.length > 1000) {
         dbg.error('The request can not contain a list of more than 1000 keys');

@@ -302,7 +302,7 @@ config.DB_TYPE = /** @type {nb.DBType} */ (process.env.DB_TYPE || 'postgres');
 
 config.MESSAGE_QUEUE_TYPE = 'postgres';
 config.MESSAGE_QUEUE_DEFAULT_VISIBILITY_MS = 60 * 60 * 1000;
-config.MESSAGE_QUEUE_DEFAULT_RETRY_LIMIT = 4;
+config.MESSAGE_QUEUE_DEFAULT_RETRY_LIMIT = 0;
 config.MESSAGE_QUEUE_DEFAULT_RETRY_DELAY_MS = 1000;
 config.MESSAGE_QUEUE_DEFAULT_CAPACITY = 10000;
 config.MESSAGE_QUEUE_DEFAULT_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
@@ -324,7 +324,10 @@ config.BG_EXECUTOR_SYSTEM_WAIT_TIMEOUT_MS = 2 * 60 * 1000;
 config.REPLICATION_EXECUTOR_WEIGHT = 100;
 
 config.POSTGRES_DEFAULT_MAX_CLIENTS = 10;
-config.POSTGRES_MD_MAX_CLIENTS = (process.env.LOCAL_MD_SERVER === 'true') ? 70 : 10;
+// md pool size, default 10. Endpoints serving md in-process (LOCAL_MD_SERVER) get the full pool. The bg
+// executor also serves md in-process but only to copy replicated objects, so it keeps the small default
+// pool to stay cheap as executors scale out (the operator's max_connections budget assumes this).
+config.POSTGRES_MD_MAX_CLIENTS = (process.env.LOCAL_MD_SERVER === 'true' && process.env.BG_WORKERS_MODE !== 'executor') ? 70 : 10;
 config.POSTGRES_CONNECTION_TIMEOUT_MS = 10 * 1000;
 // Idle time before the first TCP keepalive probe on a pooled connection. Keepalive is the only
 // way to notice a peer that vanished while we are waiting to read a query result - there is no
@@ -901,6 +904,15 @@ config.BUCKET_DIFF_FOR_REPLICATION = true;
 config.BUCKET_REPLICATION_SKIP_METADATA_CHECK_NON_VERSIONED = false;
 config.LOG_REPLICATION_MAX_CONCURRENT_POLICIES = 10;
 config.LOG_REPLICATION_MAX_CONCURRENT_RULES = 10;
+config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = 100;
+config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = 5000;
+config.REPLICATION_COPY_CONCURRENCY = 100;
+config.REPLICATION_QUEUE_VISIBILITY_MS = 60 * 60 * 1000;
+config.REPLICATION_QUEUE_RETRY_LIMIT = 0;
+config.REPLICATION_QUEUE_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
+config.REPLICATION_QUEUE_RETRY_DELAY_MS = 1000;
+// change to 'postgres' to enable replication queue in postgres, or 'none' to disable it
+config.REPLICATION_QUEUE_TYPE = 'none';
 
 ////////////////////////////////
 //      BUCKET LOGGING        //

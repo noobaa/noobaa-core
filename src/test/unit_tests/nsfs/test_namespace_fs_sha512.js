@@ -38,26 +38,31 @@ function dummy_object_sdk() {
     };
 }
 
+const bucket = 'sha512-bucket';
+
+function open_sha512_ns() {
+    // macOS /var is a symlink. The boundary check compares real paths.
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nsfs-sha512-')));
+    const ns = new NamespaceFS({
+        bucket_path: path.join(root, bucket),
+        bucket_id: 'sha512-bucket-id',
+        namespace_resource_id: undefined,
+        access_mode: undefined,
+        versioning: 'DISABLED',
+        force_md5_etag: false,
+        stats: undefined,
+    });
+    fs.mkdirSync(ns.bucket_path);
+    return { root, ns, object_sdk: dummy_object_sdk() };
+}
+
 mocha.describe('namespace_fs SHA-512', function() {
-    const bucket = 'sha512-bucket';
     let root;
     let ns;
     let object_sdk;
 
     mocha.beforeEach(function() {
-        // macOS /var is a symlink. The boundary check compares real paths.
-        root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nsfs-sha512-')));
-        ns = new NamespaceFS({
-            bucket_path: path.join(root, bucket),
-            bucket_id: 'sha512-bucket-id',
-            namespace_resource_id: undefined,
-            access_mode: undefined,
-            versioning: 'DISABLED',
-            force_md5_etag: false,
-            stats: undefined,
-        });
-        fs.mkdirSync(ns.bucket_path);
-        object_sdk = dummy_object_sdk();
+        ({ root, ns, object_sdk } = open_sha512_ns());
     });
 
     mocha.afterEach(function() {
@@ -158,6 +163,8 @@ mocha.describe('namespace_fs SHA-512', function() {
             listed.multiparts.map(part => part.checksum_value).sort(),
             parts.map(sha512_b64).sort(),
         );
+        const names = fs.readdirSync(ns._mpu_path({ obj_id: create_res.obj_id }));
+        assert.strictEqual(names.some(name => name.startsWith('incoming-')), false);
         const complete_res = await ns.complete_object_upload({
             obj_id: create_res.obj_id,
             bucket,
@@ -440,5 +447,181 @@ mocha.describe('complete_object_upload part checksum schema', function() {
         assert.strictEqual(validate({ num: 1, etag: 'abc', checksum_value: sha512_b64('aaaa') }), true);
         assert.strictEqual(validate({ num: 1, etag: 'abc' }), true);
         assert.strictEqual(validate({ num: 1, etag: 'abc', other: 'no' }), false);
+    });
+});
+
+mocha.describe('namespace_fs SHA-512 part replacement', function() {
+    let root;
+    let ns;
+    let object_sdk;
+
+    mocha.beforeEach(function() {
+        ({ root, ns, object_sdk } = open_sha512_ns());
+    });
+
+    mocha.afterEach(function() {
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    mocha.it('keeps the previous part when the replacement SHA-512 does not match', async function() {
+        const first = Buffer.from('aaaa');
+        const replacement = Buffer.from('bbbb');
+        const create_res = await ns.create_object_upload({
+            bucket,
+            key: 'replace-part',
+            checksum_params: { checksum_algorithm: 'SHA512' },
+        }, object_sdk);
+        const first_res = await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-part',
+            num: 1,
+            size: first.length,
+            source_stream: buffer_utils.buffer_to_read_stream(first),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: sha512_b64(first),
+            },
+        }, object_sdk);
+        await assert.rejects(
+            ns.upload_multipart({
+                obj_id: create_res.obj_id,
+                bucket,
+                key: 'replace-part',
+                num: 1,
+                size: replacement.length,
+                source_stream: buffer_utils.buffer_to_read_stream(replacement),
+                checksum_params: {
+                    checksum_algorithm: 'SHA512',
+                    checksum_value: sha512_b64('other'),
+                },
+            }, object_sdk),
+            err => err.rpc_code === 'BAD_DIGEST_CHECKSUM',
+        );
+        const listed = await ns.list_multiparts({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-part',
+        }, object_sdk);
+        assert.strictEqual(listed.multiparts.length, 1);
+        assert.strictEqual(listed.multiparts[0].etag, first_res.etag);
+        assert.strictEqual(listed.multiparts[0].checksum_value, sha512_b64(first));
+        const names = fs.readdirSync(ns._mpu_path({ obj_id: create_res.obj_id }));
+        assert.strictEqual(names.some(name => name.startsWith('incoming-')), false);
+        const complete_res = await ns.complete_object_upload({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-part',
+            multiparts: [{ num: 1, etag: first_res.etag, checksum_value: sha512_b64(first) }],
+        }, object_sdk);
+        assert.strictEqual(
+            complete_res.checksum_params.checksum_value,
+            checksum_utils.build_composite_checksum('SHA512', [sha512_b64(first)]),
+        );
+        const read_res = buffer_utils.write_stream();
+        await ns.read_object_stream({ bucket, key: 'replace-part' }, object_sdk, read_res);
+        assert.deepStrictEqual(read_res.join(), first);
+    });
+
+    mocha.it('replaces a part when the new SHA-512 matches', async function() {
+        const first = Buffer.from('aaaa');
+        const replacement = Buffer.from('bbbb');
+        const create_res = await ns.create_object_upload({
+            bucket,
+            key: 'replace-ok',
+            checksum_params: { checksum_algorithm: 'SHA512' },
+        }, object_sdk);
+        await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-ok',
+            num: 1,
+            size: first.length,
+            source_stream: buffer_utils.buffer_to_read_stream(first),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: sha512_b64(first),
+            },
+        }, object_sdk);
+        const replaced = await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-ok',
+            num: 1,
+            size: replacement.length,
+            source_stream: buffer_utils.buffer_to_read_stream(replacement),
+            checksum_params: {
+                checksum_algorithm: 'SHA512',
+                checksum_value: sha512_b64(replacement),
+            },
+        }, object_sdk);
+        const listed = await ns.list_multiparts({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-ok',
+        }, object_sdk);
+        assert.strictEqual(listed.multiparts.length, 1);
+        assert.strictEqual(listed.multiparts[0].etag, replaced.etag);
+        assert.strictEqual(listed.multiparts[0].checksum_value, sha512_b64(replacement));
+        const complete_res = await ns.complete_object_upload({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-ok',
+            multiparts: [{ num: 1, etag: replaced.etag, checksum_value: sha512_b64(replacement) }],
+        }, object_sdk);
+        assert.strictEqual(
+            complete_res.checksum_params.checksum_value,
+            checksum_utils.build_composite_checksum('SHA512', [sha512_b64(replacement)]),
+        );
+        const read_res = buffer_utils.write_stream();
+        await ns.read_object_stream({ bucket, key: 'replace-ok' }, object_sdk, read_res);
+        assert.deepStrictEqual(read_res.join(), replacement);
+    });
+
+    mocha.it('keeps the previous part when the replacement MD5 does not match', async function() {
+        ns.force_md5_etag = true;
+        const body = Buffer.from('abcd');
+        const replacement = Buffer.from('wxyz');
+        const create_res = await ns.create_object_upload({
+            bucket,
+            key: 'replace-md5',
+        }, object_sdk);
+        const first_res = await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-md5',
+            num: 1,
+            size: body.length,
+            source_stream: buffer_utils.buffer_to_read_stream(body),
+            md5_b64: crypto.createHash('md5').update(body).digest('base64'),
+        }, object_sdk);
+        await assert.rejects(
+            ns.upload_multipart({
+                obj_id: create_res.obj_id,
+                bucket,
+                key: 'replace-md5',
+                num: 1,
+                size: replacement.length,
+                source_stream: buffer_utils.buffer_to_read_stream(replacement),
+                md5_b64: crypto.createHash('md5').update('other').digest('base64'),
+            }, object_sdk),
+            err => err.code === 'BadDigest',
+        );
+        const listed = await ns.list_multiparts({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-md5',
+        }, object_sdk);
+        assert.strictEqual(listed.multiparts.length, 1);
+        assert.strictEqual(listed.multiparts[0].etag, first_res.etag);
+        await ns.complete_object_upload({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'replace-md5',
+            multiparts: [{ num: 1, etag: first_res.etag }],
+        }, object_sdk);
+        const read_res = buffer_utils.write_stream();
+        await ns.read_object_stream({ bucket, key: 'replace-md5' }, object_sdk, read_res);
+        assert.deepStrictEqual(read_res.join(), body);
     });
 });

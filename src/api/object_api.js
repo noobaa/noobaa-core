@@ -167,7 +167,8 @@ module.exports = {
                                 etag: {
                                     type: 'string'
                                 },
-                                // Complete XML may include ChecksumSHA512. Hosted complete is validated here.
+                                // The complete request may include ChecksumSHA512. This schema only lets that field through.
+                                // It does not compare the value. NSFS complete does that.
                                 checksum_value: { type: 'string' },
                             }
                         }

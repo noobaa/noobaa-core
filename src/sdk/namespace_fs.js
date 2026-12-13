@@ -1452,10 +1452,10 @@ class NamespaceFS {
         const applied_checksum = this._apply_checksum_xattr(
             fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr);
         fs_xattr = applied_checksum.fs_xattr;
-        // Clear first. A rewrite keeps xattrs the new set does not include, including a previous SHA-512.
+        // Clear the old checksum before saving the new file info. Otherwise a previous SHA-512 stays.
         if (fs_xattr && !is_disabled_dir_content && should_replace_xattr) {
             await target_file.replacexattr(fs_context, fs_xattr, XATTR_CHECKSUM_PREFIX);
-            // stat was read before the clear. Drop the old checksum keys so the reply matches disk.
+            // The file info was read before the clear. Remove the old checksum so the reply matches the file.
             this._drop_cleared_checksum_xattr(stat);
         }
         // fsync
@@ -1472,7 +1472,7 @@ class NamespaceFS {
 
         // when object is a dir, xattr are set on the folder itself and the content is in .folder file
         // we still should put the xattr if copy is link/same inode because we put the xattr on the directory
-        // A linked copy shares the content inode with the source, so the directory xattrs are updated instead.
+        // A linked copy uses the same file as the source, so the checksum is saved on the directory instead.
         let dir_checksum;
         if (is_disabled_dir_content) {
             dir_checksum = await this._assign_dir_content_to_xattr(
@@ -2751,13 +2751,13 @@ class NamespaceFS {
         return fs_xattr;
     }
 
-    /** Drop checksum keys from a stat taken before replacexattr cleared them. */
+    /** Remove checksum fields from file info that was read before those fields were cleared. */
     _drop_cleared_checksum_xattr(stat) {
         if (!stat?.xattr) return;
         stat.xattr = _.pickBy(stat.xattr, (val, key) => !key?.startsWith(XATTR_CHECKSUM_PREFIX));
     }
 
-    /** Stored SHA-512 from file xattrs, or undefined when the file has no digest. */
+    /** Saved SHA-512, or nothing when the file has no checksum. */
     _checksum_from_xattr(fs_xattr) {
         if (fs_xattr?.[XATTR_CHECKSUM_ALGORITHM] !== 'SHA512' || !fs_xattr[XATTR_CHECKSUM_VALUE]) return undefined;
         return {
@@ -2767,7 +2767,7 @@ class NamespaceFS {
         };
     }
 
-    /** Add a SHA-512 to the xattr set. Parts store the digest only. Objects also store the type. */
+    /** Save a SHA-512. Parts store the digest only. Whole objects also store the type. */
     _assign_checksum_to_fs_xattr(checksum_params, fs_xattr, include_type) {
         fs_xattr = Object.assign(fs_xattr || {}, {
             [XATTR_CHECKSUM_ALGORITHM]: checksum_params.checksum_algorithm,
@@ -2779,7 +2779,7 @@ class NamespaceFS {
         return fs_xattr;
     }
 
-    /** Checksum to write, or nothing for a link or same-inode copy. Those keep the content-file xattrs. */
+    /** Checksum to save, or nothing for a linked copy. A link keeps the checksum already on the file. */
     _apply_checksum_xattr(fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr) {
         const stored = should_replace_xattr ?
             this._checksum_to_store(params, checksum_digest_b64, part_upload) : undefined;
@@ -2811,7 +2811,7 @@ class NamespaceFS {
         return part;
     }
 
-    /** Source SHA-512 for a linked directory copy. The shared content inode is not modified. */
+    /** Source SHA-512 for a linked directory copy. The source file is not changed. */
     _checksum_carried_on_linked_copy(params, content_xattr) {
         const from_request = params.checksum_params;
         if (from_request?.checksum_algorithm === 'SHA512' && from_request.checksum_value) {
@@ -2847,6 +2847,11 @@ class NamespaceFS {
                 }));
             }
             const stored_checksum = stat.xattr?.[XATTR_CHECKSUM_VALUE];
+            // The part checksum was saved at upload. Complete still requires the caller to send it back.
+            if (declared === 'SHA512' && !checksum_value) {
+                throw new RpcError('INVALID_REQUEST',
+                    'The multipart upload was created with SHA-512. Each part in the complete request must include its SHA-512.');
+            }
             if (checksum_value && checksum_value !== stored_checksum) {
                 throw new RpcError('BAD_DIGEST_CHECKSUM',
                     'The checksum you specified did not match what we received.');
@@ -2972,7 +2977,7 @@ class NamespaceFS {
      * @returns {Promise<void>}
      * assigns XATTR_DIR_CONTENT xattr to the fs_xattr object of the file and set to the directory
      * existing xattr starting with XATTR_USER_PREFIX will be cleared
-     * A linked copy passes the source content xattrs. The directory then stores that SHA-512, or drops the previous one.
+     * A linked copy passes the source checksum. The directory then stores that SHA-512, or drops the previous one.
     */
     async _assign_dir_content_to_xattr(fs_context, fs_xattr, params, copy_xattr, copy_res, content_xattr) {
         const dir_path = this._get_directory_path(params);
@@ -2985,7 +2990,7 @@ class NamespaceFS {
             carried = this._checksum_carried_on_linked_copy(params, content_xattr);
             if (carried) fs_xattr = this._assign_checksum_to_fs_xattr(carried, fs_xattr, true);
         }
-        // Copying xattrs keeps the caller's keys. A linked or fallback copy still drops the previous directory checksum.
+        // Copying the caller's attributes keeps those keys. A linked or fallback copy still drops the old directory checksum.
         let clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
         if (copy_xattr && (linked_copy || copy_res === COPY_STATUS_ENUM.FALLBACK)) {
             clear_xattr = XATTR_CHECKSUM_PREFIX;

@@ -958,6 +958,11 @@ async function complete_multipart(req) {
     };
 }
 
+/**
+ *
+ * list_multiparts
+ *
+ */
 async function list_multiparts(req) {
     const num_gt = req.rpc_params.num_marker || 0;
     const limit = req.rpc_params.max || 1000;

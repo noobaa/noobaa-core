@@ -143,7 +143,11 @@ mocha.describe('namespace_fs SHA-512', function() {
             }, object_sdk);
             assert.strictEqual(part_res.checksum_params.checksum_value, sha512_b64(parts[i]));
             assert.strictEqual(part_res.checksum_params.checksum_type, undefined);
-            multiparts.push({ num: i + 1, etag: part_res.etag });
+            multiparts.push({
+                num: i + 1,
+                etag: part_res.etag,
+                checksum_value: part_res.checksum_params.checksum_value,
+            });
         }
         const listed = await ns.list_multiparts({
             obj_id: create_res.obj_id,
@@ -194,7 +198,7 @@ mocha.describe('namespace_fs SHA-512', function() {
         assert.strictEqual(part_res.checksum_params.checksum_type, undefined);
     });
 
-    mocha.it('replaces a directory checksum on a linked copy and leaves the source inode', async function() {
+    mocha.it('replaces a directory checksum on a linked copy and leaves the source file unchanged', async function() {
         const old_body = Buffer.from('directory-old');
         const new_body = Buffer.from('directory-new-bytes');
         const old_digest = sha512_b64(old_body);
@@ -346,6 +350,32 @@ mocha.describe('namespace_fs SHA-512', function() {
         }, object_sdk);
         assert.strictEqual(listed.multiparts.length, 1);
         assert.strictEqual(listed.multiparts[0].checksum_value, undefined);
+    });
+
+    mocha.it('rejects a complete that omits the part SHA-512', async function() {
+        const part = Buffer.from('aaaa');
+        const create_res = await ns.create_object_upload({
+            bucket,
+            key: 'complete-missing',
+            checksum_params: { checksum_algorithm: 'SHA512' },
+        }, object_sdk);
+        const part_res = await ns.upload_multipart({
+            obj_id: create_res.obj_id,
+            bucket,
+            key: 'complete-missing',
+            num: 1,
+            size: part.length,
+            source_stream: buffer_utils.buffer_to_read_stream(part),
+        }, object_sdk);
+        await assert.rejects(
+            ns.complete_object_upload({
+                obj_id: create_res.obj_id,
+                bucket,
+                key: 'complete-missing',
+                multiparts: [{ num: 1, etag: part_res.etag }],
+            }, object_sdk),
+            err => err.rpc_code === 'INVALID_REQUEST',
+        );
     });
 
     mocha.it('rejects a complete part checksum that does not match the stored digest', async function() {

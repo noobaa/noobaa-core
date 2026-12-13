@@ -1455,6 +1455,8 @@ class NamespaceFS {
         // Clear first. A rewrite keeps xattrs the new set does not include, including a previous SHA-512.
         if (fs_xattr && !is_disabled_dir_content && should_replace_xattr) {
             await target_file.replacexattr(fs_context, fs_xattr, XATTR_CHECKSUM_PREFIX);
+            // stat was read before the clear. Drop the old checksum keys so the reply matches disk.
+            this._drop_cleared_checksum_xattr(stat);
         }
         // fsync
         if (config.NSFS_TRIGGER_FSYNC) await target_file.fsync(fs_context);
@@ -2747,6 +2749,12 @@ class NamespaceFS {
             [XATTR_MD5_KEY]: md5_digest
         });
         return fs_xattr;
+    }
+
+    /** Drop checksum keys from a stat taken before replacexattr cleared them. */
+    _drop_cleared_checksum_xattr(stat) {
+        if (!stat?.xattr) return;
+        stat.xattr = _.pickBy(stat.xattr, (val, key) => !key?.startsWith(XATTR_CHECKSUM_PREFIX));
     }
 
     /** Stored SHA-512 from file xattrs, or undefined when the file has no digest. */

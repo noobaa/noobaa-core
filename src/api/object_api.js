@@ -167,6 +167,8 @@ module.exports = {
                                 etag: {
                                     type: 'string'
                                 },
+                                // Complete XML may include ChecksumSHA512. Hosted complete is validated here.
+                                checksum_value: { type: 'string' },
                             }
                         }
                     },

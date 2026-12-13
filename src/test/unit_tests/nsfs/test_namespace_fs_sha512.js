@@ -7,7 +7,11 @@ const path = require('path');
 const crypto = require('crypto');
 const mocha = require('mocha');
 const assert = require('assert');
+const _ = require('lodash');
+const { default: Ajv } = require('ajv');
 const NamespaceFS = require('../../../sdk/namespace_fs');
+const object_api = require('../../../api/object_api');
+const schema_utils = require('../../../util/schema_utils');
 const checksum_utils = require('../../../util/checksum_utils');
 const buffer_utils = require('../../../util/buffer_utils');
 
@@ -326,7 +330,7 @@ mocha.describe('namespace_fs SHA-512', function() {
                 checksum_value: sha512_b64(first),
             },
         }, object_sdk);
-        await ns.upload_multipart({
+        const replaced = await ns.upload_multipart({
             obj_id: create_res.obj_id,
             bucket,
             key: 'part-clear',
@@ -334,6 +338,7 @@ mocha.describe('namespace_fs SHA-512', function() {
             size: second.length,
             source_stream: buffer_utils.buffer_to_read_stream(second),
         }, object_sdk);
+        assert.strictEqual(replaced.checksum_params, undefined);
         const listed = await ns.list_multiparts({
             obj_id: create_res.obj_id,
             bucket,
@@ -393,5 +398,17 @@ mocha.describe('namespace_fs SHA-512', function() {
         const md = await ns.read_object_md({ bucket, key: 'folder/' }, object_sdk);
         assert.strictEqual(md.size, 3);
         assert.strictEqual(md.checksum_value, undefined);
+    });
+});
+
+mocha.describe('complete_object_upload part checksum schema', function() {
+    mocha.it('accepts checksum_value on a complete part', function() {
+        const items = _.cloneDeep(
+            object_api.methods.complete_object_upload.params.properties.multiparts.items);
+        schema_utils.strictify(items, { additionalProperties: false });
+        const validate = new Ajv({ allErrors: true }).compile(items);
+        assert.strictEqual(validate({ num: 1, etag: 'abc', checksum_value: sha512_b64('aaaa') }), true);
+        assert.strictEqual(validate({ num: 1, etag: 'abc' }), true);
+        assert.strictEqual(validate({ num: 1, etag: 'abc', other: 'no' }), false);
     });
 });

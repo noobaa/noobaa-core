@@ -9,6 +9,7 @@ coretest.setup({ should_run_vectors: true, should_run_iam: true, debug: 5 });
 require('../../unit_tests/nsfs/test_namespace_fs');
 require('../../unit_tests/api/s3/test_ns_list_objects');
 require('../../unit_tests/nsfs/test_namespace_fs_mpu');
+require('../../unit_tests/nsfs/test_namespace_fs_sha512');
 require('../../unit_tests/native/test_nb_native_fs');
 require('../../integration_tests/nc/cli/test_nc_cli');
 require('../../integration_tests/nc/cli/test_nc_health');

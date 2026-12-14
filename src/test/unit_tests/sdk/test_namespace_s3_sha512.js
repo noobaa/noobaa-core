@@ -3,6 +3,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const os = require('os');
 const mocha = require('mocha');
 const assert = require('assert');
 const NamespaceS3 = require('../../../sdk/namespace_s3');
@@ -669,5 +670,36 @@ mocha.describe('namespace_s3 SHA-512', function() {
             { PartNumber: 1, ETag: '"aaa"', ChecksumSHA512: 'digest-1' },
             { PartNumber: 2, ETag: '"bbb"', ChecksumSHA512: 'digest-2' },
         ]);
+    });
+});
+
+mocha.describe('namespace_s3 SHA-512 staging', function() {
+
+    mocha.it('stops when the staged body is larger than the declared size', async function() {
+        const data = Buffer.from('abcdef');
+        let uploaded = false;
+        const ns = namespace_with({
+            async uploadPart() {
+                uploaded = true;
+                return { ETag: '"etag"' };
+            },
+        });
+        const tmp_before = new Set(await fs.promises.readdir(os.tmpdir()));
+        await assert.rejects(
+            ns.upload_multipart({
+                bucket: 'target',
+                key: 'obj',
+                obj_id: 'upload-1',
+                num: 1,
+                size: 1,
+                source_stream: buffer_utils.buffer_to_read_stream(data),
+                checksum_params: { checksum_algorithm: 'SHA512' },
+            }, {}),
+            err => err.rpc_code === 'ENTITY_TOO_LARGE',
+        );
+        assert.strictEqual(uploaded, false);
+        const leftover = (await fs.promises.readdir(os.tmpdir())).filter(name =>
+            name.startsWith('nb-sha512-') && !tmp_before.has(name));
+        assert.deepStrictEqual(leftover, []);
     });
 });

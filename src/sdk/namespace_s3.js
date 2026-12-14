@@ -5,6 +5,8 @@ const _ = require('lodash');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const stream = require('stream');
+const { finished } = require('stream/promises');
 const util = require('util');
 
 const dbg = require('../util/debug_module')(__filename);
@@ -1087,16 +1089,21 @@ async function read_sha512_trailer_body(source_stream, checksum_params, size) {
     const hasher = checksum_utils.create_checksum_hasher('SHA512');
     const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'nb-sha512-'));
     const file = path.join(dir, 'body');
-    const cleanup = () => fs.promises.rm(dir, { recursive: true, force: true });
+    let staged_body;
+    const cleanup = async () => {
+        await close_staged_body(staged_body);
+        await fs.promises.rm(dir, { recursive: true, force: true });
+    };
     try {
         await stream_utils.pipeline([
             source_stream,
-            stream_utils.get_tap_stream(data => hasher.update(data)),
+            sha512_stage_counter(hasher, size),
             fs.createWriteStream(file),
         ]);
         const verified = checksum_utils.sha512_checksum_params(hasher.digest('base64'), checksum_params);
+        staged_body = fs.createReadStream(file);
         return {
-            body: fs.createReadStream(file),
+            body: staged_body,
             checksum_params: {
                 ...checksum_params,
                 checksum_value: verified.checksum_value,
@@ -1108,6 +1115,34 @@ async function read_sha512_trailer_body(source_stream, checksum_params, size) {
         await cleanup();
         throw err;
     }
+}
+
+// The declared size can be smaller than the decoded chunks. Stop before the temp file grows past either bound.
+function sha512_stage_counter(hasher, size) {
+    const limit = Number.isInteger(size) && size >= 0 ?
+        Math.min(size, SHA512_STAGE_MAX_BYTES) :
+        SHA512_STAGE_MAX_BYTES;
+    let received = 0;
+    return new stream.Transform({
+        transform(data, encoding, callback) {
+            received += data.length;
+            if (received > limit) {
+                callback(new RpcError('ENTITY_TOO_LARGE',
+                    'The SHA-512 body is larger than the declared size or the 5 GiB staging limit.'));
+                return;
+            }
+            hasher.update(data);
+            callback(null, data);
+        },
+    });
+}
+
+// rm does not close a file that is still open. The space stays until this stream closes.
+async function close_staged_body(body) {
+    if (!body || body.closed) return;
+    const done = finished(body);
+    body.destroy();
+    await done.catch(() => undefined);
 }
 
 async function assert_sha512_stage_capacity(size) {

@@ -36,7 +36,7 @@ function validate_checksum_algorithm(algorithm) {
 
 /**
  * @param {object} req - S3 request with .headers
- * @returns {{ checksum_algorithm?: string, checksum_value?: string } | undefined}
+ * @returns {boolean}
  */
 function trailer_declares_sha512(req) {
     const trailer = req.headers['x-amz-trailer'];
@@ -52,6 +52,10 @@ function is_chunked_upload(req) {
     return encoding.split(',').some(part => part.trim().toLowerCase() === 'aws-chunked');
 }
 
+/**
+ * @param {object} req - S3 request with .headers
+ * @returns {{ checksum_algorithm?: string, checksum_value?: string, _sha512_trailer_required?: boolean, _chunked_decoder?: { get_trailers: () => string[] } } | undefined}
+ */
 function parse_checksum_params(req) {
     const algorithm_header =
         req.headers[S3_CHECKSUM_ALGORITHM_HEADER] ||
@@ -135,11 +139,9 @@ function is_sha512_checksum_b64(value) {
 }
 
 /**
- * Compare a computed SHA-512 digest with the client header or trailer.
- * A value that is not 64 bytes is INVALID_DIGEST. A different digest is BAD_DIGEST_CHECKSUM.
- * @param {string} computed_b64
- * @param {{ checksum_value?: string, _chunked_decoder?: { get_trailers: () => string[] } }} [checksum_params]
- * @returns {{ checksum_algorithm: string, checksum_value: string, checksum_type: string }}
+ * Read the SHA-512 value from the chunked trailer, if one is present.
+ * @param {{ _chunked_decoder?: { get_trailers: () => string[] } }} [checksum_params]
+ * @returns {string | undefined}
  */
 function sha512_trailer_value(checksum_params) {
     if (!checksum_params || !checksum_params._chunked_decoder) return undefined;
@@ -149,6 +151,13 @@ function sha512_trailer_value(checksum_params) {
     return trailer_params && trailer_params.checksum_value;
 }
 
+/**
+ * Compare a computed SHA-512 digest with the client header or trailer.
+ * A value that is not 64 bytes is INVALID_DIGEST. A different digest is BAD_DIGEST_CHECKSUM.
+ * @param {string} computed_b64
+ * @param {{ checksum_algorithm?: string, checksum_value?: string, _chunked_decoder?: { get_trailers: () => string[] }, _sha512_trailer_required?: boolean }} [checksum_params]
+ * @returns {{ checksum_algorithm: string, checksum_value: string, checksum_type: string }}
+ */
 function sha512_checksum_params(computed_b64, checksum_params) {
     let expected_b64 = checksum_params && checksum_params.checksum_value;
     if (!expected_b64) expected_b64 = sha512_trailer_value(checksum_params);

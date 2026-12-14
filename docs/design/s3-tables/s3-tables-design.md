@@ -2437,7 +2437,7 @@ differential test would also miss it if it normalizes client-random snapshot ids
 which is exactly what the exploration prototype's comparison did.
 
 The engine must therefore parse and serialize these fields losslessly. Node 21+
-supplies both halves natively and NooBaa pins 24.13 (`.nvmrc`): the `JSON.parse`
+supplies both halves natively and NooBaa pins 26.13 (`.nvmrc`): the `JSON.parse`
 reviver receives the raw source text for primitives, and `JSON.rawJSON` emits an
 integer literal unchanged. Verified on the pinned version.
 

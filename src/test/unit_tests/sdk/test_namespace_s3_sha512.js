@@ -4,6 +4,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
+const stream = require('stream');
 const mocha = require('mocha');
 const assert = require('assert');
 const NamespaceS3 = require('../../../sdk/namespace_s3');
@@ -770,4 +771,118 @@ mocha.describe('namespace_s3 SHA-512 staging', function() {
             name.startsWith('nb-sha512-') && !tmp_before.has(name));
         assert.deepStrictEqual(leftover, []);
     });
+
+    mocha.it('fails the upload when the staged file cannot be read', async function() {
+        const data = Buffer.from('put-body');
+        const digest = sha512_b64(data);
+        const original = fs.createReadStream;
+        fs.createReadStream = function(...args) {
+            const readable = original.apply(this, args);
+            readable._read = function() {
+                this.destroy(Object.assign(new Error('temp read failed'), { code: 'EIO' }));
+            };
+            return readable;
+        };
+        let reports = 0;
+        const object_sdk = {
+            rpc_client: { pool: { update_issues_report() { reports += 1; } } },
+        };
+        const tmp_before = new Set(await fs.promises.readdir(os.tmpdir()));
+        try {
+            for (const op of ['upload_object', 'upload_multipart']) {
+                const ns = namespace_with({
+                    async send(cmd) {
+                        await read_until_upload_fails(cmd.input.Body);
+                        return { ETag: '"etag"' };
+                    },
+                    async uploadPart(req) {
+                        await read_until_upload_fails(req.Body);
+                        return { ETag: '"etag"' };
+                    },
+                });
+                const params = {
+                    bucket: 'target',
+                    key: 'obj',
+                    size: data.length,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                    checksum_params: {
+                        checksum_algorithm: 'SHA512',
+                        checksum_value: digest,
+                    },
+                };
+                if (op === 'upload_multipart') {
+                    params.obj_id = 'upload-1';
+                    params.num = 1;
+                }
+                await assert.rejects(
+                    ns[op](params, object_sdk),
+                    err => err.code === 'EIO',
+                );
+            }
+            assert.strictEqual(reports, 2);
+        } finally {
+            fs.createReadStream = original;
+        }
+        const leftover = (await fs.promises.readdir(os.tmpdir())).filter(name =>
+            name.startsWith('nb-sha512-') && !tmp_before.has(name));
+        assert.deepStrictEqual(leftover, []);
+    });
+
+    mocha.it('removes the temp file when request setup fails after staging', async function() {
+        const data = Buffer.from('put-body');
+        const original = fs.createReadStream;
+        fs.createReadStream = function(...args) {
+            const readable = original.apply(this, args);
+            readable.pipe = function() {
+                const err = new Error('pipe failed');
+                err.code = 'EPIPE';
+                throw err;
+            };
+            return readable;
+        };
+        const tmp_before = new Set(await fs.promises.readdir(os.tmpdir()));
+        try {
+            for (const op of ['upload_object', 'upload_multipart']) {
+                const ns = namespace_with({
+                    async send() {
+                        throw new Error('send should not run');
+                    },
+                    async uploadPart() {
+                        throw new Error('uploadPart should not run');
+                    },
+                });
+                const params = {
+                    bucket: 'target',
+                    key: 'obj',
+                    size: data.length,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                    checksum_params: {
+                        checksum_algorithm: 'SHA512',
+                        checksum_value: sha512_b64(data),
+                    },
+                };
+                if (op === 'upload_multipart') {
+                    params.obj_id = 'upload-1';
+                    params.num = 1;
+                }
+                await assert.rejects(ns[op](params, {}), err => err.code === 'EPIPE');
+            }
+        } finally {
+            fs.createReadStream = original;
+        }
+        const leftover = (await fs.promises.readdir(os.tmpdir())).filter(name =>
+            name.startsWith('nb-sha512-') && !tmp_before.has(name));
+        assert.deepStrictEqual(leftover, []);
+    });
 });
+
+// The S3 client pipes the upload body into the request. A temp-file error has to fail that request.
+function read_until_upload_fails(body) {
+    const dest = new stream.PassThrough();
+    const done = new Promise((resolve, reject) => {
+        dest.on('error', reject);
+        dest.on('finish', resolve);
+    });
+    body.pipe(dest);
+    return done;
+}

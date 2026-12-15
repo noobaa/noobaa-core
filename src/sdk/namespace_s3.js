@@ -364,57 +364,59 @@ class NamespaceS3 {
         } else {
             const prepared = await read_sha512_trailer_body(
                 params.source_stream, params.checksum_params, params.size);
-            let count = 1;
-            const count_stream = stream_utils.get_tap_stream(data => {
-                this.stats?.update_namespace_write_stats({
-                    namespace_resource_id: this.namespace_resource_id,
-                    bucket_name: params.bucket,
-                    size: data.length,
-                    count
-                });
-                // clear count for next updates
-                count = 0;
-            });
-
-            /** @type {import("@aws-sdk/client-s3").PutObjectRequest} */
-            const request = {
-                Bucket: this.bucket,
-                Key: params.key,
-                Body: prepared.body.pipe(count_stream),
-                ContentLength: params.size,
-                ContentType: params.content_type,
-                ContentMD5: params.md5_b64,
-                StorageClass: params.storage_class,
-                Metadata: params.xattr,
-                Tagging,
-                ...checksum_request_fields(prepared.checksum_params),
-            };
-            this._assign_encryption_to_request(params, request);
             try {
-                const cmd = new PutObjectCommand(request);
-                // Capture Date header on this command only
-                cmd.middlewareStack.add(
-                    (next, context) => async args => {
-                        const result = await next(args);
-                        const hdrs = result?.response?.headers || {};
-                        if (hdrs.date) date = new Date(hdrs.date);
-                        return result;
-                    }, {
-                        step: "deserialize",
-                        name: "saveDateMiddleware" }
-                );
-                res = await this.s3.send(cmd);
-            } catch (err) {
-                noobaa_s3_client.fix_error_object(err); // only relevant when using AWS SDK v3
-                dbg.error(`upload_object: Object upload failed for bucket ${this.bucket} and 
-                    key : ${params.key}, with erro : `, err);
-                object_sdk.rpc_client.pool.update_issues_report({
-                    namespace_resource_id: this.namespace_resource_id,
-                    error_code: String(err.code),
-                    time: Date.now(),
+                let count = 1;
+                const count_stream = stream_utils.get_tap_stream(data => {
+                    this.stats?.update_namespace_write_stats({
+                        namespace_resource_id: this.namespace_resource_id,
+                        bucket_name: params.bucket,
+                        size: data.length,
+                        count
+                    });
+                    // clear count for next updates
+                    count = 0;
                 });
-                this._translate_error_code(params, err);
-                throw err;
+
+                /** @type {import("@aws-sdk/client-s3").PutObjectRequest} */
+                const request = {
+                    Bucket: this.bucket,
+                    Key: params.key,
+                    Body: pipe_staged_upload(prepared, count_stream),
+                    ContentLength: params.size,
+                    ContentType: params.content_type,
+                    ContentMD5: params.md5_b64,
+                    StorageClass: params.storage_class,
+                    Metadata: params.xattr,
+                    Tagging,
+                    ...checksum_request_fields(prepared.checksum_params),
+                };
+                this._assign_encryption_to_request(params, request);
+                try {
+                    const cmd = new PutObjectCommand(request);
+                    // Capture Date header on this command only
+                    cmd.middlewareStack.add(
+                        (next, context) => async args => {
+                            const result = await next(args);
+                            const hdrs = result?.response?.headers || {};
+                            if (hdrs.date) date = new Date(hdrs.date);
+                            return result;
+                        }, {
+                            step: "deserialize",
+                            name: "saveDateMiddleware" }
+                    );
+                    res = await this.s3.send(cmd);
+                } catch (err) {
+                    noobaa_s3_client.fix_error_object(err); // only relevant when using AWS SDK v3
+                    dbg.error(`upload_object: Object upload failed for bucket ${this.bucket} and 
+                        key : ${params.key}, with erro : `, err);
+                    object_sdk.rpc_client.pool.update_issues_report({
+                        namespace_resource_id: this.namespace_resource_id,
+                        error_code: String(err.code),
+                        time: Date.now(),
+                    });
+                    this._translate_error_code(params, err);
+                    throw err;
+                }
             } finally {
                 if (prepared.cleanup) await prepared.cleanup();
             }
@@ -513,41 +515,43 @@ class NamespaceS3 {
             reject_sha512_on_sdk_v2(this.s3, checksum_request_fields(params.checksum_params));
             const prepared = await read_sha512_trailer_body(
                 params.source_stream, params.checksum_params, params.size);
-            let count = 1;
-            const count_stream = stream_utils.get_tap_stream(data => {
-                this.stats?.update_namespace_write_stats({
-                    namespace_resource_id: this.namespace_resource_id,
-                    size: data.length,
-                    count
-                });
-                // clear count for next updates
-                count = 0;
-            });
-
-            /** @type {import("@aws-sdk/client-s3").UploadPartRequest} */
-            const request = {
-                Bucket: this.bucket,
-                Key: params.key,
-                UploadId: params.obj_id,
-                PartNumber: params.num,
-                Body: prepared.body.pipe(count_stream),
-                ContentMD5: params.md5_b64,
-                ContentLength: params.size,
-                ...checksum_request_fields(prepared.checksum_params),
-            };
-
-            this._assign_encryption_to_request(params, request);
             try {
-                res = await this.s3.uploadPart(request);
-            } catch (err) {
-                noobaa_s3_client.fix_error_object(err); // only relevant when using AWS SDK v3
-                object_sdk.rpc_client.pool.update_issues_report({
-                    namespace_resource_id: this.namespace_resource_id,
-                    error_code: String(err.code),
-                    time: Date.now(),
+                let count = 1;
+                const count_stream = stream_utils.get_tap_stream(data => {
+                    this.stats?.update_namespace_write_stats({
+                        namespace_resource_id: this.namespace_resource_id,
+                        size: data.length,
+                        count
+                    });
+                    // clear count for next updates
+                    count = 0;
                 });
-                this._translate_error_code(params, err);
-                throw err;
+
+                /** @type {import("@aws-sdk/client-s3").UploadPartRequest} */
+                const request = {
+                    Bucket: this.bucket,
+                    Key: params.key,
+                    UploadId: params.obj_id,
+                    PartNumber: params.num,
+                    Body: pipe_staged_upload(prepared, count_stream),
+                    ContentMD5: params.md5_b64,
+                    ContentLength: params.size,
+                    ...checksum_request_fields(prepared.checksum_params),
+                };
+
+                this._assign_encryption_to_request(params, request);
+                try {
+                    res = await this.s3.uploadPart(request);
+                } catch (err) {
+                    noobaa_s3_client.fix_error_object(err); // only relevant when using AWS SDK v3
+                    object_sdk.rpc_client.pool.update_issues_report({
+                        namespace_resource_id: this.namespace_resource_id,
+                        error_code: String(err.code),
+                        time: Date.now(),
+                    });
+                    this._translate_error_code(params, err);
+                    throw err;
+                }
             } finally {
                 if (prepared.cleanup) await prepared.cleanup();
             }
@@ -1076,11 +1080,13 @@ const SHA512_STAGE_MAX_BYTES = 5 * 1024 * 1024 * 1024;
 /**
  * Check the caller's SHA-512 before writing to the target.
  * A header checksum is checked while the body is read. A trailer is checked after the body.
- * On a mismatch, nothing is written.
- * The body stays in the temp directory until the target write finishes.
+ * On a mismatch, nothing is written to the target.
+ * The body is first written to a file under the temp directory, then read back for the upload.
+ * That file is deleted when the target write finishes, or immediately if the check fails.
+ * A composite checksum, or any algorithm other than SHA-512, is not copied to a temp file.
  * @param {import('stream').Readable} source_stream
  * @param {object} [checksum_params]
- * @param {number} [size] Body size. This is how much temp space the stage needs.
+ * @param {number} [size] Body size. This is how much temp space the file needs.
  */
 async function read_sha512_trailer_body(source_stream, checksum_params, size) {
     const pending = checksum_params?.checksum_algorithm === 'SHA512' &&
@@ -1137,6 +1143,33 @@ function sha512_stage_counter(hasher, size) {
             callback(null, data);
         },
     });
+}
+
+// pipe() does not fail the upload when the temp file cannot be read.
+// The S3 client does not listen on this body. It listens on the request it pipes the body into.
+// A reader that is already listening on this body still gets the error.
+function pipe_staged_upload(prepared, count_stream) {
+    if (!prepared.cleanup) return prepared.body.pipe(count_stream);
+    const dests = [];
+    let read_error;
+    const fail = err => {
+        read_error = err;
+        if (dests.length) {
+            for (const dest of dests) {
+                if (!dest.destroyed) dest.destroy(err);
+            }
+            return;
+        }
+        if (count_stream.listenerCount('error') > 0) count_stream.emit('error', err);
+    };
+    prepared.body.on('error', fail);
+    const pipe = count_stream.pipe.bind(count_stream);
+    count_stream.pipe = (dest, opts) => {
+        dests.push(dest);
+        if (read_error && !dest.destroyed) dest.destroy(read_error);
+        return pipe(dest, opts);
+    };
+    return prepared.body.pipe(count_stream);
 }
 
 // Deleting the temp directory does not free the file while this stream still has it open.

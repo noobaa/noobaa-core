@@ -73,6 +73,7 @@ require('../../unit_tests/internal/test_bucket_chunks_builder');
 require('../../unit_tests/nsfs/test_namespace_fs');
 require('../../unit_tests/api/s3/test_ns_list_objects');
 require('../../unit_tests/nsfs/test_namespace_fs_mpu');
+require('../../unit_tests/nsfs/test_namespace_fs_sha512');
 require('../../unit_tests/native/test_nb_native_fs');
 require('../../unit_tests/api/s3/test_s3select');
 require('../../unit_tests/nsfs/test_nsfs_glacier_backend');

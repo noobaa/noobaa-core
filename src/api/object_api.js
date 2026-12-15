@@ -167,6 +167,9 @@ module.exports = {
                                 etag: {
                                     type: 'string'
                                 },
+                                // The complete request may include ChecksumSHA512. This schema only lets that field through.
+                                // It does not compare the value. NSFS complete does that.
+                                checksum_value: { type: 'string' },
                             }
                         }
                     },
@@ -439,6 +442,7 @@ module.exports = {
                                 last_modified: {
                                     idate: true
                                 },
+                                checksum_value: { type: 'string' },
                             }
                         }
                     }

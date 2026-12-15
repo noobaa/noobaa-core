@@ -42,7 +42,16 @@ class NamespaceS3 {
         this.s3_params = s3_params;
         this.access_key = s3_params.credentials?.accessKeyId;
         this.endpoint = s3_params.endpoint;
-        this.s3 = noobaa_s3_client.get_s3_client_v3_params(s3_params);
+        // The AWS SDK checks checksums on reads, but it cannot check SHA-512.
+        // A metadata read is only the first few KB, so that check would fail.
+        // Content-MD5 and the signature SHA-256 are not checked on the way back either.
+        const use_sdk_v2 = !config.AWS_SDK_VERSION_3_ENABLED ||
+            (s3_params.signatureVersion && s3_params.signatureVersion === 'v2');
+        const client_params = use_sdk_v2 ? s3_params : {
+            ...s3_params,
+            responseChecksumValidation: 'WHEN_REQUIRED',
+        };
+        this.s3 = noobaa_s3_client.get_s3_client_v3_params(client_params);
         if (!bucket) {
             throw new Error('NamespaceS3: bucket is required');
         }
@@ -319,7 +328,7 @@ class NamespaceS3 {
 
         let res;
         let date;
-        let checksum_hasher;
+        let checksum_params;
         const Tagging = params.tagging && params.tagging.map(tag => tag.key + '=' + tag.value).join('&');
         if (params.copy_source) {
             const { copy_source, copy_source_range } = s3_utils.format_copy_source(params.copy_source);
@@ -350,11 +359,12 @@ class NamespaceS3 {
                 this._translate_error_code(params, err);
                 throw err;
             }
+            // Do not send a checksum on copy. The file bytes never pass through the proxy.
+            checksum_params = checksum_params_from_s3(res);
         } else {
             const prepared = await read_sha512_trailer_body(
                 params.source_stream, params.checksum_params, params.size);
             let count = 1;
-            checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
                 this.stats?.update_namespace_write_stats({
                     namespace_resource_id: this.namespace_resource_id,
@@ -364,7 +374,6 @@ class NamespaceS3 {
                 });
                 // clear count for next updates
                 count = 0;
-                if (checksum_hasher) checksum_hasher.update(data);
             });
 
             /** @type {import("@aws-sdk/client-s3").PutObjectRequest} */
@@ -409,13 +418,11 @@ class NamespaceS3 {
             } finally {
                 if (prepared.cleanup) await prepared.cleanup();
             }
+            // The caller's checksum was checked before this write. Do not check it again.
+            checksum_params = sha512_upload_result(prepared.checksum_params, res);
         }
         dbg.log0('NamespaceS3.upload_object:', this.bucket, inspect(params), 'res', inspect(res), 'Date', date);
         const etag = s3_utils.parse_etag(res.ETag || res.CopyObjectResult?.ETag);
-        // The caller checksum was checked before this write. Do not delete afterwards:
-        // an unversioned target has already replaced the previous object.
-        const checksum_params = verified_stream_checksum(
-            checksum_hasher, params.checksum_params, checksum_params_from_s3(res));
         return {
             etag,
             version_id: res.VersionId || res.CopyObjectResult?.VersionId,
@@ -449,6 +456,9 @@ class NamespaceS3 {
         await this._prepare_sts_client();
 
         const Tagging = params.tagging && params.tagging.map(tag => tag.key + '=' + tag.value).join('&');
+        const checksum_fields = checksum_multipart_create_fields(params.checksum_params);
+        // SDK v2 cannot send ChecksumType. A SHA-512 multipart upload needs that field.
+        reject_sha512_on_sdk_v2(this.s3, checksum_fields);
         /** @type {import("@aws-sdk/client-s3").CreateMultipartUploadRequest} */
         const request = {
             Bucket: this.bucket,
@@ -457,7 +467,7 @@ class NamespaceS3 {
             StorageClass: params.storage_class,
             Metadata: params.xattr,
             Tagging,
-            ...checksum_multipart_create_fields(params.checksum_params),
+            ...checksum_fields,
         };
         this._assign_encryption_to_request(params, request);
         const res = await this.s3.createMultipartUpload(request);
@@ -472,7 +482,7 @@ class NamespaceS3 {
 
         let res;
         let etag;
-        let checksum_hasher;
+        let checksum_params;
         if (params.copy_source) {
             const { copy_source, copy_source_range } = s3_utils.format_copy_source(params.copy_source);
 
@@ -497,17 +507,13 @@ class NamespaceS3 {
             }
             dbg.log0('NamespaceS3.upload_multipart uploadPartCopy:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.CopyPartResult.ETag);
+            checksum_params = checksum_params_from_s3(res);
         } else {
-            // SDK v2 rejects ChecksumSHA512 before signing. Fail here instead of that parameter error.
-            if (this.s3 instanceof S3ClientSDKV2 &&
-                    Object.keys(checksum_request_fields(params.checksum_params)).length) {
-                throw new RpcError('NOT_IMPLEMENTED',
-                    'SHA-512 is not supported by the S3 client selected for this namespace.');
-            }
+            // SDK v2 cannot send ChecksumSHA512. Stop here, before the part is saved to temp disk.
+            reject_sha512_on_sdk_v2(this.s3, checksum_request_fields(params.checksum_params));
             const prepared = await read_sha512_trailer_body(
                 params.source_stream, params.checksum_params, params.size);
             let count = 1;
-            checksum_hasher = stream_checksum_hasher(prepared.checksum_params);
             const count_stream = stream_utils.get_tap_stream(data => {
                 this.stats?.update_namespace_write_stats({
                     namespace_resource_id: this.namespace_resource_id,
@@ -516,7 +522,6 @@ class NamespaceS3 {
                 });
                 // clear count for next updates
                 count = 0;
-                if (checksum_hasher) checksum_hasher.update(data);
             });
 
             /** @type {import("@aws-sdk/client-s3").UploadPartRequest} */
@@ -548,11 +553,11 @@ class NamespaceS3 {
             }
             dbg.log0('NamespaceS3.upload_multipart uploadPart:', this.bucket, inspect(params), 'res', inspect(res));
             etag = s3_utils.parse_etag(res.ETag);
+            checksum_params = sha512_upload_result(prepared.checksum_params, res);
         }
         return {
             etag,
-            checksum_params: verified_stream_checksum(
-                checksum_hasher, params.checksum_params, checksum_params_from_s3(res)),
+            checksum_params,
         };
     }
 
@@ -587,19 +592,17 @@ class NamespaceS3 {
         await this._prepare_sts_client();
 
         try {
-            // The complete body does not say whether the upload used SHA-512.
-            // ETag-only parts still need their digests when the target stored them,
-            // which is what UploadPartCopy and an ETag-only client leave out.
-            // ListParts is a separate permission. A denial means this is handled as
-            // an ordinary upload and completed with ETags only.
+            // Complete does not say whether this upload used SHA-512.
+            // A part with no checksum may still have one stored on the target, so look it up.
+            // ListParts can be denied. If no part sent a checksum, complete with ETags only.
             const any_checksum = params.multiparts.some(p => p.checksum_value);
             let part_checksums;
             if (params.multiparts.some(p => !p.checksum_value)) {
                 try {
                     part_checksums = await this._sha512_checksums_for_complete(params);
                 } catch (err) {
-                    // A mixed complete cannot be filled without ListParts.
-                    // An ETag-only complete still has to work when ListParts is not allowed.
+                    // Some parts have a checksum and some do not. Those gaps need ListParts.
+                    // If no part has a checksum, complete anyway.
                     if (any_checksum) throw err;
                     dbg.warn('NamespaceS3.complete_object_upload checksum ListParts failed', err);
                 }
@@ -949,7 +952,6 @@ class NamespaceS3 {
         const ranges = res.ContentRange ? Number(res.ContentRange.split('/')[1]) : 0;
         const size = ranges || res.ContentLength || res.Size || res.ObjectSize || 0;
         const last_modified_time = res.LastModified ? res.LastModified.getTime() : Date.now();
-        const checksum_params = checksum_params_from_s3(res);
         return {
             obj_id: res.UploadId || etag,
             bucket: bucket,
@@ -977,9 +979,9 @@ class NamespaceS3 {
             stats: undefined,
             tagging: undefined,
             object_owner: this._get_object_owner(),
-            checksum_algorithm: checksum_params?.checksum_algorithm,
-            checksum_value: checksum_params?.checksum_value,
-            checksum_type: checksum_params?.checksum_type,
+            // Do not fill in a SHA-512 from a proxy read. The metadata read is a short range,
+            // and a multipart checksum is not the hash of the file.
+            // Content-MD5 and the signature SHA-256 are left empty for the same reason.
             checksum: res.Checksum,
             // @ts-ignore // See note in GetObjectAttributesParts in file nb.d.ts
             object_parts: res.ObjectParts,
@@ -1046,7 +1048,7 @@ class NamespaceS3 {
         }
     }
 
-    /** Part SHA-512 values already stored by the target. Complete has to send them again. */
+    /** SHA-512 of each part already stored on the target. AWS wants those values again on complete. */
     async _sha512_checksums_for_complete(params) {
         const by_num = new Map();
         let part_number_marker;
@@ -1067,18 +1069,18 @@ class NamespaceS3 {
 
 }
 
-// One PutObject or UploadPart body is staged here, not a finished multipart object.
-// S3 limits that single body to 5 GiB. The temp volume must have the declared size free.
+// Temp space for one PutObject or UploadPart body, not the finished multipart object.
+// S3 allows 5 GiB for that one body, and the temp disk must have room for it.
 const SHA512_STAGE_MAX_BYTES = 5 * 1024 * 1024 * 1024;
 
 /**
- * Check the caller's SHA-512 before the target write.
- * A header value is compared as the body is read. A trailing value is read after the body.
- * A mismatch throws, so the target is not written.
- * The body is stored under os.tmpdir() until the target write finishes.
+ * Check the caller's SHA-512 before writing to the target.
+ * A header checksum is checked while the body is read. A trailer is checked after the body.
+ * On a mismatch, nothing is written.
+ * The body stays in the temp directory until the target write finishes.
  * @param {import('stream').Readable} source_stream
  * @param {object} [checksum_params]
- * @param {number} [size] Decoded body size. This is the temp space the stage needs.
+ * @param {number} [size] Body size. This is how much temp space the stage needs.
  */
 async function read_sha512_trailer_body(source_stream, checksum_params, size) {
     const pending = checksum_params?.checksum_algorithm === 'SHA512' &&
@@ -1117,7 +1119,7 @@ async function read_sha512_trailer_body(source_stream, checksum_params, size) {
     }
 }
 
-// The declared size can be smaller than the decoded chunks. Stop before the temp file grows past either bound.
+// The caller can declare a size smaller than the bytes we receive. Stop at the smaller of the two.
 function sha512_stage_counter(hasher, size) {
     const limit = Number.isInteger(size) && size >= 0 ?
         Math.min(size, SHA512_STAGE_MAX_BYTES) :
@@ -1137,7 +1139,7 @@ function sha512_stage_counter(hasher, size) {
     });
 }
 
-// rm does not close a file that is still open. The space stays until this stream closes.
+// Deleting the temp directory does not free the file while this stream still has it open.
 async function close_staged_body(body) {
     if (!body || body.closed) return;
     const done = finished(body);
@@ -1158,7 +1160,14 @@ async function assert_sha512_stage_capacity(size) {
     }
 }
 
-/** SHA-512 fields for one body. A composite is not that body's digest, so it is left out. */
+function reject_sha512_on_sdk_v2(s3, fields) {
+    if (s3 instanceof S3ClientSDKV2 && Object.keys(fields).length) {
+        throw new RpcError('NOT_IMPLEMENTED',
+            'SHA-512 is not supported by the S3 client selected for this namespace.');
+    }
+}
+
+/** Fields for one SHA-512 body. A composite checksum is not the hash of this body, so it is not sent. */
 function checksum_request_fields(checksum_params) {
     if (checksum_params?.checksum_algorithm !== 'SHA512') return {};
     if (checksum_params.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE) return {};
@@ -1167,31 +1176,27 @@ function checksum_request_fields(checksum_params) {
     return fields;
 }
 
-/** Hasher for a streamed SHA-512 body. A composite is not the hash of these bytes. */
-function stream_checksum_hasher(checksum_params) {
-    if (checksum_params?.checksum_algorithm !== 'SHA512') return undefined;
-    if (checksum_params.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE) return undefined;
-    return checksum_utils.create_checksum_hasher('SHA512');
-}
-
-/** Compare the streamed SHA-512 with the caller and the target. No hasher means return the target reply. */
-function verified_stream_checksum(hasher, checksum_params, from_target) {
-    if (!hasher) return from_target;
-    const checked = checksum_utils.sha512_checksum_params(hasher.digest('base64'), checksum_params);
-    if (from_target?.checksum_value && from_target.checksum_value !== checked.checksum_value) {
-        throw new RpcError('BAD_DIGEST_CHECKSUM',
-            'The checksum you specified did not match what we received.');
+/** The checksum was checked before the write. A composite was not hashed here, so use the target's reply. */
+function sha512_upload_result(checksum_params, res) {
+    if (checksum_params?.checksum_algorithm === 'SHA512' &&
+            checksum_params.checksum_value &&
+            checksum_params.checksum_type !== checksum_utils.CHECKSUM_TYPE.COMPOSITE) {
+        return {
+            checksum_algorithm: 'SHA512',
+            checksum_value: checksum_params.checksum_value,
+            checksum_type: checksum_params.checksum_type,
+        };
     }
-    return checked;
+    return checksum_params_from_s3(res);
 }
 
-/** CreateMultipartUpload fields. Part checksums are combined later, so the type is COMPOSITE. */
+/** Fields for CreateMultipartUpload. The part checksums are combined later, so the type is COMPOSITE. */
 function checksum_multipart_create_fields(checksum_params) {
     if (checksum_params?.checksum_algorithm !== 'SHA512') return {};
     return { ChecksumAlgorithm: 'SHA512', ChecksumType: 'COMPOSITE' };
 }
 
-/** SHA-512 from an S3 response: top-level, nested Checksum, or a copy result. */
+/** SHA-512 from a target reply. It may be on the object, inside Checksum, or on a copy result. */
 function checksum_params_from_s3(res) {
     if (!res) return undefined;
     const nested = res.Checksum || {};

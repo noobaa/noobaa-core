@@ -673,6 +673,64 @@ mocha.describe('namespace_s3 SHA-512', function() {
     });
 });
 
+mocha.describe('namespace_s3 SHA-512 read', function() {
+
+    mocha.it('does not return SHA-512 from a proxy read', async function() {
+        const ns = namespace_with({
+            async getObject() {
+                return {
+                    ETag: '"etag"',
+                    ContentLength: 4,
+                    ChecksumSHA512: sha512_b64('body'),
+                    ChecksumType: 'FULL_OBJECT',
+                    Body: Buffer.from('body'),
+                };
+            },
+        });
+        const info = await ns.read_object_md({ bucket: 'target', key: 'obj' }, {});
+        assert.strictEqual(info.checksum_algorithm, undefined);
+        assert.strictEqual(info.checksum_value, undefined);
+        assert.strictEqual(info.checksum_type, undefined);
+        assert.strictEqual(info.md5_b64, undefined);
+        assert.strictEqual(info.sha256_b64, undefined);
+    });
+
+    mocha.it('does not ask the SDK to validate response checksums', async function() {
+        const ns = new NamespaceS3({
+            namespace_resource_id: 'ns1',
+            bucket: 'target',
+            stats: undefined,
+            s3_params: {
+                endpoint: 'http://127.0.0.1:9',
+                credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
+                region: 'us-east-1',
+            },
+        });
+        const mode = await ns.s3.config.responseChecksumValidation();
+        assert.strictEqual(mode, 'WHEN_REQUIRED');
+    });
+
+    mocha.it('rejects SHA-512 CreateMultipartUpload on an SDK v2 client', async function() {
+        let created = false;
+        const ns = namespace_with({
+            async createMultipartUpload() {
+                created = true;
+                return { UploadId: 'upload-1' };
+            },
+        });
+        Object.setPrototypeOf(ns.s3, S3ClientSDKV2.prototype);
+        await assert.rejects(
+            ns.create_object_upload({
+                bucket: 'target',
+                key: 'obj',
+                checksum_params: { checksum_algorithm: 'SHA512' },
+            }, {}),
+            err => err.rpc_code === 'NOT_IMPLEMENTED',
+        );
+        assert.strictEqual(created, false);
+    });
+});
+
 mocha.describe('namespace_s3 SHA-512 staging', function() {
 
     mocha.it('stops when the staged body is larger than the declared size', async function() {

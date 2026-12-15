@@ -63,8 +63,8 @@ function parse_checksum_params(req) {
     const algorithm = algorithm_header ? algorithm_header.toUpperCase() : undefined;
 
     const checksum_value = req.headers[S3_CHECKSUM_SHA512_HEADER];
-    // A trailing checksum names its header in x-amz-trailer. The value is not a request header.
-    // That declaration is required: a later missing trailer is not an algorithm-only request.
+    // x-amz-trailer names the SHA-512 header. The value arrives after the body, not in this request.
+    // If that trailer is missing later, this is an error. It is not a request that asked us to compute the checksum.
     const trailer_required = is_chunked_upload(req) && trailer_declares_sha512(req);
     let detected_algorithm = algorithm || (checksum_value ? 'SHA512' : undefined);
     if (!detected_algorithm && !checksum_value && trailer_required) {
@@ -139,7 +139,7 @@ function is_sha512_checksum_b64(value) {
 }
 
 /**
- * Read the SHA-512 value from the chunked trailer, if one is present.
+ * SHA-512 from the chunked trailer, after the body has been read.
  * @param {{ _chunked_decoder?: { get_trailers: () => string[] } }} [checksum_params]
  * @returns {string | undefined}
  */
@@ -152,8 +152,8 @@ function sha512_trailer_value(checksum_params) {
 }
 
 /**
- * Compare a computed SHA-512 digest with the client header or trailer.
- * A value that is not 64 bytes is INVALID_DIGEST. A different digest is BAD_DIGEST_CHECKSUM.
+ * Compare our SHA-512 with the caller's header or trailer.
+ * A value that is not 64 bytes is INVALID_DIGEST. A different value is BAD_DIGEST_CHECKSUM.
  * @param {string} computed_b64
  * @param {{ checksum_algorithm?: string, checksum_value?: string, _chunked_decoder?: { get_trailers: () => string[] }, _sha512_trailer_required?: boolean }} [checksum_params]
  * @returns {{ checksum_algorithm: string, checksum_value: string, checksum_type: string }}
@@ -161,7 +161,7 @@ function sha512_trailer_value(checksum_params) {
 function sha512_checksum_params(computed_b64, checksum_params) {
     let expected_b64 = checksum_params && checksum_params.checksum_value;
     if (!expected_b64) expected_b64 = sha512_trailer_value(checksum_params);
-    // x-amz-trailer named SHA-512, so a missing trailer is not the computed digest.
+    // The request promised a SHA-512 trailer. A missing trailer is an error, not a reason to use our own hash.
     if (checksum_params && checksum_params._sha512_trailer_required && !sha512_trailer_value(checksum_params)) {
         throw new RpcError('INVALID_REQUEST',
             'The request was missing an x-amz-checksum-sha512 trailer.');

@@ -104,7 +104,12 @@ mocha.describe('namespace_s3 SHA-512', function() {
     });
 
     mocha.it('returns the part SHA-512 from UploadPartCopy', async function() {
-        const http_res = { setHeader() {} };
+        const headers = {};
+        const http_res = {
+            setHeader(name, value) {
+                headers[name] = value;
+            },
+        };
         const reply = await put_part.handler({
             headers: { 'x-amz-copy-source': '/source/obj' },
             query: { uploadId: 'upload-1', partNumber: '1' },
@@ -126,6 +131,7 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(reply.CopyPartResult.ETag, '"abc"');
         assert.strictEqual(reply.CopyPartResult.ChecksumSHA512, 'part-digest');
         assert.strictEqual(reply.CopyPartResult.ChecksumType, 'FULL_OBJECT');
+        assert.strictEqual(headers.ETag, '"abc"');
     });
 
     mocha.it('sends a full object SHA-512 on PutObject', async function() {
@@ -368,6 +374,10 @@ mocha.describe('namespace_s3 SHA-512', function() {
         assert.strictEqual(request.ChecksumSHA512, digest);
         assert.strictEqual(res.checksum_params.checksum_value, digest);
     });
+
+});
+
+mocha.describe('namespace_s3 SHA-512 multipart', function() {
 
     mocha.it('returns SHA-512 from ListParts when the target part has one', async function() {
         const ns = namespace_with({

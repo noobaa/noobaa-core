@@ -912,16 +912,19 @@ function log_client_console(req) {
     });
 }
 
-function _init_system(sysid) {
-    dbg.log0('init system - calling init_cluster and collecting first system stats');
-    return cluster_server.init_cluster()
-        .then(() => stats_collector.collect_system_stats())
-        .then(() => Dispatcher.instance().alert(
-            'INFO',
-            sysid,
-            "Welcome to NooBaa! It is time to get started. Connect your first resources, either 3 nodes or 1 cloud resource",
-            Dispatcher.rules.only_once
-        ));
+/**
+ * Collects first system stats and posts the welcome alert after system creation.
+ * @param {*} sysid
+ */
+async function _init_system(sysid) {
+    dbg.log0('init system - collecting first system stats');
+    await stats_collector.collect_system_stats();
+    await Dispatcher.instance().alert(
+        'INFO',
+        sysid,
+        "Welcome to NooBaa! It is time to get started. Connect your first resources, either 3 nodes or 1 cloud resource",
+        Dispatcher.rules.only_once
+    );
 }
 
 async function _ensure_internal_structure(system_id) {

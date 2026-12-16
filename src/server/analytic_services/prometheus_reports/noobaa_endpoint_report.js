@@ -235,6 +235,29 @@ const NOOBAA_ENDPOINT_METRICS = js_utils.deep_freeze([{
             labelNames: ['code']
         },
         aggregator: 'average',
+    },
+    // S3 Tables commit path (design §7.4, §14) - the rates an operator reads to judge
+    // whether orphaned metadata files or out-of-band overwrites need attention
+    {
+        type: 'Counter',
+        name: 's3_tables_commit_conflicts',
+        configuration: {
+            help: 'S3 Tables commits that lost the pointer swap to a concurrent commit',
+        },
+    },
+    {
+        type: 'Counter',
+        name: 's3_tables_orphaned_metadata_writes',
+        configuration: {
+            help: 'S3 Tables metadata.json files written by a commit that then did not swap the pointer',
+        },
+    },
+    {
+        type: 'Counter',
+        name: 's3_tables_metadata_integrity_failures',
+        configuration: {
+            help: 'S3 Tables requests refused because the current metadata.json changed outside the catalog or is not valid',
+        },
     }
 ]);
 

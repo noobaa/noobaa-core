@@ -97,46 +97,59 @@ describe('s3_bucket_logging', () => {
             const res = { statusCode: 200 };
             const reply = {
                 DeleteResult: [
-                    { Deleted: { Key: 'LICENSE' } },
-                    { Error: { Key: 'key-with-error', Code: 'Internal' } },
-                    { Deleted: { Key: 'tools.go' } },
+                    { Deleted: { Key: 'LICENSE' }, _delete_outcome: 'deleted', _deleted: { Key: 'LICENSE' } },
+                    { Error: { Key: 'missing.txt', Code: 'NoSuchKey' }, _delete_outcome: 'error' },
+                    { Deleted: { Key: 'tools.go' }, _delete_outcome: 'deleted', _deleted: { Key: 'tools.go' } },
                 ],
             };
 
             await send_bucket_op_logs(req, res, reply);
 
             expect(req.object_sdk.read_bucket_sdk_config_info).toHaveBeenCalledWith('source-bucket');
-            // 2 calls for success and one request level log for the key with error
+            // One request-level POST record plus one DELETE record per successful key
             expect(req.bucket_logger.append).toHaveBeenCalledTimes(3);
 
             const logs = req.bucket_logger.append.mock.calls.map(call => JSON.parse(call[0]));
-            expect(logs[0].op).toBe('POST');
-            expect(logs[0].http_status).toBe(200);
-            expect(logs.slice(1).map(l => l.object_key)).toEqual(['LICENSE', 'tools.go']);
-            expect(logs.slice(1).every(l => l.op === 'DELETE' && l.http_status === 204)).toBe(true);
+            const [post_log, ...delete_logs] = logs;
+            expect(post_log.op).toBe('POST');
+            expect(post_log.object_key).toBe('placeholder-key');
+            expect(post_log.http_status).toBe(200);
+
+            expect(delete_logs.map(l => l.object_key)).toEqual(['LICENSE', 'tools.go']);
+            expect(delete_logs.every(l => l.op === 'DELETE' && l.http_status === 204)).toBe(true);
             expect(logs.every(l => l.source_bucket === 'source-bucket')).toBe(true);
 
             expect(req.method).toBe('POST');
             expect(req.params.key).toBe('placeholder-key');
         });
 
-        it('writes the request-level log when every DeleteResult entry failed', async () => {
+        it('does not log failed deletes when Quiet mode shapes the entry with Deleted', async () => {
             const req = make_req();
             const res = { statusCode: 200 };
             const reply = {
                 DeleteResult: [
-                    { Error: { Key: 'a.txt', Code: 'AccessDenied' } },
-                    { Error: { Key: 'b.txt', Code: 'AccessDenied' } },
+                    { Deleted: { Key: 'ok.txt' }, _delete_outcome: 'deleted', _deleted: { Key: 'ok.txt' } },
+                    {
+                        Deleted: { Key: 'missing.txt' },
+                        Error: { Key: 'missing.txt', Code: 'NoSuchKey' },
+                        _delete_outcome: 'error',
+                    },
+                    { _delete_outcome: 'deleted', _deleted: { Key: 'quiet-ok.txt' } },
                 ],
             };
 
             await send_bucket_op_logs(req, res, reply);
 
-            expect(req.bucket_logger.append).toHaveBeenCalledTimes(1);
-            const log = JSON.parse(req.bucket_logger.append.mock.calls[0][0]);
-            expect(log.op).toBe('POST');
-            expect(log.http_status).toBe(200);
-            expect(log.object_key).toBe('placeholder-key');
+            // One request-level POST record plus one DELETE record per successful key
+            expect(req.bucket_logger.append).toHaveBeenCalledTimes(3);
+            const logs = req.bucket_logger.append.mock.calls.map(call => JSON.parse(call[0]));
+            const [post_log, ...delete_logs] = logs;
+            expect(post_log.op).toBe('POST');
+            expect(post_log.object_key).toBe('placeholder-key');
+            expect(post_log.http_status).toBe(200);
+
+            expect(delete_logs.map(l => l.object_key)).toEqual(['ok.txt', 'quiet-ok.txt']);
+            expect(delete_logs.every(l => l.op === 'DELETE' && l.http_status === 204)).toBe(true);
         });
 
         it('does not write bucket logs when logging is disabled', async () => {

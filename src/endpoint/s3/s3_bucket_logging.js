@@ -34,17 +34,21 @@ async function send_bucket_op_logs(req, res, reply) {
             dbg.log2("Bucket logging is enabled for Bucket : ", req.params.bucket);
             endpoint_bucket_op_logs(req.op_name, req, res, bucket_info, writes_aggregate);
 
-            // for post_bucket_delete (DeleteObjects) each key in the result produces a separate log
+            // for post_bucket_delete each key in the result produces a separate log
             if (req.op_name === 'post_bucket_delete' && reply?.DeleteResult?.length) {
                 const original_method = req.method;
                 const original_key = req.params.key;
                 req.method = 'DELETE';
                 const response = { statusCode: 204 };
                 for (const result of reply.DeleteResult) {
-                    if (result.Error) {
+                    if (!result || result._delete_outcome !== 'deleted') {
                         continue;
                     }
-                    req.params.key = result.Deleted?.Key;
+                    const deleted = result._deleted || result.Deleted;
+                    if (!deleted?.Key) {
+                        continue;
+                    }
+                    req.params.key = deleted.Key;
                     endpoint_bucket_op_logs(req.op_name, req, response, bucket_info, writes_aggregate);
                 }
                 req.method = original_method;

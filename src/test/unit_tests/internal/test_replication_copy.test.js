@@ -81,6 +81,28 @@ describe('replication_utils.copy_keys_diff', () => {
         expect(res).toEqual({ num_of_objects: 3, size_of_objects: 6 });
     });
 
+    it('stops at the first failed version in a multi-version key, leaving a contiguous oldest-prefix', async () => {
+        const con = make_con();
+        // Oldest-first: v1 copies, v2 fails, v3 must NOT be attempted - copying it would bury the v2 gap behind a
+        // newer version where later scans (which diff only above the newest matching ETag) could not re-find it.
+        con.copyObject.mockImplementation(async params => {
+            if (params.CopySource.endsWith('versionId=v2')) throw new Error('boom');
+            con.calls.push(params);
+        });
+        const res = await copy(con, { key1: [
+            { VersionId: 'v3', Size: 3 },
+            { VersionId: 'v2', Size: 2 },
+            { VersionId: 'v1', Size: 1 },
+        ] });
+        // v1 and v2 are attempted, v3 is not (the loop breaks on v2's failure).
+        expect(con.copyObject.mock.calls.map(c => c[0].CopySource)).toEqual([
+            '/src-bucket/key1?versionId=v1',
+            '/src-bucket/key1?versionId=v2',
+        ]);
+        expect(con.calls.map(c => c.CopySource)).toEqual(['/src-bucket/key1?versionId=v1']);
+        expect(res).toEqual({ num_of_objects: 1, size_of_objects: 1 });
+    });
+
     it('url-encodes the source key', async () => {
         const con = make_con();
         await copy(con, { 'dir/my key': [{ Size: 1 }] });

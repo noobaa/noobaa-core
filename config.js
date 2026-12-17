@@ -900,10 +900,15 @@ config.BUCKET_DIFF_FOR_REPLICATION = true;
 // When true, skip the two HEAD calls per matching-ETag key for non-versioned buckets.
 // reduces API call overhead but metadata-only changes (same ETag, different x-amz-meta-*) will NOT trigger replication.
 config.BUCKET_REPLICATION_SKIP_METADATA_CHECK_NON_VERSIONED = false;
+// Replicate at most this many of the latest versions of a single object. Objects with more versions are
+// uncommon; their older versions are left out of replication. 0 disables the cap.
+config.REPLICATION_MAX_VERSIONS_PER_OBJECT = 100;
 config.LOG_REPLICATION_MAX_CONCURRENT_POLICIES = 10;
 config.LOG_REPLICATION_MAX_CONCURRENT_RULES = 10;
 config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = 100;
-config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = 5000;
+// A queue message holds at most this many versions in total across its keys. With the per-object cap also at
+// 100, a single object's versions always fit in one message, so a key is never split across messages.
+config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = 100;
 config.REPLICATION_COPY_CONCURRENCY = 100;
 config.REPLICATION_QUEUE_VISIBILITY_MS = 60 * 60 * 1000;
 config.REPLICATION_QUEUE_RETRY_LIMIT = 0;

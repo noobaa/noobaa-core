@@ -1133,9 +1133,14 @@ class NodesMonitor extends EventEmitter {
 
             // make sure we don't modify the system's n2n_config
             const public_ips = item.node.public_ip ? [item.node.public_ip] : [];
+            // Override the persisted ICE setting to match what opted-in agents report.
+            // Otherwise the monitor would repeatedly push tcp_tls=true.
+            const local_overrides = config.ROLLBACK_N2N_TO_ICE && config.N2N_TLS_DISABLED ?
+                { public_ips, tcp_tls: false } :
+                { public_ips };
             const n2n_config = _.extend(null,
                 item.agent_info.n2n_config,
-                _.cloneDeep(system.n2n_config), { public_ips });
+                _.cloneDeep(system.n2n_config), local_overrides);
             if (item.node.is_cloud_node) {
                 n2n_config.tcp_permanent_passive = {
                     port: config.CLOUD_AGENTS_N2N_PORT

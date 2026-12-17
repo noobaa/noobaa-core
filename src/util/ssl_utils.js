@@ -25,7 +25,7 @@ class CertInfo extends EventEmitter {
     async file_notification(event, filename) {
         try {
             const cert_on_disk = await _read_ssl_certificate(this.dir);
-            if (this.cert.key === cert_on_disk.key) {
+            if (this.cert.key === cert_on_disk.key && this.cert.cert === cert_on_disk.cert) {
                 return;
             }
 
@@ -40,6 +40,10 @@ class CertInfo extends EventEmitter {
         }
     }
 }
+
+// CertInfo per nsfs config certificates dir, so repeated calls (e.g. retries) do not create a new
+// CertInfo (and an additional fs.watch that is never closed) each time
+const nsfs_certs = new Map();
 
 const certs = {
     MGMT: new CertInfo(config.MGMT_SERVICE_CERT_PATH),
@@ -72,7 +76,11 @@ async function get_ssl_cert_info(service, nsfs_config_root) {
     let cert_info;
     if ((service === 'S3' || service === 'METRICS' || service === 'FORK_HEALTH') && nsfs_config_root) {
         const nsfs_ssl_cert_dir = path.join(nsfs_config_root, 'certificates/');
-        cert_info = new CertInfo(nsfs_ssl_cert_dir);
+        cert_info = nsfs_certs.get(nsfs_ssl_cert_dir);
+        if (!cert_info) {
+            cert_info = new CertInfo(nsfs_ssl_cert_dir);
+            nsfs_certs.set(nsfs_ssl_cert_dir, cert_info);
+        }
     } else {
         cert_info = certs[service];
     }

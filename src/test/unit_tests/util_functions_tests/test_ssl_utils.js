@@ -126,6 +126,66 @@ mocha.describe('ssl_utils', function() {
 
     });
 
+    mocha.describe('get_ssl_cert_info with nsfs_config_root', function() {
+
+        const fs = require('fs');
+        const os = require('os');
+        const path = require('path');
+        const sinon = require('sinon');
+        let config_root;
+        let watch_stub;
+
+        mocha.beforeEach(async function() {
+            // get_ssl_cert_info starts a persistent fs.watch which is never closed. Stub it so the test
+            // does not leave dangling handles, and so file_notification is only called explicitly by
+            // the test (no dependency on the timing of real fs events).
+            watch_stub = sinon.stub(fs, 'watch').returns({ close() { /* nothing to close */ } });
+            config_root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ssl_utils_test_'));
+            await fs.promises.mkdir(path.join(config_root, 'certificates'));
+        });
+
+        mocha.afterEach(async function() {
+            watch_stub.restore();
+            await fs.promises.rm(config_root, { recursive: true, force: true });
+        });
+
+        mocha.it('should return the same CertInfo for the same config root', async function() {
+            const first = await ssl_utils.get_ssl_cert_info('METRICS', config_root);
+            const second = await ssl_utils.get_ssl_cert_info('METRICS', config_root);
+            const other_service = await ssl_utils.get_ssl_cert_info('S3', config_root);
+            assert.strictEqual(second, first);
+            assert.strictEqual(other_service, first);
+            // a single watcher for the shared CertInfo
+            assert.strictEqual(watch_stub.callCount, 1);
+        });
+
+        mocha.it('should emit update when only the certificate changes (same key)', async function() {
+            const cert_dir = path.join(config_root, 'certificates');
+            const initial = ssl_utils.generate_ssl_certificate();
+            await fs.promises.writeFile(path.join(cert_dir, 'tls.key'), initial.key);
+            await fs.promises.writeFile(path.join(cert_dir, 'tls.crt'), initial.cert);
+            const cert_info = await ssl_utils.get_ssl_cert_info('METRICS', config_root);
+            assert.strictEqual(cert_info.cert.cert, initial.cert);
+
+            // a different cert for the same key: cert must differ, key stays the same
+            const renewed = { key: initial.key, cert: initial.cert.replace(/\n$/, '') + '\n\n' };
+            ssl_utils.verify_ssl_certificate(renewed);
+            let updates = 0;
+            const on_update = () => { updates += 1; };
+            cert_info.on('update', on_update);
+            try {
+                await fs.promises.writeFile(path.join(cert_dir, 'tls.crt'), renewed.cert);
+                await cert_info.file_notification('change', 'tls.crt');
+            } finally {
+                cert_info.off('update', on_update);
+            }
+            assert.ok(updates >= 1, 'expected an update event for a cert-only change');
+            assert.strictEqual(cert_info.cert.cert, renewed.cert);
+            assert.strictEqual(cert_info.cert.key, initial.key);
+        });
+
+    });
+
 
     function check_cert(x) {
         assert.strictEqual(typeof x.key, 'string');

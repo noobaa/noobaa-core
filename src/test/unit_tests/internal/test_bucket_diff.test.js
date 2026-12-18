@@ -1,6 +1,6 @@
 /* Copyright (C) 2023 NooBaa */
 /* eslint-disable max-lines-per-function */
-/* eslint max-lines: ['error', 2560] */
+/* eslint max-lines: ['error', 2650] */
 'use strict';
 
 // disabling init_rand_seed as it takes longer than the actual test execution
@@ -2554,5 +2554,84 @@ describe('BucketDiff get_buckets_diff with objects over the version page size', 
         const result = await bucketDiff.get_buckets_diff(params);
 
         expect(result.keys_diff_map.k).toEqual(missing);
+    });
+});
+
+describe('BucketDiff prototype-safe keys_diff_map', () => {
+    let bucketDiff;
+
+    beforeEach(() => {
+        bucketDiff = new BucketDiff({
+            first_bucket: 'first-bucket',
+            second_bucket: 'second-bucket',
+            version: true,
+            s3_params: {
+                credentials: {
+                    accessKeyId: 'YOUR_ACCESS_KEY_ID',
+                    secretAccessKey: 'YOUR_SECRET_ACCESS_KEY',
+                },
+            },
+            for_replication: true,
+            for_deletion: false,
+        });
+    });
+
+    it('keeps source-only __proto__ versions when destination has __proto__a', async () => {
+        const key = '__proto__';
+        const proto_versions = [
+            { ETag: 'etag-p1', Size: 10, Key: key, VersionId: 'vp1', IsLatest: true,
+                LastModified: '2026-01-02T00:00:00.000Z' },
+            { ETag: 'etag-p0', Size: 10, Key: key, VersionId: 'vp0', IsLatest: false,
+                LastModified: '2026-01-01T00:00:00.000Z' },
+        ];
+        // Use computed keys — { __proto__: ... } object literals set the prototype instead.
+        const first_bucket_keys = Object.assign(Object.create(null), {
+            [key]: proto_versions,
+        });
+        const second_bucket_keys = Object.assign(Object.create(null), {
+            '__proto__a': [
+                { ETag: 'etag-pa', Size: 10, Key: '__proto__a', VersionId: 'vpa', IsLatest: true,
+                    LastModified: '2026-01-01T00:00:00.000Z' },
+            ],
+        });
+
+        const result = await bucketDiff.get_keys_diff(first_bucket_keys, second_bucket_keys, '');
+
+        expect(Object.getPrototypeOf(result.keys_diff_map)).toBe(null);
+        expect(Object.hasOwn(result.keys_diff_map, key)).toBe(true);
+        expect(result.keys_diff_map[key]).toEqual(proto_versions);
+        expect(Object.keys(result.keys_diff_map)).toEqual([key]);
+    });
+
+    it('preserves __proto__ across get_buckets_diff page merges', async () => {
+        const key = '__proto__';
+        const proto_versions = [
+            { ETag: 'etag-p1', Size: 10, Key: key, VersionId: 'vp1', IsLatest: true,
+                LastModified: '2026-01-02T00:00:00.000Z' },
+        ];
+        jest.spyOn(bucketDiff, 'get_objects')
+            .mockResolvedValueOnce({
+                bucket_contents_left: Object.assign(Object.create(null), { [key]: proto_versions }),
+                bucket_cont_token: '',
+            })
+            .mockResolvedValueOnce({
+                bucket_contents_left: Object.assign(Object.create(null), {
+                    '__proto__a': [
+                        { ETag: 'etag-pa', Size: 10, Key: '__proto__a', VersionId: 'vpa', IsLatest: true,
+                            LastModified: '2026-01-01T00:00:00.000Z' },
+                    ],
+                }),
+                bucket_cont_token: '',
+            });
+
+        const diff = await bucketDiff.get_buckets_diff({
+            prefix: key,
+            max_keys: 1000,
+            current_first_bucket_cont_token: '',
+            current_second_bucket_cont_token: '',
+        });
+
+        expect(Object.hasOwn(diff.keys_diff_map, key)).toBe(true);
+        expect(diff.keys_diff_map[key]).toEqual(proto_versions);
     });
 });

@@ -289,24 +289,26 @@ async function get_azure_log_candidates(source_bucket_id, rule_id, replication_c
  */
 function create_candidates(logs) {
     /**
-     * @type {Record<string, Map<string, nb.ReplicationLog>>}
+     * @type {Map<string, Map<string, nb.ReplicationLog>>}
      */
-    const logs_per_key = {};
+    const logs_per_key = new Map();
 
     /**
+     * Null-prototype object so S3 keys like constructor / __proto__ / toString
+     * are stored and compared as own properties, not Object.prototype members.
      * @type {nb.ReplicationLogCandidates}
      */
-    const candidates = {};
+    const candidates = Object.create(null);
 
     for (const log of logs) {
         const { key, time } = log;
-        if (!logs_per_key[key]) {
-            logs_per_key[key] = new Map();
+        if (!logs_per_key.has(key)) {
+            logs_per_key.set(key, new Map());
         }
 
         // convert log time to string for map comparison
         const log_time = time.toString();
-        const logs_for_key_time_map = logs_per_key[key];
+        const logs_for_key_time_map = logs_per_key.get(key);
         // If there is already a candidate for the same key and having different action then current log, then we have a conflict
         if (logs_for_key_time_map.has(log_time) && (logs_for_key_time_map.get(log_time).action !== log.action)) {
             // TODO: Object versioning will raise false alarms here
@@ -316,7 +318,7 @@ function create_candidates(logs) {
             logs_for_key_time_map.set(log_time, log);
 
             // Update the latest log per key
-            if (!candidates[key] || time > candidates[key].time) {
+            if (!(key in candidates) || time > candidates[key].time) {
                 candidates[key] = log;
             }
         }

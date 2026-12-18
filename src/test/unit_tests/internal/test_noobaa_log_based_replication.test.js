@@ -424,4 +424,32 @@ describe('create_candidates with NooBaa log entries', () => {
     it('returns an empty object for an empty log array', () => {
         expect(log_parser.create_candidates([])).toEqual({});
     });
+
+    it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty'])(
+        'stores and compares candidate key %s without colliding with Object.prototype',
+        key => {
+            const earlier = new Date('2026-01-01T10:00:00Z');
+            const later = new Date('2026-01-01T11:00:00Z');
+            const logs = [
+                { key, action: 'copy', time: earlier },
+                { key, action: 'delete', time: later },
+            ];
+            const candidates = log_parser.create_candidates(logs);
+
+            expect(Object.getPrototypeOf(candidates)).toBe(null);
+            expect(Object.prototype.hasOwnProperty.call(candidates, key)).toBe(true);
+            expect(candidates[key].action).toBe('delete');
+            expect(candidates[key].time).toEqual(later);
+        },
+    );
+
+    it('marks conflict for prototype-named keys at the same timestamp', () => {
+        const t = new Date('2026-01-01T10:00:00Z');
+        const key = 'constructor';
+        const candidates = log_parser.create_candidates([
+            { key, action: 'copy', time: t },
+            { key, action: 'delete', time: t },
+        ]);
+        expect(candidates[key].action).toBe('conflict');
+    });
 });

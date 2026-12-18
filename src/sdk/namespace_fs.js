@@ -2182,18 +2182,24 @@ class NamespaceFS {
                     }
                 }
             } else {
-                // [{key: a, version: 1}, {key: a, version: 2}, {key:b, version: 1}] => {'a': [1, 2], 'b': [1]}
+                // Group by key for versioned deletes, but map results back to the original
+                // request order. Grouped order (e.g. [a/v1, a/v2, b/v1]) must not be returned
+                // for a request like [a/v1, b/v1, a/v2]
                 const versions_by_key_map = {};
-                for (const { key, version_id, md_conditions } of params.objects) {
-                    const version_entry = { version_id, md_conditions };
+                params.objects.forEach(({ key, version_id, md_conditions }, index) => {
+                    const version_entry = { version_id, md_conditions, index };
                     if (versions_by_key_map[key]) versions_by_key_map[key].push(version_entry);
                     else versions_by_key_map[key] = [version_entry];
-                }
+                });
                 dbg.log3('NamespaceFS: versions_by_key_map', versions_by_key_map);
+                res = new Array(params.objects.length);
                 for (const key of Object.keys(versions_by_key_map)) {
+                    const versions = versions_by_key_map[key];
                     const key_res = await this._delete_objects_versioned(
-                        fs_context, key, versions_by_key_map[key], params.filter_func, params.bypass_governance);
-                    res = res.concat(key_res);
+                        fs_context, key, versions, params.filter_func, params.bypass_governance);
+                    for (let i = 0; i < key_res.length; ++i) {
+                        res[versions[i].index] = key_res[i];
+                    }
                 }
             }
             return res;

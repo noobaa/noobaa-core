@@ -1000,7 +1000,7 @@ function http_server_connections_logger(conn) {
 /**
  * start_https_server starts the secure https server by type and options and creates a certificate if required
  * @param {number} https_port
- * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES'|'METRICS'|'BG_METRICS'|'FORK_HEALTH')} server_type
+ * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES'|'METRICS'|'BG_WORKERS'|'FORK_HEALTH')} server_type
  * @param {Object} request_handler
  */
 async function start_https_server(https_port, server_type, request_handler, nsfs_config_root) {
@@ -1060,12 +1060,12 @@ async function start_loopback_http_server(server_type, request_handler) {
  * Listen server for http/https ports
  * @param {number} port
  * @param {http.Server} server
- * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES'|'METRICS'|'BG_METRICS'|'FORK_HEALTH')} server_type
+ * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES'|'METRICS'|'BG_WORKERS'|'FORK_HEALTH')} server_type
  * @param {string} [host] defaults to LOCAL_IP env
  */
 function listen_port(port, server, server_type, host) {
     return new Promise((resolve, reject) => {
-        if (server_type !== 'METRICS' && server_type !== 'BG_METRICS' && server_type !== 'FORK_HEALTH') {
+        if (server_type !== 'METRICS' && server_type !== 'BG_WORKERS' && server_type !== 'FORK_HEALTH') {
             setup_endpoint_server(server);
         }
         const local_ip = host || process.env.LOCAL_IP || undefined;

@@ -56,10 +56,13 @@ function register_rpc() {
     server_rpc.register_bg_services();
     server_rpc.register_common_services();
     const u = url.parse(server_rpc.rpc.router.bg);
+    // default cert is MGMT.
+    // BG_WORKERS loads the serving cert from /etc/bg-secret.
     return server_rpc.rpc.start_http_server({
         port: u.port,
         protocol: u.protocol,
         logging: true,
+        cert_service: 'BG_WORKERS',
     });
 }
 

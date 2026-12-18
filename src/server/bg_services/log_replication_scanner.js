@@ -250,7 +250,7 @@ class LogReplicationScanner {
         });
         dbg.log1('process_candidates_sync_version: sync_deletions: ', sync_deletions);
         // diff_keys can be either copy_keys or delete_keys based on the sync_deletions
-        let diff_keys = {};
+        let diff_keys = Object.create(null);
 
         try {
             for (const candidate of Object.values(candidates)) {
@@ -268,7 +268,7 @@ class LogReplicationScanner {
                         current_first_bucket_cont_token: '',
                         current_second_bucket_cont_token: '',
                     });
-                    diff_keys = { ...diff_keys, ...keys_diff_map };
+                    diff_keys = Object.assign(Object.create(null), diff_keys, keys_diff_map);
                 }
             }
         } catch (err) {
@@ -296,7 +296,7 @@ class LogReplicationScanner {
 
         dbg.log1('log_replication_scanner: process_candidates src_dst_objects_list: ', src_dst_objects_list);
 
-        const copy_keys = {};
+        const copy_keys = Object.create(null);
         const delete_keys = [];
 
         for (const candidate of src_dst_objects_list) {

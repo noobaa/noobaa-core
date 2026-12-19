@@ -2,9 +2,39 @@
 'use strict';
 
 const dbg = require('../../util/debug_module')(__filename);
+const config = require('../../../config');
 const system_store = require('../system_services/system_store').get_instance();
 const P = require('../../util/promise');
 const cloud_utils = require('../../util/cloud_utils');
+const replication_utils = require('../utils/replication_utils');
+
+// This process's own S3 endpoint address. bg_workers sets it at executor startup when the local copy
+// path is enabled (REPLICATION_COPY_USE_LOCAL_ENDPOINT). The replication service runs in the bg process,
+// so the server - not the caller - selects the S3 connection the copy runs through.
+/** @type {string | undefined} */
+let _local_s3_endpoint;
+
+/**
+ * set_local_s3_endpoint records this process's own S3 endpoint so copies can run through it.
+ * @param {string} endpoint
+ */
+function set_local_s3_endpoint(endpoint) {
+    _local_s3_endpoint = endpoint;
+}
+
+/**
+ * get_replication_s3_connection builds the S3 connection the copy/delete runs through:
+ * this process's own local endpoint when REPLICATION_COPY_USE_LOCAL_ENDPOINT is set and one is served,
+ * otherwise the endpoint pods' connection. Either way the copy loop is identical - only the endpoint differs.
+ * @returns {ReturnType<typeof cloud_utils.set_noobaa_s3_connection>}
+ */
+function get_replication_s3_connection() {
+    const system = system_store.data.systems[0];
+    if (config.REPLICATION_COPY_USE_LOCAL_ENDPOINT && _local_s3_endpoint) {
+        return cloud_utils.set_noobaa_s3_connection(system, _local_s3_endpoint);
+    }
+    return cloud_utils.set_noobaa_s3_connection(system);
+}
 
 async function copy_objects(req) {
     const { copy_type } = req.rpc_params;
@@ -29,7 +59,7 @@ async function delete_objects(req) {
     dbg.log1('replication_server delete_objects: params:', bucket_name, keys);
     const delete_done_list = [];
 
-    const noobaa_con = cloud_utils.set_noobaa_s3_connection(system_store.data.systems[0]);
+    const noobaa_con = get_replication_s3_connection();
     if (!noobaa_con) throw new Error('noobaa endpoint connection is not started yet...');
 
     // batch size is 1000
@@ -67,48 +97,9 @@ async function delete_objects(req) {
 async function copy_objects_mixed_types(req) {
     const { src_bucket_name, dst_bucket_name, keys_diff_map } = req.rpc_params;
     dbg.log1('replication_server copy_objects_mixed_types: params:', src_bucket_name, dst_bucket_name, keys_diff_map);
-    const copy_res = {
-        num_of_objects: 0,
-        size_of_objects: 0
-    };
-    const keys = Object.keys(keys_diff_map);
-
-    const noobaa_con = cloud_utils.set_noobaa_s3_connection(system_store.data.systems[0]);
+    const noobaa_con = get_replication_s3_connection();
     if (!noobaa_con) throw new Error('noobaa endpoint connection is not started yet...');
-    await P.map_with_concurrency(100, keys, async key => { //The concurrency can only be on the keys as the order of the versions matters
-        if (keys_diff_map[key].length === 1) {
-            const params = {
-                Bucket: dst_bucket_name.unwrap(),
-                CopySource: encodeURI(`/${src_bucket_name.unwrap()}/${key}`),
-                Key: key
-            };
-            try {
-                await noobaa_con.copyObject(params);
-                copy_res.num_of_objects += 1;
-                // The size of the object can be in either Size or ContentLength, depending on whether
-                // the request was ListObjectVersions or HeadObject
-                copy_res.size_of_objects += keys_diff_map[key][0].ContentLength || keys_diff_map[key][0].Size;
-            } catch (err) {
-                dbg.error('replication_server copy_objects_mixed_types: got error:', err);
-            }
-        } else {
-            for (let i = keys_diff_map[key].length - 1; i >= 0; i--) { // We need to replicate the oldest first
-                const version = keys_diff_map[key][i].VersionId;
-                const params = {
-                    Bucket: dst_bucket_name.unwrap(),
-                    CopySource: encodeURI(`/${src_bucket_name.unwrap()}/${key}?versionId=${version}`),
-                    Key: key
-                };
-                try {
-                    await noobaa_con.copyObject(params);
-                    copy_res.num_of_objects += 1;
-                    copy_res.size_of_objects += keys_diff_map[key][i].Size;
-                } catch (err) {
-                    dbg.error('replication_server copy_objects_mixed_types: got error:', err);
-                }
-            }
-        }
-    });
+    const copy_res = await replication_utils.copy_keys_diff(src_bucket_name, dst_bucket_name, keys_diff_map, { noobaa_con });
     dbg.log1('replication_server copy_objects_mixed_types: finished successfully');
     return copy_res;
 }
@@ -133,3 +124,4 @@ async function _move_objects_azure(src_bucket, dst_bucket, objects_list) {
 exports.copy_objects = copy_objects;
 exports.copy_objects_mixed_types = copy_objects_mixed_types;
 exports.delete_objects = delete_objects;
+exports.set_local_s3_endpoint = set_local_s3_endpoint;

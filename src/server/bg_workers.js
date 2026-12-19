@@ -18,9 +18,9 @@ const http_utils = require('../util/http_utils');
 const config = require('../../config.js');
 const scrubber = require('./bg_services/scrubber');
 const lifecycle = require('./bg_services/lifecycle');
-const cluster_hb = require('./bg_services/cluster_hb');
 const server_rpc = require('./server_rpc');
 const db_client = require('../util/db_client');
+const { MessageQueueType } = require('../util/message_queue_client');
 const { BucketsReclaimer } = require('./bg_services/buckets_reclaimer');
 const { ObjectsReclaimer } = require('./bg_services/objects_reclaimer');
 const { LifecycleReclaimer } = require('./bg_services/lifecycle_reclaimer');
@@ -33,6 +33,7 @@ const AgentBlocksReclaimer = require('./bg_services/agent_blocks_reclaimer').Age
 const stats_aggregator = require('./system_services/stats_aggregator');
 const { NamespaceMonitor } = require('./bg_services/namespace_monitor');
 const { ReplicationScanner } = require('./bg_services/replication_scanner');
+const replication_server = require('./bg_services/replication_server');
 const { LogReplicationScanner } = require('./bg_services/log_replication_scanner');
 const { BucketLogUploader } = require('./bg_services/bucket_logs_upload');
 const usage_aggregator = require('./bg_services/usage_aggregator');
@@ -41,11 +42,15 @@ const background_scheduler = require('../util/background_scheduler').get_instanc
 const stats_collector = require('./bg_services/stats_collector');
 const dedup_indexer = require('./bg_services/dedup_indexer');
 const db_cleaner = require('./bg_services/db_cleaner');
+const message_queue_cleaner = require('./bg_services/message_queue_cleaner');
 const { KeyRotator } = require('./bg_services/key_rotator');
 const prom_reporting = require('./analytic_services/prometheus_reporting');
 const { TieringTTLWorker } = require('./bg_services/tier_ttl_worker');
 const { Notificator } = require('../util/notifications_util');
 const system_store = require('./system_services/system_store').get_instance();
+const api = require('../api');
+const bg_task_executor = require('./bg_services/bg_task_executor');
+const { BG_WORKERS_MODES, get_bg_workers_mode } = require('./bg_services/bg_workers_utils');
 
 function register_rpc() {
     server_rpc.register_bg_services();
@@ -56,6 +61,19 @@ function register_rpc() {
         protocol: u.protocol,
         logging: true,
     });
+}
+
+/**
+ * register_rpc, then route this process's own bg calls in-process (fcall). The executor copies replicated
+ * objects itself for the local copy path, so client.replication.* resolves here (next to the local S3
+ * endpoint) and not via router.bg/BG_ADDR to another bg pod. Called after SystemStore load so the
+ * :8445 bind (kube TCP readiness) does not race ahead of init; fcall is set only after register_rpc
+ * resolves. Routing is per call.
+ * @returns {Promise<void>}
+ */
+async function register_rpc_by_executor() {
+    await register_rpc();
+    server_rpc.rpc.router.bg = 'fcall://fcall';
 }
 
 const register_bg_worker =
@@ -251,37 +269,122 @@ function run_master_workers() {
     }
 }
 
+/**
+ * Uses BG_WORKERS_MODE, or default when that env var is unset.
+ * @returns {Promise<void>}
+ */
 async function main() {
+    const mode = get_bg_workers_mode();
+    dbg.log0(`BGWorkers mode=${mode}`);
+    if (mode === BG_WORKERS_MODES.EXECUTOR) {
+        // Install before any await so a SIGTERM during startup still exits.
+        install_executor_sigterm_handler();
+    }
+
     if (process.env.NOOBAA_LOG_LEVEL) {
         const dbg_conf = debug_config.get_debug_config(process.env.NOOBAA_LOG_LEVEL);
         dbg_conf.core.map(module => dbg.set_module_level(dbg_conf.level, module));
     }
 
-    await Promise.all([
-        db_client.instance().connect(),
-        register_rpc(),
-    ]);
+    // Applies MGMT_ADDR / MD_ADDR / BG_ADDR / HOSTED_AGENTS_ADDR to the process RPC router.
+    server_rpc.rpc.router = api.new_router_from_env(process.env);
+
+    await db_client.instance().connect();
 
     //Set KeepAlive to all http/https agents in bg_workers
     http_utils.update_http_agents({ keepAlive: true });
     http_utils.update_https_agents({ keepAlive: true });
 
-    register_bg_worker({
-        name: 'cluster_heartbeat_writer',
-        delay: config.CLUSTER_HB_INTERVAL,
-        run_immediate: true
-    }, cluster_hb.do_heartbeat);
+    if (mode === BG_WORKERS_MODES.EXECUTOR) {
+        await setup_bg_workers_executor();
+        return;
+    }
 
-    // Try to start the bg workers metrics server
-    await prom_reporting.start_server(config.BG_METRICS_SERVER_PORT);
+    if (config.MESSAGE_QUEUE_CLEANER_ENABLED) {
+        register_bg_worker({
+            name: 'message_queue_cleaner',
+            delay: config.MESSAGE_QUEUE_CLEANER_ERROR_DELAY,
+            run_immediate: true,
+        }, message_queue_cleaner.background_worker);
+    } else {
+        dbg.warn('MESSAGE QUEUE CLEANER NOT ENABLED');
+    }
+
+    // HTTPS only. The serving cert is /etc/bg-secret, or a generated cert when that dir is missing.
+    await prom_reporting.start_server(0, config.BG_METRICS_SERVER_SSL_PORT);
 
     dbg.log0('BGWorkers waiting for SystemStore load...');
     await system_store.wait_for_load();
     dbg.log0('BGWorkers SystemStore loaded, starting master workers');
     run_master_workers();
+    // Bind last so readinessProbe tcpSocket :8445 means store loaded + workers armed.
+    await register_rpc();
+}
+
+/**
+ * Connect, load the system store, and drain the task queues.
+ * Returns without workers when there is no queue.
+ * @returns {Promise<void>}
+ */
+async function setup_bg_workers_executor() {
+    dbg.set_process_name('BGWorkersExecutor');
+    // Executor mode with no queue is a misconfiguration: this process only drains queues.
+    if (config.MESSAGE_QUEUE_TYPE === MessageQueueType.NONE) {
+        dbg.warn(`BGWorkers executor mode: MESSAGE_QUEUE_TYPE=${MessageQueueType.NONE} is a misconfiguration, there is no queue to drain`);
+        return;
+    }
+
+    // Catch startup failures here so they never bubble up as an unhandled rejection (main() is not awaited
+    // by the cmd entry). On failure we log and exit, so the pod restarts and retries cleanly.
+    try {
+        dbg.log0('BGWorkers executor waiting for SystemStore load...');
+        await system_store.wait_for_load();
+
+        // Bind after store load (same readiness contract as default mode), then fcall, before
+        // draining queues so handlers are registered when the first message runs.
+        await register_rpc_by_executor();
+
+        // Local copy path (REPLICATION_COPY_USE_LOCAL_ENDPOINT): serve an S3 endpoint in-process so the
+        // executor copies replicated objects itself, and hand the endpoint to the replication server (which
+        // runs in this process) so it copies through it. The endpoint also serves md in-process when
+        // LOCAL_MD_SERVER is set (handled in start_local_s3_endpoint; LOCAL_MD_SERVER also sizes the md
+        // postgres pool via config.POSTGRES_MD_MAX_CLIENTS); otherwise its md calls go to an endpoint pod
+        // over the network. When the whole local path is disabled, copies go to the endpoint pods over RPC,
+        // with no in-process md/S3 endpoint.
+        if (config.REPLICATION_COPY_USE_LOCAL_ENDPOINT) {
+            const local_s3_endpoint = await bg_task_executor.start_executor_local_s3_endpoint();
+            replication_server.set_local_s3_endpoint(local_s3_endpoint);
+        }
+
+        dbg.log0('BGWorkers executor mode, starting task executor');
+        await bg_task_executor.get_instance(server_rpc.client).init();
+    } catch (err) {
+        dbg.error('BGWorkers executor: startup failed, exiting for restart', err);
+        process.exit(1);
+    }
+}
+
+/** @type {(() => void)|undefined} */
+let executor_sigterm_handler;
+
+/**
+ * Installs a SIGTERM handler so executor pods exit promptly.
+ * When Node is PID 1, Linux ignores the default SIGTERM disposition until a handler is installed.
+ * @returns {void}
+ */
+function install_executor_sigterm_handler() {
+    if (executor_sigterm_handler) return;
+    executor_sigterm_handler = () => {
+        dbg.log0('executor mode: got SIGTERM, exiting');
+        process.exit(0);
+    };
+    process.once('SIGTERM', executor_sigterm_handler);
 }
 
 exports.main = main;
 exports.run_master_workers = run_master_workers;
+exports.BG_WORKERS_MODES = BG_WORKERS_MODES;
+exports.get_bg_workers_mode = get_bg_workers_mode;
+exports.install_executor_sigterm_handler = install_executor_sigterm_handler;
 
 if (require.main === module) main();

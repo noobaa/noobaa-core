@@ -596,6 +596,20 @@ mocha.describe('read_object_stream', function() {
 
 mocha.describe('delete_object', function() {
 
+    let original_reclaim_grace;
+    mocha.before(function() {
+        // ObjectsReclaimer ignores objects deleted less than
+        // config.RECLAIM_GRACE ago, so that an upload that read an object as
+        // live still has time to commit its mapping. Nothing is in flight here
+        // and the reclaim test deletes and reclaims in the same breath, so the
+        // wait would only hide the object from the reclaimer.
+        original_reclaim_grace = config.RECLAIM_GRACE;
+        config.RECLAIM_GRACE = 0;
+    });
+    mocha.after(function() {
+        config.RECLAIM_GRACE = original_reclaim_grace;
+    });
+
     mocha.it('delete_object removes MD immediately but leaves archive data until reclaim', async function() {
         const { msc, arch_ns } = get_new_multi_storage_class_namespace();
         const key = 'archive/delete-leaves-data';

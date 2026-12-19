@@ -11,7 +11,7 @@ const mocha = require('mocha');
 const assert = require('assert');
 const config = require('../../../../config');
 
-// const P = require('../../util/promise');
+const P = require('../../../util/promise');
 const MDStore = require('../../../server/object_services/md_store').MDStore;
 
 mocha.describe('md_store', function() {
@@ -699,6 +699,64 @@ mocha.describe('md_store', function() {
             }
         });
 
+        // A concurrent delete (insert_object_delete_marker_move_latest_with_delete) locks the latest
+        // version and then the null version. Completing a put must lock in the same order, or the
+        // two transactions can deadlock. Hold the latest row lock and check the null version is not locked.
+        mocha.it('complete_object_upload_latest_mark_remove_current_and_delete locks latest before delete_obj', async function() {
+            if (config.DB_TYPE !== 'postgres') this.skip(); // eslint-disable-line no-invalid-this
+            this.timeout(20000); // eslint-disable-line no-invalid-this
+            const key = 'lock_order_' + Date.now().toString(36);
+            const base = { system: system_id, bucket: bucket_id, key, create_time: new Date(), content_type: 'lulu' };
+            const null_past = { ...base, _id: md_store.make_md_id(), version_seq: 1, version_past: true };
+            const latest = { ...base, _id: md_store.make_md_id(), version_seq: 2, version_enabled: true };
+            const put_id = md_store.make_md_id();
+            const put = { ...base, _id: put_id, version_seq: 3, upload_started: put_id };
+            await md_store.insert_object(null_past);
+            await md_store.insert_object(latest);
+            await md_store.insert_object(put);
+
+            const table = md_store._objects.name;
+            const client = await md_store._objects.get_pool().connect();
+            let complete_promise;
+            try {
+                await client.query('BEGIN');
+                await client.query(`SELECT 1 FROM ${table} WHERE _id = $1 FOR UPDATE`, [String(latest._id)]);
+
+                complete_promise = md_store.complete_object_upload_latest_mark_remove_current_and_delete({
+                    delete_obj: null_past,
+                    unmark_obj: latest,
+                    put_obj: put,
+                    set_updates: { size: 1, etag: 'e1', create_time: new Date() },
+                    unset_updates: { upload_started: true },
+                });
+
+                // wait until the bulk transaction is blocked on the latest row lock.
+                // poll outside the open transaction - pg_stat_activity is a snapshot inside a transaction
+                let waiting = false;
+                for (let i = 0; i < 100 && !waiting; i++) {
+                    const res = await md_store._objects.get_pool().query(
+                        `SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1`, [`%${table}%`]);
+                    waiting = res.rowCount > 0;
+                    if (!waiting) await P.delay(50);
+                }
+                assert(waiting, 'bulk transaction should be waiting on the latest version row lock');
+
+                // fails with lock_not_available (55P03) if the bulk locked the null version first
+                await client.query(`SELECT 1 FROM ${table} WHERE _id = $1 FOR UPDATE NOWAIT`, [String(null_past._id)]);
+            } finally {
+                await client.query('ROLLBACK');
+                client.release();
+            }
+            await complete_promise;
+
+            const res_null = await md_store.find_object_by_id(null_past._id);
+            const res_latest = await md_store.find_object_by_id(latest._id);
+            const res_put = await md_store.find_object_latest(bucket_id, key);
+            assert(res_null.deleted);
+            assert(res_latest.version_past);
+            assert_equal(String(res_put._id), String(put._id));
+        });
+
     });
 
 
@@ -799,6 +857,13 @@ mocha.describe('md_store', function() {
         mocha.it('delete_parts_of_object()', async function() {
             const obj = { _id: parts[0].obj };
             return md_store.delete_parts_of_object(obj);
+        });
+
+        mocha.it('find_deleted_parts_chunk_ids()', async function() {
+            const obj = { _id: parts[0].obj };
+            const chunk_ids = await md_store.find_deleted_parts_chunk_ids(obj);
+            assert.strictEqual(chunk_ids.length, 1);
+            assert.strictEqual(String(chunk_ids[0]), String(parts[0].chunk));
         });
 
         mocha.it('delete_parts_by_ids()', async function() {
@@ -1472,6 +1537,77 @@ mocha.describe('md_store', function() {
             assert.strictEqual(obj_row, null, 'object should not exist after rollback');
             const found_chunks = await md_store.find_chunks_by_ids([chunk_id]);
             assert.strictEqual(found_chunks.length, 0, 'chunk should not exist after rollback');
+        });
+
+        mocha.it('inserts multipart_md with mappings atomically (deferred multipart)', async function() {
+            if (config.DB_TYPE !== 'postgres') this.skip(); // eslint-disable-line no-invalid-this
+            const obj_id = md_store.make_md_id();
+            const multipart_id = md_store.make_md_id();
+            const chunk_id = md_store.make_md_id();
+            const frag_id = md_store.make_md_id();
+            const multipart_md = {
+                _id: multipart_id,
+                system: system_id,
+                bucket: bucket_id,
+                obj: obj_id,
+                num: 1,
+                size: 40,
+                num_parts: 1,
+                create_time: new Date(),
+                uncommitted: true,
+            };
+            const chunk = { _id: chunk_id, system: system_id, bucket: bucket_id, size: 40, frag_size: 40 };
+            const part = {
+                _id: md_store.make_md_id(), system: system_id, bucket: bucket_id,
+                obj: obj_id, multipart: multipart_id, chunk: chunk_id, start: 0, end: 40, seq: 0,
+                uncommitted: true,
+            };
+            const block = {
+                _id: md_store.make_md_id(), system: system_id, bucket: bucket_id,
+                node: md_store.make_md_id(), chunk: chunk_id, frag: frag_id, size: 40,
+            };
+
+            await md_store.insert_mappings_in_transaction({
+                multipart_md,
+                chunks: [chunk],
+                parts: [part],
+                blocks: [block],
+            });
+
+            const mp_row = await md_store.find_multipart_by_id(multipart_id);
+            assert.strictEqual(String(mp_row.obj), String(obj_id));
+            assert.strictEqual(mp_row.num, 1);
+            assert.strictEqual(mp_row.uncommitted, true);
+            const found_chunks = await md_store.find_chunks_by_ids([chunk_id]);
+            assert.strictEqual(found_chunks.length, 1);
+            assert.strictEqual(found_chunks[0].size, 40);
+        });
+
+        mocha.it('rolls back multipart_md when a mapping insert fails', async function() {
+            if (config.DB_TYPE !== 'postgres') this.skip(); // eslint-disable-line no-invalid-this
+            const obj_id = md_store.make_md_id();
+            const multipart_id = md_store.make_md_id();
+            const chunk_id = md_store.make_md_id();
+            const multipart_md = {
+                _id: multipart_id, system: system_id, bucket: bucket_id, obj: obj_id,
+                num: 1, size: 40, create_time: new Date(), uncommitted: true,
+            };
+            const chunk1 = { _id: chunk_id, system: system_id, bucket: bucket_id, size: 40, frag_size: 40 };
+            const chunk_dup = { _id: chunk_id, system: system_id, bucket: bucket_id, size: 40, frag_size: 40 };
+
+            await assert.rejects(
+                () => md_store.insert_mappings_in_transaction({
+                    multipart_md,
+                    chunks: [chunk1, chunk_dup],
+                }),
+                /duplicate key|unique/i
+            );
+
+            const mp_row = await md_store.find_multipart_by_id(multipart_id).catch(err => {
+                if (err.rpc_code === 'NO_SUCH_MULTIPART') return null;
+                throw err;
+            });
+            assert.strictEqual(mp_row, null, 'multipart should not exist after rollback');
         });
     });
 

@@ -1,5 +1,5 @@
 /* Copyright (C) 2016 NooBaa */
-/*eslint max-lines: ["error", 3000]*/
+/*eslint max-lines: ["error", 3700]*/
 'use strict';
 
 /** @typedef {typeof import('../../sdk/nb')} nb */
@@ -25,6 +25,7 @@ const data_chunk_schema = require('./schemas/data_chunk_schema');
 const data_chunk_indexes = require('./schemas/data_chunk_indexes');
 const data_block_schema = require('./schemas/data_block_schema');
 const data_block_indexes = require('./schemas/data_block_indexes');
+const quota_usage_schema = require('./schemas/quota_usage_schema');
 const config = require('../../../config');
 const COMMON_CONSTANTS = require('../../common/constants');
 
@@ -80,6 +81,8 @@ class MDStore {
             schema: object_md_schema,
             db_indexes: object_md_indexes,
             postgres_pool: this._postgres_pool,
+            // Every startup: replace generated trigger bodies even when the triggers already exist.
+            init_function: () => this._install_quota_functions(),
         });
         this._multiparts = db_client.instance().define_collection({
             name: 'objectmultiparts' + test_suffix,
@@ -103,6 +106,11 @@ class MDStore {
             name: 'datablocks' + test_suffix,
             schema: data_block_schema,
             db_indexes: data_block_indexes,
+            postgres_pool: this._postgres_pool,
+        });
+        this._quota_usage = db_client.instance().define_native_table({
+            name: 'quotausages' + test_suffix,
+            schema: quota_usage_schema,
             postgres_pool: this._postgres_pool,
         });
         this._sequences = db_client.instance().define_sequence({
@@ -149,6 +157,134 @@ class MDStore {
         return db_client.instance().is_err_duplicate_key(err);
     }
 
+    //////////////////
+    // BUCKET QUOTA //
+    //////////////////
+
+    /**
+     * Delete the all the scope related shard from quotausage schema 
+     * @param {nb.ID|string} scope_id
+     * @param {nb.ID|string} scope_type
+     */
+    async delete_quota_usage(scope_id, scope_type = 'bucket') {
+        try {
+            return await db_client.instance().executeSQL(
+                `DELETE FROM ${this._quota_usage.name} WHERE scope_type = $1 AND scope_id = $2`,
+                [String(scope_type), String(scope_id)],
+                { preferred_pool: this._postgres_pool }
+            );
+        } catch (err) {
+            dbg.error('delete_quota_usage failed', err);
+            throw err;
+        }
+    }
+
+    /**
+     * Generated function bodies. CREATE OR REPLACE FUNCTION only, no lock on the tables.
+     * Shard count comes from config. Readers sum every shard, so changing it is safe.
+     * skip_init: this also runs from the objectmds init_function, which is that init.
+     */
+    async _install_quota_functions() {
+        const suffix = this._objects.name.slice('objectmds'.length);
+        await this._objects.single_query(
+            'SELECT install_quota_functions($1, $2)',
+            [suffix, config.QUOTA_USAGE_SHARDS],
+            undefined,
+            true,
+        );
+    }
+
+    /**
+     * Returns true only if every trigger in trigger_names exists on the given table.
+     * @param {any} table PostgresTable
+     * @param {string[]} trigger_names
+     * @returns {Promise<boolean>}
+     */
+    async _quota_triggers_exist(table, trigger_names) {
+        const res = await table.single_query(
+            'SELECT tgname FROM pg_trigger WHERE tgrelid = $1::regclass AND tgname = ANY($2::text[])',
+            [table.name, trigger_names],
+            undefined,
+            true,
+        );
+        return res.rowCount === trigger_names.length;
+    }
+
+    async create_quota_trigger() {
+        try {
+            const objects_triggers = ['objectmds_quota_ins', 'objectmds_quota_upd', 'objectmds_quota_del'];
+            const multiparts_triggers = ['objectmultiparts_quota_ins', 'objectmultiparts_quota_upd'];
+            const objs_ok = await this._quota_triggers_exist(this._objects, objects_triggers);
+            const mps_ok = await this._quota_triggers_exist(this._multiparts, multiparts_triggers);
+            // Return when both objectmds and objectmultiparts triggers already exist.
+            if (objs_ok && mps_ok) return;
+            // The functions must exist before CREATE TRIGGER references them.
+            await this._install_quota_functions();
+            if (!objs_ok) {
+                await this._objects.single_query(
+                    'SELECT install_objectmds_quota_trigger($1)',
+                    [this._objects.name],
+                    undefined,
+                    true,
+                );
+            }
+            if (!mps_ok) {
+                await this._multiparts.single_query(
+                    'SELECT install_objectmultiparts_quota_trigger($1)',
+                    [this._multiparts.name],
+                    undefined,
+                    true,
+                );
+            }
+        } catch (err) {
+            dbg.error('create_quota_trigger failed', err);
+            throw err;
+        }
+    }
+
+    /**
+     * used_bytes includes simple-object sizes from the objectmds trigger and
+     * multipart part sizes from the objectmultiparts trigger. Completing a
+     * multipart object adds only used_objects. Deleting it releases data.size
+     * from the objectmds trigger.
+     * Values are returned as decimal integer strings (Postgres bigint/numeric) so
+     * they stay exact above Number.MAX_SAFE_INTEGER. Use BigInt() to do math on them.
+     * @param {nb.ID|string} scope_id
+     * @param {string| undefined} scope_type
+     * @returns {Promise<{used_bytes: string, used_objects: string}>}
+     */
+    async get_quota_usage(scope_id, scope_type = 'bucket') {
+        const row = await this.find_bucket_quota_row(scope_id, scope_type);
+        if (!row) {
+            dbg.log1('MDStore.get_usage: no usage row found', String(scope_id));
+            return { used_bytes: '0', used_objects: '0' };
+        }
+        return {
+            used_bytes: String(row.used_bytes ?? '0'),
+            used_objects: String(row.used_objects ?? '0'),
+        };
+    }
+
+    /**
+     * Sums used_bytes / used_objects over all shard rows of scope_type + scope_id.
+     * Returns null when no shard row exists.
+     * quotausages uses native columns — bypass the JSONB ORM path.
+     * @param {nb.ID|string} scope_id
+     * @param {string} scope_type
+     * @returns {Promise<{used_bytes: string, used_objects: string}|null>}
+     */
+    async find_bucket_quota_row(scope_id, scope_type) {
+        const res = await db_client.instance().executeSQL(
+            `SELECT COALESCE(SUM(used_bytes), 0) AS used_bytes,
+                    COALESCE(SUM(used_objects), 0) AS used_objects
+             FROM ${this._quota_usage.name}
+             WHERE scope_type = $1 AND scope_id = $2`,
+             [scope_type, String(scope_id)],
+            { preferred_pool: this._postgres_pool }
+        );
+        return res.rowCount ? res.rows[0] : null;
+    }
+
     /////////////
     // OBJECTS //
     /////////////
@@ -161,18 +297,25 @@ class MDStore {
 
     /**
      * All mapping inserts in a single batched transaction (BEGIN + INSERTs + COMMIT)
-     * to reduce WAL flushes. Optionally includes the object row for the first
-     * put_mapping with deferred_object_md.
+     * to reduce WAL flushes. Optionally includes the object row (deferred simple upload)
+     * or the multipart row (deferred per-part multipart upload) in the same transaction.
+     * @param {Object} params
+     * @param {any} [params.object_md]
+     * @param {any} [params.multipart_md]
+     * @param {any[]} [params.chunks]
+     * @param {any[]} [params.parts]
+     * @param {any[]} [params.blocks]
      */
-    async insert_mappings_in_transaction({ object_md, chunks, parts, blocks }) {
+    async insert_mappings_in_transaction({ object_md, multipart_md, chunks, parts, blocks }) {
         const entries = [];
         if (object_md) entries.push({ table: this._objects, docs: [object_md] });
+        if (multipart_md) entries.push({ table: this._multiparts, docs: [multipart_md] });
         if (chunks && chunks.length) entries.push({ table: this._chunks, docs: chunks });
         if (parts && parts.length) entries.push({ table: this._parts, docs: parts });
         if (blocks && blocks.length) entries.push({ table: this._blocks, docs: blocks });
         if (!entries.length) return;
 
-        const bulk = db_client.instance().initializeMultiTableBulkOp(this._postgres_pool);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
         bulk.insert_many(entries);
         const res = await bulk.execute();
         if (!res.ok) {
@@ -187,7 +330,7 @@ class MDStore {
      * When using bucket_id + key the separate find_object_null_version lookup is eliminated.
      */
     async delete_and_insert_deferred({ delete_obj_id, bucket_id, key, object_md, chunks, parts, blocks }) {
-        const bulk = db_client.instance().initializeMultiTableBulkOp(this._postgres_pool);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
         const deleted_json = JSON.stringify({ deleted: new Date().toISOString(), version_past: true });
         if (delete_obj_id) {
             bulk.add_query(
@@ -215,6 +358,35 @@ class MDStore {
         if (!res.ok) {
             throw res.err || new Error('delete_and_insert_deferred: bulk operation failed');
         }
+    }
+
+    /**
+     * complete-object finalization of its multiparts, folded into a single BEGIN/COMMIT
+     * (previously a set of parallel standalone statements):
+     * - resequence/commit the used parts (parts_updates)
+     * - clear "uncommitted" on the used multiparts
+     * - soft-delete the unused parts and unused multiparts
+     * Chunk dereferencing stays in the caller - it must read which chunks became
+     * unreferenced only after these part deletions commit.
+     */
+    async complete_multiparts_in_transaction({ parts_updates, used_multipart_ids, unused_parts, unused_multiparts }) {
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        const delete_date = new Date();
+        for (const update of parts_updates || []) {
+            bulk.update_many(this._parts, { _id: update._id }, compact_updates(update.set_updates, update.unset_updates));
+        }
+        if (used_multipart_ids?.length) {
+            bulk.update_many(this._multiparts, { _id: { $in: used_multipart_ids } }, compact_updates(undefined, { uncommitted: 1 }));
+        }
+        if (unused_parts?.length) {
+            bulk.update_many(this._parts, { _id: { $in: db_client.instance().uniq_ids(unused_parts, '_id') } }, { $set: { deleted: delete_date } });
+        }
+        if (unused_multiparts?.length) {
+            bulk.update_many(this._multiparts, { _id: { $in: db_client.instance().uniq_ids(unused_multiparts, '_id') } }, { $set: { deleted: delete_date } });
+        }
+        if (!bulk.length) return;
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('complete_multiparts_in_transaction: bulk operation failed');
     }
 
     async update_object_by_id(obj_id, set_updates, unset_updates, inc_updates) {
@@ -604,7 +776,7 @@ class MDStore {
         }
     }
 
-    async _delete_marker_from_obj(obj, version_enabled) {
+    async _delete_marker_from_obj(obj, version_enabled, triggers) {
         const version_seq = await this.alloc_object_version_seq();
         const delete_marker = {
             _id: MDStore.instance().make_md_id(),
@@ -617,17 +789,20 @@ class MDStore {
             version_seq,
         };
         if (version_enabled) delete_marker.version_enabled = true;
+        // Caller passes the bucket's current quota triggers. Do not copy obj.triggers:
+        // the source row may predate strict quota, or the bucket may no longer be strict.
+        if (triggers) delete_marker.triggers = triggers;
         return delete_marker;
     }
 
-    async insert_object_delete_marker(obj) {
-        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled);
+    async insert_object_delete_marker(obj, triggers) {
+        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled, triggers);
         await MDStore.instance().insert_object(delete_marker);
         return delete_marker;
     }
 
-    async insert_object_delete_marker_move_latest(obj, version_enabled) {
-        const delete_marker = await this._delete_marker_from_obj(obj, version_enabled);
+    async insert_object_delete_marker_move_latest(obj, version_enabled, triggers) {
+        const delete_marker = await this._delete_marker_from_obj(obj, version_enabled, triggers);
         const bulk = this._objects.initializeOrderedBulkOp();
         bulk.find({ _id: obj._id, deleted: null })
             .updateOne({ $set: { version_past: true } });
@@ -718,10 +893,12 @@ class MDStore {
     }) {
         const bulk = this._objects.initializeOrderedBulkOp();
         if (delete_obj) {
-            bulk.find({ _id: delete_obj._id, deleted: null })
-                .updateOne({ $set: { deleted: new Date() } });
+            // lock the latest version first - same row lock order as
+            // insert_object_delete_marker_move_latest_with_delete, to avoid deadlocks
             bulk.find({ _id: unmark_obj._id, deleted: null })
                 .updateOne({ $set: { version_past: true } });
+            bulk.find({ _id: delete_obj._id, deleted: null })
+                .updateOne({ $set: { deleted: new Date() } });
         } else {
             bulk.find({ _id: unmark_obj._id, deleted: null })
                 .updateOne({ $set: { deleted: new Date(), version_past: true } });
@@ -742,10 +919,11 @@ class MDStore {
      * This is for the 2, 3 and 3` for latest removal (3 objects)
      * @param {nb.ObjectMD} obj
      * @param {nb.ObjectMD} [latest_obj]
+     * @param {string[]} [triggers]
      * @returns {Promise<nb.ObjectMD>}
      */
-    async insert_object_delete_marker_move_latest_with_delete(obj, latest_obj) {
-        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled);
+    async insert_object_delete_marker_move_latest_with_delete(obj, latest_obj, triggers) {
+        const delete_marker = await this._delete_marker_from_obj(obj, obj.version_enabled, triggers);
         const bulk = this._objects.initializeOrderedBulkOp();
         let num_updates = 0;
         if (latest_obj) {
@@ -941,15 +1119,85 @@ class MDStore {
         return return_results ? result.rows : [];
     }
 
-    async find_unreclaimed_objects(limit) {
+    /**
+     * Step 1 of the batch reclaim flow (see OBJECT RECLAIMER - BATCH below):
+     * deleted objects the reclaimer has not finished with yet.
+     *
+     * Only objects deleted longer than config.RECLAIM_GRACE ago are returned.
+     * That delay is what makes find_objects_not_writable safe without a row
+     * lock: an upload that reads its object as live knows the reclaimer will not
+     * come for it until the grace has passed, which is far longer than the
+     * upload needs to commit its parts. Without the delay the two would have to
+     * be serialized by the database instead.
+     *
+     * @param {number} limit
+     * @param {Date} [now]
+     * @returns {Promise<nb.ObjectMD[]>}
+     */
+    async find_unreclaimed_objects(limit, now = new Date()) {
         const results = await this._objects.find({
-            deleted: { $exists: true },
+            // Two details here are about hitting deleted_unreclaimed_index
+            // rather than scanning:
+            //
+            // 1. $exists and $lt are separate terms rather than two keys of one
+            //    object. The combined form makes the translator compare against
+            //    the whole row instead of the field, and $exists is also what
+            //    lets postgres match the index's partial predicate.
+            // 2. the bound is an ISO string, not a Date. A Date is translated
+            //    into a jsonb comparison, which the index - built over
+            //    data->>'deleted' - cannot answer. ISO-8601 text sorts
+            //    chronologically, so the text comparison means the same thing.
+            $and: [
+                { deleted: { $exists: true } },
+                { deleted: { $lt: new Date(now.getTime() - config.RECLAIM_GRACE).toISOString() } },
+            ],
             reclaimed: null
         }, {
             limit: Math.min(limit, 1000),
             preferred_pool: 'read_only',
         });
         return results;
+    }
+
+    /**
+     * Which of these objects may no longer be given new parts or multiparts -
+     * the ones that are deleted, or gone from the table entirely.
+     *
+     * Deliberately stricter than the negation of what find_unreclaimed_objects
+     * picks up: that one waits out config.RECLAIM_GRACE and skips objects
+     * already reclaimed, while this one refuses every deleted row whatever its
+     * age or state - the extra rows are objects the reclaimer has not reached
+     * yet, and no upload has business mapping onto one of those either.
+     *
+     * It is the only thing standing between an in-flight upload and a permanent
+     * leak: once the reclaimer has marked an object reclaimed it never looks at
+     * it again, so a mapping that lands afterwards is unreachable - the chunk
+     * sweep sees a live part and keeps the chunk, the scrubber only stamps
+     * chunks with no parts at all, and db_cleaner only removes mappings that are
+     * already deleted. Finding such a mapping after the fact would mean scanning
+     * every part row in the system; refusing to write it costs one index lookup.
+     *
+     * Reads the primary on purpose. The grace argument is about how long ago
+     * something happened, so it only holds on a snapshot that is current: a
+     * read-only replica may lag by more than config.RECLAIM_GRACE, and would
+     * then report an object live that the primary has already reclaimed. This
+     * and find_chunks_not_referenceable are the only reads in the reclaim flow
+     * that depend on freshness - the reclaimer's own queries are all safe
+     * against lag, because a replica can only be behind.
+     *
+     * @param {nb.ID[]} obj_ids
+     * @returns {Promise<nb.ID[]>} the subset that must not be written to
+     */
+    async find_objects_not_writable(obj_ids) {
+        if (!obj_ids || !obj_ids.length) return [];
+        const live = await this._objects.find({
+            _id: { $in: obj_ids },
+            deleted: null,
+        }, {
+            projection: { _id: 1 },
+        });
+        const live_ids = new Set(live.map(obj => String(obj._id)));
+        return obj_ids.filter(obj_id => !live_ids.has(String(obj_id)));
     }
 
     /**
@@ -1421,13 +1669,6 @@ class MDStore {
             .then(res => db_client.instance().check_update_one(res, 'multipart'));
     }
 
-    update_multiparts_by_ids(multipart_ids, set_updates, unset_updates) {
-        if (!multipart_ids || !multipart_ids.length) return;
-        return this._multiparts.updateMany({
-            _id: { $in: multipart_ids }
-        }, compact_updates(set_updates, unset_updates));
-    }
-
     /**
      * @param {nb.ID} multipart_id
      * @returns {Promise<nb.ObjectMultipart>}
@@ -1666,6 +1907,29 @@ class MDStore {
     }
 
     /**
+     * Chunk ids on parts already soft-deleted for this object.
+     * Callers soft-delete parts first, then read this, so a retry still
+     * sees the chunks after no live parts remain.
+     * Served by the partial obj index WHERE deleted exists.
+     * @param {nb.ObjectMD} obj
+     * @returns {Promise<nb.ID[]>}
+     */
+    async find_deleted_parts_chunk_ids(obj) {
+        const find = {
+            obj: { $eq: obj._id, $exists: true },
+            deleted: { $exists: true },
+        };
+        return this._parts.find(find, {
+                projection: {
+                    _id: 0,
+                    chunk: 1,
+                },
+            })
+
+            .then(parts => db_client.instance().uniq_ids(parts, 'chunk'));
+    }
+
+    /**
      * @param {nb.ID[]} chunk_ids
      * @returns {Promise<nb.PartSchemaDB[]>}
      */
@@ -1718,25 +1982,33 @@ class MDStore {
      * @returns {Promise<nb.ID[]>}
      */
     async find_parts_unreferenced_chunk_ids(chunk_ids) {
-        return this._parts.find({
-                chunk: { $in: chunk_ids, $exists: true },
-                deleted: null,
-            }, {
-                projection: {
-                    _id: 0,
-                    chunk: 1
-                }
-            })
+        if (!chunk_ids || !chunk_ids.length) return [];
+        const referenced_chunks_ids = await this.find_parts_referenced_chunk_ids(chunk_ids);
+        const unreferenced_chunks_ids = db_client.instance().obj_ids_difference(chunk_ids, referenced_chunks_ids);
+        dbg.log0('find_parts_unreferenced_chunk_ids:',
+            'chunk_ids', chunk_ids.length,
+            'referenced_chunks_ids', referenced_chunks_ids.length,
+            'unreferenced_chunks_ids', unreferenced_chunks_ids.length);
+        return unreferenced_chunks_ids;
+    }
 
-            .then(parts => {
-                const referenced_chunks_ids = db_client.instance().uniq_ids(parts, 'chunk');
-                const unreferenced_chunks_ids = db_client.instance().obj_ids_difference(chunk_ids, referenced_chunks_ids);
-                dbg.log0('find_object_parts_unreferenced_chunk_ids:',
-                    'chunk_ids', chunk_ids.length,
-                    'referenced_chunks_ids', referenced_chunks_ids.length,
-                    'unreferenced_chunks_ids', unreferenced_chunks_ids.length);
-                return unreferenced_chunks_ids;
-            });
+    /**
+     * Which of these chunks still have at least one live part pointing at them.
+     * The other half of find_parts_unreferenced_chunk_ids - the chunk sweep
+     * wants the referenced set, the delete paths want its complement.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @returns {Promise<nb.ID[]>}
+     */
+    async find_parts_referenced_chunk_ids(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return [];
+        const parts = await this._parts.find({
+            chunk: { $in: chunk_ids, $exists: true },
+            deleted: null,
+        }, {
+            projection: { _id: 0, chunk: 1 },
+        });
+        return db_client.instance().uniq_ids(parts, 'chunk');
     }
 
     find_parts_chunks_references(chunk_ids) {
@@ -1779,37 +2051,11 @@ class MDStore {
         return this._parts.find({ obj: { $eq: obj._id, $exists: true }, deleted: null });
     }
 
-    async update_parts_in_bulk(parts_updates) {
-        const bulk = this._parts.initializeUnorderedBulkOp();
-        for (const update of parts_updates) {
-            bulk.find({ _id: update._id })
-                .updateOne(compact_updates(update.set_updates, update.unset_updates));
-        }
-        const res = await bulk.execute();
-        if (res.err) {
-            dbg.error('update_parts_in_bulk: error',
-                _.clone(res), parts_updates);
-            throw res.err;
-        }
-        return res;
-    }
-
     delete_parts_of_object(obj) {
         const delete_date = new Date();
         return this._parts.updateMany({
             obj: { $eq: obj._id, $exists: true },
             deleted: null
-        }, {
-            $set: {
-                deleted: delete_date
-            },
-        });
-    }
-
-    delete_parts(parts) {
-        const delete_date = new Date();
-        return this._parts.updateMany({
-            _id: { $in: db_client.instance().uniq_ids(parts, '_id') },
         }, {
             $set: {
                 deleted: delete_date
@@ -1823,6 +2069,166 @@ class MDStore {
             deleted: { $exists: true }
         });
         dbg.warn(`Removed ${res.result.n} parts of object ${id} from DB`);
+    }
+
+    ///////////////////////////////
+    // OBJECT RECLAIMER - BATCH  //
+    ///////////////////////////////
+    //
+    // The reclaimer releases a whole batch of objects per statement rather than
+    // one object at a time. Only the objects that own local mappings take this
+    // path - see ObjectsReclaimer#reclaim_deleted_objects for the split. The
+    // flow is:
+    //
+    //   1. find_unreclaimed_objects      objects deleted longer than the grace
+    //   2. release_mappings_of_objects   queue the chunks that are losing
+    //                                    their last part, and hard-delete the
+    //                                    parts and multiparts - one
+    //                                    transaction, so it commits or fails whole
+    //   3. update_objects_by_ids         mark the objects reclaimed. The one
+    //                                    step with no method of its own - it is
+    //                                    a plain field update, shared with
+    //                                    every other caller that sets a field
+    //                                    on a list of objects
+    //
+    // and then, independently of any batch, the chunk sweep:
+    //
+    //   4. find_chunks_pending_delete    a page of queued chunks, oldest first
+    //   5. unstamp_chunks                any of them that has a part again
+    //   6. delete_stamped_chunks_and_blocks  the rest, once past the grace
+    //
+    // Step 2 is a single transaction on purpose. The part rows are the only
+    // record of which chunks an object used, so deleting them and queuing their
+    // chunks separately loses that link whenever anything fails in between, and
+    // only the scrubber's full pass would find those chunks again.
+
+    /**
+     * Step 2: release the mappings of a batch of objects - queue the chunks they
+     * are the last users of, and hard-delete their parts and multiparts.
+     *
+     * Everything runs in one transaction, so the stamp and the deletes commit
+     * together. The part rows are the only record of which chunks an object
+     * used; if the delete could commit without the stamp, a failure in between
+     * would lose that link and leave the chunks to the scrubber.
+     *
+     * The stamp goes first, while the parts still name their chunks - the batch
+     * transaction cannot carry a result from one statement to the next, so the
+     * chunk ids are read inside the stamp statement itself. For the same reason
+     * the reference check has to leave out the batch's own parts explicitly:
+     * they are still there when it runs, and would make every chunk look used.
+     *
+     * The chunk ids come from live and soft-deleted parts alike. An object that
+     * an earlier path (or an older version) tombstoned but never finished
+     * reclaiming has only its tombstones left to name its chunks.
+     *
+     * Rows are then hard-deleted, both states. Their object is gone, so nothing
+     * can read them, and tombstones would only leave db_cleaner to come back
+     * for them. Every part read and delete is split by state so it matches one
+     * of the two partial indexes on obj; a predicate spanning both states
+     * implies neither and would scan the table.
+     *
+     * The exception is a multipart still holding strict-quota bytes, which is
+     * tombstoned first so the quota trigger fires - see the comment on that
+     * statement for why it is scoped as narrowly as it is.
+     *
+     * Same guards as stamp_chunks_pending_delete: a chunk already queued keeps
+     * its stamp, so a re-run batch cannot push the clock forward, and dedup_key
+     * is dropped so no new upload can pick the chunk as a dedup target.
+     *
+     * @param {nb.ID[]} obj_ids
+     * @param {Date} [now]
+     * @returns {Promise<number>} rows updated - the chunks this call queued,
+     *      plus any multipart it tombstoned for quota (strict-quota buckets
+     *      only). For logging; no caller branches on it.
+     */
+    async release_mappings_of_objects(obj_ids, now = new Date()) {
+        if (!obj_ids || !obj_ids.length) return 0;
+        const ids_sql = obj_ids.map(obj_id => escapeLiteral(String(obj_id))).join(', ');
+        const stamp_json = escapeLiteral(JSON.stringify({ pending_delete: now.toISOString() }));
+        const parts = this._parts.name;
+        const live = `(data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)`;
+        const of_batch = `data ? 'obj' AND data->>'obj' IN (${ids_sql})`;
+
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+
+        // Hand-written: the selector language cannot express "the chunks of
+        // these parts that no part outside them still uses".
+        //
+        // `= ANY(ARRAY(...))`, not `IN (...)`: postgres ignores the expression
+        // stats of partial indexes, so `data->>'obj' IN` is estimated ~500x too
+        // high and IN gets a hash join over every live chunk (9s on 3.3M).
+        // ARRAY() runs the subquery first as an InitPlan, then the chunks are
+        // fetched by _id (60ms).
+        bulk.add_query(
+            `UPDATE ${this._chunks.name} c` +
+            ` SET data = (c.data - 'dedup_key') || ${stamp_json}::jsonb` +
+            ` WHERE c.data->>'_id' = ANY(ARRAY(` +
+            `SELECT data->>'chunk' FROM ${parts} WHERE ${of_batch} AND ${live}` +
+            ` UNION SELECT data->>'chunk' FROM ${parts} WHERE ${of_batch} AND data ? 'deleted'))` +
+            ` AND (c.data->'deleted' IS NULL OR c.data->'deleted' = 'null'::jsonb)` +
+            ` AND (c.data->'pending_delete' IS NULL OR c.data->'pending_delete' = 'null'::jsonb)` +
+            ` AND NOT EXISTS (SELECT 1 FROM ${parts} p` +
+            ` WHERE p.data ? 'chunk' AND p.data->>'chunk' = c.data->>'_id'` +
+            ` AND (p.data->'deleted' IS NULL OR p.data->'deleted' = 'null'::jsonb)` +
+            ` AND p.data->>'obj' NOT IN (${ids_sql}))`
+        );
+
+        // Tombstone the multiparts that are still holding strict-quota bytes,
+        // before the hard delete below takes them away.
+        //
+        // objectmultiparts has INSERT and UPDATE quota triggers but no DELETE
+        // one (see objectmultiparts_quota_usage.sql), so a part's reserved
+        // bytes come back on the update that sets `deleted` and on nothing
+        // else. Dropping the row outright strands them in quotausages for good,
+        // and the bucket eventually refuses uploads it has the room for.
+        //
+        // Both halves of the predicate are there to keep this off the rows that
+        // would gain nothing, because the write is not cheap - it is a second
+        // version of every row this transaction is about to delete, plus a
+        // trigger firing on each:
+        //
+        //  - `triggers ? 'quota'` - only strict-quota buckets stamp that, and
+        //    without it every other deployment pays for accounting it does not
+        //    do (~3x the statement cost of this whole method at 10 multiparts
+        //    per object, for nothing).
+        //  - the parent is still an upload - which is the only state in which
+        //    the bytes are still held. A completed multipart object released
+        //    them when its own row was soft-deleted, and the trigger's parent
+        //    lookup declines to release them twice, so tombstoning those rows
+        //    is a write whose trigger is guaranteed to post zero. This mirrors
+        //    the first branch of that lookup; the second (a live
+        //    multipart_upload parent) cannot apply here, since every object in
+        //    this batch is already deleted.
+        //
+        // None of it applies to objectparts, which has no quota trigger at all,
+        // nor to rows already tombstoned - those were released when they were.
+        const multiparts = this._multiparts.name;
+        bulk.add_query(
+            `UPDATE ${multiparts} SET data = data || ` +
+            `${escapeLiteral(JSON.stringify({ deleted: now.toISOString() }))}::jsonb` +
+            ` WHERE ${of_batch} AND ${live}` +
+            ` AND data->'triggers' ? 'quota'` +
+            // left(...)::char(24) keeps the _id index - text against char(24)
+            // gives a sequential scan. Same cast as the trigger body.
+            ` AND EXISTS (SELECT 1 FROM ${this._objects.name} o` +
+            ` WHERE o._id = left(${multiparts}.data->>'obj', 24)::char(24)` +
+            ` AND o.data->'upload_started' IS NOT NULL` +
+            ` AND o.data->'upload_started' <> 'null'::jsonb)`
+        );
+
+        for (const table of [this._parts, this._multiparts]) {
+            bulk.delete_many(table, { obj: { $in: obj_ids, $exists: true }, deleted: null });
+            bulk.delete_many(table, { obj: { $in: obj_ids, $exists: true }, deleted: { $exists: true } });
+        }
+
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('release_mappings_of_objects: bulk operation failed');
+        // nModified is the two UPDATEs above - the deletes are counted apart,
+        // in nRemoved. So it is the chunks queued, plus any multipart this
+        // batch had to tombstone for quota, which only strict-quota buckets
+        // ever produce. Nothing acts on it; it is a progress number.
+        dbg.log1('release_mappings_of_objects: objects', obj_ids.length, 'rows modified', res.nModified);
+        return res.nModified;
     }
 
 
@@ -2093,9 +2499,222 @@ class MDStore {
                 deleted: delete_date
             },
             $unset: {
-                dedup_key: true
+                dedup_key: true,
+                // a chunk deleted through this path must not keep a stale stamp,
+                // or the sweep will keep finding it in the pending index
+                pending_delete: true
             }
         });
+    }
+
+    /////////////////////////////////
+    // CHUNK RECLAIM - STAMP/SWEEP //
+    /////////////////////////////////
+
+    /**
+     * Which of these chunks may no longer be given new parts - the ones that are
+     * deleted, gone, or already queued for deletion.
+     *
+     * Asked by every path that points a new part at a chunk it does not write,
+     * of which there are two: server-side copy, which reads a source object's
+     * parts and reuses their chunks, and dedup.
+     *
+     * Dedup looks like it should not need this - stamping unsets dedup_key, and
+     * find_chunks_by_dedup_key requires that field, so a queued chunk stops
+     * being offered. But the offer is made in GetMapping and taken up in
+     * PutMapping, and the chunk can be stamped, go ripe and be swept in
+     * between. Unsetting dedup_key only closes the window for lookups that have
+     * not happened yet; this check closes it for the one already in flight.
+     *
+     * Like find_objects_not_writable this is a plain read, made safe by the grace
+     * period rather than by a lock: the sweep only deletes a chunk that has been
+     * stamped for longer than config.RECLAIM_GRACE, so a chunk that reads
+     * unstamped here cannot be deleted for at least that long. And for the same
+     * reason as there, it reads the primary - a lagging replica would make the
+     * grace argument meaningless.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @returns {Promise<nb.ID[]>} the subset that must not be referenced
+     */
+    async find_chunks_not_referenceable(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return [];
+        const usable = await this._chunks.find({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: null,
+        }, {
+            projection: { _id: 1 },
+        });
+        const usable_ids = new Set(usable.map(chunk => String(chunk._id)));
+        return chunk_ids.filter(chunk_id => !usable_ids.has(String(chunk_id)));
+    }
+
+    /**
+     * Queue chunks that lost their last part - the per-object delete paths
+     * (map_deleter, map_builder). The batch flow does the same inside step 2.
+     *
+     * The chunk is not deleted here and its blocks stay readable - only
+     * dedup_key is unset, which takes it out of find_chunks_by_dedup_key so no
+     * new upload can pick it as a dedup target. The delete happens in the sweep,
+     * config.RECLAIM_GRACE later.
+     *
+     * pending_delete is only set when it is not already set, so re-running a
+     * batch cannot push the stamp forward and starve the chunk out of the sweep.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @param {Date} [now]
+     */
+    async stamp_chunks_pending_delete(chunk_ids, now = new Date()) {
+        if (!chunk_ids || !chunk_ids.length) return;
+        dbg.log2('stamp_chunks_pending_delete: chunk_ids', chunk_ids.length);
+        return this._chunks.updateMany({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: null,
+        }, {
+            $set: { pending_delete: now },
+            $unset: { dedup_key: true },
+        });
+    }
+
+    /**
+     * Step 4: a page of queued chunks, oldest stamp first.
+     *
+     * Reads the partial pending_delete index, which holds only the queued chunks,
+     * so the sweep never looks at the live ones however big the table grows.
+     *
+     * Reads the primary. A lagging replica would hand the sweep stamps the
+     * primary has already cleared or replaced; the delete statement re-decides
+     * ripeness per row so that only costs a no-op, but it would cost one every
+     * cycle.
+     *
+     * @param {number} limit
+     * @returns {Promise<{_id: nb.ID, pending_delete: Date}[]>}
+     */
+    async find_chunks_pending_delete(/** @type {number} */ limit) {
+        const chunks = await this._chunks.find({
+            pending_delete: { $exists: true },
+            deleted: null,
+        }, {
+            projection: { _id: 1, pending_delete: 1 },
+            sort: { pending_delete: 1 },
+            limit,
+            preferred_pool: this._postgres_pool,
+        });
+        return chunks.map(chunk => ({ _id: chunk._id, pending_delete: chunk.pending_delete }));
+    }
+
+    /**
+     * Step 5: a chunk that has a part again leaves the queue, or every later
+     * sweep would keep rescanning it. dedup_key is restored from digest, which
+     * is what set it in the first place (see map_api_types), so the chunk can be
+     * deduped against again.
+     *
+     * This should be a rare path. A chunk is only stamped once it has no parts,
+     * and the upload paths refuse to reference a stamped chunk, so the queue is
+     * not supposed to gain references at all. It exists as the self-healing half
+     * of the design: whatever stamped a chunk that turns out to be in use - a
+     * racing writer, a scrubber pass that read a stale view - is corrected here
+     * before the sweep can act on it.
+     *
+     * Each chunk needs its own dedup_key, so this is one statement per chunk,
+     * batched into a single round trip.
+     *
+     * @param {nb.ID[]} chunk_ids
+     */
+    async unstamp_chunks(chunk_ids) {
+        if (!chunk_ids || !chunk_ids.length) return;
+        // no projection: a projection makes an absent binary field come back as
+        // SQL NULL, and the driver's decoder cannot turn that into a Buffer.
+        // This path is rare (see above), so reading the full rows is fine.
+        const chunks = await this._chunks.find({
+            _id: { $in: chunk_ids },
+            deleted: null,
+            pending_delete: { $exists: true },
+        });
+        if (!chunks.length) return;
+        dbg.log0('unstamp_chunks: chunks that gained a part again', chunks.length);
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        for (const chunk of chunks) {
+            bulk.update_many(this._chunks, { _id: { $in: [chunk._id] } }, {
+                ...(chunk.digest ? { $set: { dedup_key: chunk.digest } } : undefined),
+                $unset: { pending_delete: true },
+            });
+        }
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('unstamp_chunks: bulk operation failed');
+    }
+
+    /**
+     * Step 6: delete the chunks whose grace has passed, and their blocks.
+     *
+     * Both statements go in one transaction so a crash can never leave live
+     * blocks hanging under a deleted chunk. The blocks are only marked here -
+     * agent_blocks_reclaimer removes them from storage later.
+     *
+     * Ripeness is decided here, in the statement, not by the caller. The page
+     * the caller works from was read before this write, so the stamp it saw is
+     * not necessarily the stamp on the row: the chunk could have been handed
+     * back and re-stamped in between, and would then still have "a" stamp while
+     * its own grace has barely started. Testing `pending_delete < cutoff` in the
+     * predicate makes ripeness a property of the row at the moment of the write,
+     * so a stale page can only cost a no-op.
+     *
+     * Same reason the blocks are not simply addressed by chunk_ids: any id the
+     * chunk statement skips must keep its blocks, or a live chunk is left with
+     * dead data under it - worse than a leak, because nothing goes looking for
+     * it. The subquery names exactly the rows the statement above just wrote,
+     * which inside this transaction are the chunks carrying this call's `now`.
+     *
+     * On deadlocks: nothing can be waiting on the rows this holds. The other
+     * transactions over both tables - insert_mappings_in_transaction and
+     * delete_and_insert_deferred - only INSERT, and a brand new row holds no
+     * lock anyone can wait on. release_mappings_of_objects does update chunks,
+     * concurrently with this (see run_batch), but its predicate
+     * (pending_delete IS NULL) is disjoint from this one's
+     * (pending_delete < cutoff). Every other chunk write is a lone
+     * auto-committing statement, which cannot be a link in a wait cycle.
+     *
+     * @param {nb.ID[]} chunk_ids
+     * @param {Date} [now]
+     * @returns {Promise<number>} rows marked deleted, chunks and blocks together
+     */
+    async delete_stamped_chunks_and_blocks(chunk_ids, now = new Date()) {
+        if (!chunk_ids || !chunk_ids.length) return 0;
+        const deleted_iso = now.toISOString();
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        bulk.update_many(this._chunks, {
+            _id: { $in: chunk_ids },
+            deleted: null,
+            // $exists and $lt have to be separate terms, and the bound an ISO
+            // string rather than a Date - same translator quirk as
+            // find_unreclaimed_objects, see the comment there.
+            $and: [
+                { pending_delete: { $exists: true } },
+                { pending_delete: { $lt: new Date(now.getTime() - config.RECLAIM_GRACE).toISOString() } },
+            ],
+        }, {
+            $set: { deleted: now },
+            $unset: { dedup_key: true, pending_delete: true },
+        });
+
+        // Hand-written because the selector language has no way to say "whose
+        // chunk this statement just deleted". `data ? 'chunk'` is spelled out so
+        // the predicate still matches the partial index on datablocks.chunk.
+        const ids_sql = chunk_ids.map(chunk_id => escapeLiteral(String(chunk_id))).join(', ');
+        bulk.add_query(
+            `UPDATE ${this._blocks.name}` +
+            ` SET data = data || ${escapeLiteral(JSON.stringify({ deleted: deleted_iso }))}::jsonb` +
+            ` WHERE data ? 'chunk' AND data->>'chunk' IN (${ids_sql})` +
+            ` AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)` +
+            ` AND data->>'chunk' IN (` +
+            `SELECT _id FROM ${this._chunks.name}` +
+            ` WHERE _id IN (${ids_sql}) AND data->>'deleted' = ${escapeLiteral(deleted_iso)})`
+        );
+
+        const res = await bulk.execute();
+        if (!res.ok) throw res.err || new Error('delete_stamped_chunks_and_blocks: bulk operation failed');
+        return res.nModified;
     }
 
     // Only for clean up in testing - Don't use unless you are sure!!!!
@@ -2119,6 +2738,34 @@ class MDStore {
                 deleted: new Date(),
             },
         });
+    }
+
+    /**
+     * Soft-delete an upload and its live multipart rows in one transaction.
+     * Abort uses this when the upload is tagged for strict quota, so part bytes
+     * are released before the reclaimer runs.
+     * @param {nb.ID} object_id
+     * @returns {Promise<void>}
+     */
+    async delete_object_and_multiparts_by_id(object_id) {
+        if (!object_id) return;
+        const bulk = db_client.instance().initializeMultiTableBulkOp({ pool_name: this._postgres_pool });
+        bulk.findAndUpdateOne(this._objects, {_id: object_id, deleted: null}, { $set: { deleted: new Date()}});
+        const obj_lit = escapeLiteral(String(object_id));
+        const deleted_lit = escapeLiteral(JSON.stringify({ deleted: new Date().toISOString() }));
+        // Soft-delete every live multipart of this upload. The quota trigger runs per row.
+        bulk.add_query(
+            `UPDATE ${this._multiparts.name} SET data = data || ${deleted_lit}::jsonb` +
+            ` WHERE data->>'obj' = ${obj_lit}` +
+            ` AND data ? 'obj'` +
+            ` AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)`
+        );
+        const res = await bulk.execute();
+        if (!res.ok) {
+            dbg.error('delete_object_and_multiparts_by_id: partial bulk update',
+                _.clone(res), object_id);
+            throw res.err || new Error('delete_object_and_multiparts_by_id: partial bulk update');
+        }
     }
 
     get_dedup_index_size() {

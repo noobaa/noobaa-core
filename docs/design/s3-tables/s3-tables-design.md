@@ -277,7 +277,7 @@ preview status. Those decisions stand at full strength; the internal ones relax.
 
 ## 3. Design decisions
 
-Seven decisions are hard to reverse once clients depend on them. Each is stated with
+Eight decisions are hard to reverse once clients depend on them. Each is stated with
 its rationale and what extending to NSFS would take.
 
 ### 3.1 Layering: one logic layer, two protocol facades, `BucketSpace` for persistence
@@ -543,10 +543,19 @@ s3://<table-bucket>--table-s3-nb/            # one ordinary NooBaa bucket per ta
 ```
 
 - The catalog owns `*.metadata.json` names only: a five-digit zero-padded version
-  (the length of the metadata log) plus a random UUID.
+  (the previous file's version plus one, parsed from its name as Iceberg's
+  `BaseMetastoreTableOperations` does - not the metadata-log length, which stops
+  growing once the log is trimmed) plus a random UUID.
 - The version number is cosmetic. **The UUID is what makes two concurrent writers
   produce different filenames**, which is what makes the write-then-swap protocol in
   §7 safe.
+- **The assigned location string carries no trailing slash** -
+  `s3://<table-bucket>--table-s3-nb/<table-id>`, not `.../<table-id>/`. The diagram above
+  is a directory listing, not the string. [Spike B](spike-b-aws-catalog-findings.md)
+  measured this: Iceberg strips a trailing slash, so AWS's catalog client library writes
+  back `location` without one whatever the server assigned. Since §6.1.4 compares the two
+  literally, assigning the stripped form is what makes that comparison hold - and it keeps
+  one spelling across both protocols (§6.2).
 - **The location contains no namespace or table name**, so renaming a table is a
   pure pointer update that never moves a byte. AWS makes the same choice - its
   generated location is an opaque id. The cost is that a human browsing the bucket
@@ -777,15 +786,28 @@ AWS's documented client configurations put the full ARN in the `warehouse` prope
 so accepting it verbatim means a user changes only the endpoint URL. Permissiveness
 costs one regular expression and guarantees we never have to break a client.
 
-**Permissive on input does not mean we should publish the loose form.** AWS's
-documented ARN pattern requires a non-empty region and a **12-digit account id** -
-`arn:aws[-a-z0-9]*:[a-z0-9]+:[-a-z0-9]*:[0-9]{12}:bucket/[a-z0-9_-]{3,63}`. If an AWS
-SDK validates that pattern client-side, a flat `arn:aws:s3tables:::bucket/<name>`
-never leaves the client, and our willingness to accept it is irrelevant. So the
-documentation and every example should use a well-formed placeholder such as
-`arn:aws:s3tables:us-east-1:000000000000:bucket/<name>`, and responses should echo
-that shape back. Accepting the loose form stays as tolerance, not as the advertised
-contract.
+**Permissive on input does not mean we should publish the loose form.** AWS's service
+model carries an ARN pattern -
+`arn:aws[-a-z0-9]*:[a-z0-9]+:[-a-z0-9]*:[0-9]{12}:bucket/[a-z0-9_-]{3,63}`, which allows
+an empty region but requires a **12-digit account id** - but
+[Spike B](spike-b-aws-catalog-findings.md) measured that **nothing enforces it
+client-side**: botocore validates type, length and required-ness only, the Java SDK
+generates no pattern check, and the `s3tables` endpoint rule set never parses the ARN at
+all. A well-formed ARN, one with an empty region and account, and a **bare table bucket
+name** were all sent unchanged by AWS's catalog client library and by the `aws s3tables`
+CLI. So the permissive parser is genuinely reachable and worth having.
+
+What the loose form costs is not compatibility but clarity. The documentation and every
+example should still use a well-formed placeholder such as
+`arn:aws:s3tables:us-east-1:000000000000:bucket/<name>`, and responses should echo that
+shape back: it is what AWS documents, so it is what a user arrives with. Accepting the
+loose form stays as tolerance, not as the advertised contract.
+
+Region and account being ignored is also true of the *client*: Spike B confirmed the
+signing region comes from the client's own configuration, never from the ARN - a warehouse
+naming `us-east-1` signed under `eu-west-1` when the client was configured that way. The
+endpoint must therefore accept whatever region the credential scope carries, exactly as it
+accepts the service name from the scope (§3.6).
 
 Two ARN shapes stay distinct, because different code consumes them:
 
@@ -833,7 +855,11 @@ out of the credential scope and passed through to the signer, never asserted aga
 a fixed value (`src/util/signature_utils.js:39-59, 99-101`), so `s3tables`-signed
 requests need no change there.
 
-**One real problem, and it applies to both facades.** `_aws_request` unconditionally
+**Three real problems, and they apply to both facades.** All three were measured against
+real clients by [Spike A](spike-a-sigv4-findings.md); the encoding below is pinned, not
+assumed.
+
+**Problem 1: the canonical path.** `_aws_request` unconditionally
 rewrites `%2F` to `/` before parsing the URL, then for any non-`s3` service
 normalizes the path with `path.normalize(decodeURI(...))`
 (`src/util/signature_utils.js:205-213`). Both protocols put percent-encoded ARNs in
@@ -854,9 +880,47 @@ because its URLs are single flat segments
 (`src/endpoint/vector/vector_rest.js:183-188`).
 
 The fix is a service-specific canonical-path branch that does not collapse `%2F` and
-applies the non-S3 SigV4 rule - URI-encode each real path segment, twice. Which
-encoding real clients emit must be pinned empirically before the branch is written
-(§15). Budget roughly two days plus a client round trip, not zero.
+applies the non-S3 SigV4 rule. Spike A measured it against the `aws s3tables` CLI,
+PyIceberg 0.12.0, Iceberg Java 1.11.0 and the AWS SDK JS v3: **every client signs the same
+canonical URI - remove dot and empty path segments, then URI-encode the already-encoded wire
+path a second time**, so encoded slashes survive as `%252F`. In NooBaa terms, for
+`service === 's3tables'`, `pathname()` returns
+`path.posix.normalize(<raw undecoded wire path>)` and the SDK signer's single
+`uriEscapePath()` produces the rest. No client disagreed, so no tolerance mechanism is
+needed. Budget roughly two days plus a client round trip, not zero.
+
+**The defect is not ARN-specific.** Spike A also ran the catalog with a *raw* prefix, a bare
+name and no prefix at all: today's rule still fails on `…/namespaces/ns%20with%20space` and
+on `…/namespaces/ns1%1Fsub`, PyIceberg's own separator for a multi-level namespace. Any
+percent-escape in any path segment breaks it, so changing what `getConfig` returns as
+`overrides.prefix` is not a workaround - keep AWS's percent-encoded ARN (§3.5).
+
+**Problem 2: the canonical query string.** `_aws_request` decodes the query with
+`url.parse(..., true)` and re-serializes it with `AWS.util.queryParamsToString`; clients sign
+the wire bytes. The two agree only when the client already percent-encoded every value and
+used no repeated or valueless keys - true of all three clients today, so it does not bite
+them, but `?warehouse=arn:aws:…:bucket/x` with the ARN unencoded, `?pageToken=&pageToken=x`
+and `?force` each fail. For `s3tables`, sort the wire pairs and emit them verbatim.
+
+**Problem 3: `x-amz-content-sha256` cannot be trusted as the payload hash.** Iceberg Java
+1.11.0 sends a **base64** digest in that header while signing the **hex** one - both SHA-256
+of the same body. So on the TABLES listener a header that is the base64 form of a SHA-256
+digest - 44 characters decoding to 32 bytes - is accepted and re-encoded as hex, and that
+hex value is the payload hash in the string-to-sign. Without this, every body-bearing
+Iceberg Java request fails - `createNamespace`, `createTable`, and every `updateTable`,
+i.e. every commit from Spark.
+
+**The payload hash comes from the header, never from the body.** The signature is verified
+before any body byte is read, which is what lets a commit be admitted before its body is
+buffered (§8.3). Each form the header may take is handled once, by the one body reader
+every body-bearing operation uses:
+
+| Header | Check |
+|---|---|
+| hex digest, or a base64 digest re-encoded as hex | the reader hashes the body and compares; a mismatch fails the request as a bad digest |
+| `UNSIGNED-PAYLOAD` | none - the signature does not cover the body, and there is nothing to compare |
+| a streaming form - `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` and the `-TRAILER` forms | rejected as `InvalidRequest` on the TABLES listener. The body would carry a signature per chunk, and NooBaa's chunked decoder does not verify them (`chunked_content_decoder.js`); no Iceberg client sends this form |
+| anything else | rejected as `InvalidDigest` |
 
 *NSFS later:* `signature_utils` is shared; the fix serves both deployments.
 
@@ -875,8 +939,12 @@ operator from an annotation on the NooBaa CR.
 | Certificate map entry | `certs.TABLES` | `src/util/ssl_utils.js:44-53` |
 | Feature flag | `config.S3_TABLES_ENABLED = false` - the listener starts only when set. Set to `true` by the operator through `CONFIG_JS_S3_TABLES_ENABLED` | required for Developer Preview (§2.1) |
 | Operator toggle | NooBaa CR annotation `noobaa.io/enable_s3_tables_dev_preview: "true"` | `noobaa.io/disable_db_default_monitoring`, `noobaa.io/pvc_access_mode_rwo` |
-| Format-version cap | `config.S3_TABLES_MAX_FORMAT_VERSION = 3` at release - an operator can dial back to 2; it ships at 2 until row lineage lands (§8.2) | §8.2 |
-| Commit memory budget | `config.S3_TABLES_MEM_FRACTION = 0.25` - share of each fork's memory for the worker heap and in-flight commit buffers; revisit against §12 test 19 | §8.3 |
+| Format-version cap | `config.S3_TABLES_MAX_FORMAT_VERSION = 3` - an operator can dial back to 2. This is what the engine accepts, not what it picks: tables are still created at v2 by default (§8.2) | §8.2 |
+| Commit memory budget | `config.S3_TABLES_MEM_FRACTION = 0.25` - share of each fork's memory for the worker heap, its index and in-flight commit buffers; revisit against §12 test 19 | §8.3 |
+| Commit admission wait | `config.S3_TABLES_ADMISSION_TIMEOUT_MS = 30 s` - how long a commit waits for room in the memory budget before `429`; a commit arriving while a whole budget already waits gets the `429` at once | §8.3 |
+| Transform deadline | `config.S3_TABLES_TRANSFORM_TIMEOUT_MS = 60 s` - how long one transform may run before its worker is terminated and the commit fails with `409` (`TransientFailure`) | §8.3 |
+| Metadata size limits | `config.S3_TABLES_MAX_METADATA_PARSE_BYTES = 50 MB` - the most the catalog reads or writes, and what the commit buffer budget is sized against; `config.S3_TABLES_MAX_METADATA_BYTES = 50 MB` - growth cap: a larger document is written only if it did not grow | §8.1, §8.3 |
+| Parse caps | `config.S3_TABLES_MAX_PARSED_BYTES = 1 MiB` - the most of a stored document one commit parses; `config.S3_TABLES_MAX_COMMIT_BYTES = 1 MiB` - the commit request body; `config.S3_TABLES_MAX_RAW_ELEMENTS = 1,000,000` - elements in a document's large arrays. The worker heap is sized from them | §8.1, §8.3 |
 | TLS-configurable list | add `'TABLES'` | `config.js:81-88` |
 | Operator Service / Route / cert secret | `tables` / `tables` / `noobaa-tables-serving-cert` | `deploy/internal/service-vectors.yaml` |
 
@@ -930,6 +998,104 @@ ordinary path segment for signing purposes.
 
 *NSFS later:* the listener is deployment-agnostic; NSFS needs only certificate
 directory handling.
+
+### 3.8 Request validation against the pinned Iceberg REST spec
+
+**Decision.** The IRC facade validates the **shape** of every request - its JSON body
+and its query parameters - against the Apache Iceberg REST OpenAPI spec, pinned to one
+Iceberg release, before the SDK acts on it. Query parameters are validated before the
+SDK is called. A body is validated when it is read, and `updateTable`'s body is read
+only once the commit is admitted (§8.3): the facade hands the SDK a reader for the body,
+and that reader verifies the digest and validates the shape. Semantic rules stay where they are: in the
+facade for AWS dialect refusals, and in the SDK and the metadata engine for everything
+that depends on table state.
+
+**What it covers.** Of the thirteen IRC operations (§6.1), four take a body, and the
+spec defines each one: `createNamespace` (`CreateNamespaceRequest`), `createTable`
+(`CreateTableRequest`), `renameTable` (`RenameTableRequest`) and `updateTable`
+(`CommitTableRequest`). The other nine carry only path and query parameters; the spec
+types the query parameters (`page-size` is an integer of at least 1, for example), and
+the path - the `{prefix}` ARN and the namespace separator - keeps its own parser
+(§3.5). One function, driven by the spec's own `paths` section, maps each operation to
+its body and parameter schemas, so a newer spec brings its rules without new code.
+
+**Why the spec, and why it works without porting.** The spec is OpenAPI 3.1, whose
+schemas *are* JSON Schema 2020-12, and the repository already validates with ajv. The
+two OpenAPI-specific constructs need handling, not translation: `updateTable`'s update
+list is an `anyOf` of 23 schemas, and its requirement list uses a `discriminator`
+mapping that plain JSON Schema does not enforce. The validator therefore picks the
+schema by `action` (or `type`) itself: one useful error instead of 23, and a
+requirement checked against its own schema rather than only for having a `type`.
+Errors keep the engine's split - an unknown action or requirement type is
+`UnsupportedOperation`, any other failure `InvalidRequest`, both `400` (§7.3). The
+validator reads a plain `JSON.parse` of the body: it checks shape only, so the rounding
+of out-of-range ids does not matter there, and the commit path still hands the original
+bytes to the worker (§8.3).
+
+**Three layers, each owning one kind of rule.**
+
+| Layer | Owns | Examples |
+|---|---|---|
+| Schema (IRC facade) | shape: required fields, types, enums | a `set-snapshot-ref` without `type`; a property value that is not a string |
+| IRC facade code | AWS's dialect of Iceberg | multi-level namespaces and `stage-create` are valid in the spec but refused, as AWS does (§9) |
+| SDK and engine | rules that need table state or cross fields | a ref to an unknown snapshot, location rules (§6.1.1), safe integers, id reuse, sequence numbers (§8.1) |
+
+The engine keeps its own checks even where the schema overlaps them: the worker does
+not trust its caller, and the S3Tables facade does not use the Iceberg spec at all.
+**Validation belongs in the facade, not in the SDK**, because it is protocol-specific:
+`CreateTable` without a schema is valid over S3Tables - it creates an uninitialized
+table (§6.1.3) - and invalid over IRC. The S3Tables facade could do the same with AWS's
+published API model; that is a separate decision.
+
+**One spec covers every format version.** Format version is a field of the document,
+not a property of the spec: v3 adds optional properties to the same schemas
+(`first-row-id` and `added-rows` on a snapshot, `next-row-id`, the variant type,
+field defaults, encryption keys), and the spec bounds `format-version` at 3. The schema
+therefore cannot express rules that depend on the version - "a v3 `add-snapshot`
+carries `first-row-id`" stays in the engine (§8.2) - and it is independent of the
+catalog's own cap, `S3_TABLES_MAX_FORMAT_VERSION`.
+
+**Pinning.** The spec's own `info.version` has read `0.0.1` for years and identifies
+nothing, and the file changes on Iceberg's `main` branch all the time - between 25 and
+38 commits a year since 2022, including v3 shapes that were added and removed again. So
+the pin is an **Iceberg release tag**. What is committed is generated, not the YAML:
+the schemas reachable from the operations the facade routes, as JSON with sorted keys,
+under a header recording the release tag, its commit, the source file's SHA-256 and
+the generator version. A version bump is then a reviewable diff, and nothing parses
+YAML at runtime.
+
+**One Iceberg release for everything that defines "the reference".** The pinned spec,
+the reference catalog image the differential conformance test runs against (§12
+test 1), and the `TableMetadata` and `MetadataUpdateParser` sources the engine's rules
+are checked against are the same release. The reference server does not validate
+against the YAML - its behaviour is its parsers - so each schema is checked against
+the parser of the same release, and where the spec is stricter than the parser, the
+parser wins: rejecting a request the reference accepts breaks a real client. The client
+matrix (§12 test 7) is the final check.
+
+**Updating the pin.** A new Iceberg minor release - two to three a year - or a client
+request the pinned spec rejects triggers it:
+
+1. Regenerate from the new tag and review the diff.
+2. Classify each change: mechanical, accepted as is; a new optional field, accepted -
+   the engine passes unknown fields through; a new action or requirement type, which
+   fails the test that keeps the spec's actions and the engine's dispatch tables equal,
+   so it is implemented or rejected by name (§8.2); a tighter constraint, checked
+   against the Java parser; a new format version, decided together with
+   `S3_TABLES_MAX_FORMAT_VERSION`.
+3. Re-check the changed schemas against the Java parser of the new release.
+4. Bump the differential test's reference image and the client matrix in the same
+   change, and the pinned release named here.
+
+Measured over the last four minor releases (1.9 to 1.12), the part of the spec this
+validator uses changed in every one, and three of them needed code: 1.9 added an
+action (`remove-schemas`), and 1.10 and 1.11 changed format v3 shapes. 1.12 was
+mechanical - it re-listed `action` and `type` as required in each update and
+requirement schema, which they already were through `allOf`. Falling behind is safe by default: the schemas do not set
+`additionalProperties: false`, so an older pin still accepts newer optional fields, and
+a newer action it does not know is refused with the same `400` the engine would give.
+
+*NSFS later:* nothing here depends on deployment.
 
 ## 4. Architecture
 
@@ -1180,10 +1346,13 @@ rather than because two implementations happen to agree.
 
 #### 6.1.1 Validating a client-supplied location
 
-Three request fields carry an `s3://` location the **client** chose: the
-`metadata_location` of an imperative commit (§6.1.4), and the `write.data.path` and
-`write.metadata.path` table properties (§6.4 rule 3). Each must name something inside
-that table's own area, `s3://<backing-bucket>/<table-id>/`.
+Several request fields carry an `s3://` location the **client** chose: the
+`metadata_location` of an imperative commit (§6.1.4), and the write-path table
+properties of §6.4 rule 3 - `write.data.path`, `write.metadata.path`, and the older
+`write.folder-storage.path` and `write.object-storage.path`. Each must name something inside
+that table's own area, `s3://<backing-bucket>/<table-id>/`. That is the area, not the
+assigned location string, which carries no trailing slash (§3.3); the rule below compares
+segments, so the distinction costs it nothing.
 
 **Why this needs a rule rather than a prefix check.** The catalog validates the string;
 the client's file I/O is what resolves it into an object. Those are two different
@@ -1420,9 +1589,12 @@ and none of which this path may skip:
   table in the same backing bucket;
 - `location` equals the table's server-assigned location (§6.4 rule 3) - IRC clients
   treat it as the storage root, so a changed `location` would move the table's writes
-  even with no write-path property set;
-- `write.data.path` and `write.metadata.path` stay inside the table's location
-  (§6.4 rule 3);
+  even with no write-path property set. The comparison is literal, and it holds because
+  the assigned location carries no trailing slash (§3.3): with one, every document AWS's
+  catalog client library produces would be rejected
+  ([Spike B](spike-b-aws-catalog-findings.md));
+- the write-path properties stay inside the table's location, and no
+  `write.location-provider.impl` is set (§6.4 rule 3);
 - `format-version` is either unchanged from the current metadata or raised no higher
   than the configured cap (§8.2) - the cap gates upgrades, so lowering it never blocks
   commits to tables already at a higher version;
@@ -1431,14 +1603,20 @@ and none of which this path may skip:
   holding the current token could point the table back at an older `metadata.json`
   already inside its prefix and silently discard history. Every commit after the first
   carries at least one `metadata-log` entry, and the IRC path satisfies this by
-  construction. A rollback remains possible the Iceberg way - a new metadata file that
-  moves `main` to an older snapshot;
+  construction. [Spike B](spike-b-aws-catalog-findings.md) confirmed the S3Tables path
+  too: the library's last `metadata-log` entry equalled the stored `metadata_location`
+  byte for byte, and its first commit carried an empty log, so both halves of this rule
+  stay literal comparisons. A rollback remains possible the Iceberg way - a new metadata
+  file that moves `main` to an older snapshot;
 - for v3, the new snapshot's `first-row-id` equals the table's `next-row-id`, and
   `next-row-id` advances rather than regressing (§8.2).
 
 Fetching the document costs no more than the uuid check already did, so running the
 rest is close to free. It takes the same size cap and worker discipline as the commit
-path (§8.3).
+path (§8.3), and the same parse caps (§8.1): the document is indexed, not parsed, and
+a check that reads inside a large array - every snapshot, every schema - parses one
+element at a time. A document over a cap is refused here, so the imperative path
+cannot install a table that no later commit could read.
 
 #### 6.1.5 Operation semantics
 
@@ -1603,6 +1781,12 @@ backing bucket and the table id (§3.3). If the two surfaces ever report differe
 values, the two protocols write the same table to different places. One source of
 truth, reported twice.
 
+**Reported without a trailing slash**, for the reason §3.3 gives: the client does not
+round-trip one. [Spike B](spike-b-aws-catalog-findings.md) ran the same scenario with the
+server assigning `.../<table-id>/` and `.../<table-id>`, and the `location` written into
+`metadata.json` was the stripped form both times. Assigning the slash would leave the
+S3Tables surface reporting one spelling and the document carrying another.
+
 Note that the *layout beneath* the location legitimately differs by client. AWS's
 catalog client library writes data files as
 `<location>/data/<24-bit hash>-00000-0-<uuid>.parquet` — entropy-prefixed for request
@@ -1751,14 +1935,18 @@ degradation here is table corruption.
    imperative commit whose document changes it are all rejected with `400`. Iceberg
    also lets a client
    redirect file writes with the `write.data.path` and `write.metadata.path` table
-   properties, and the location provider honours them ahead of the table location. Left
+   properties, and the location provider honours them ahead of the table location -
+   and, when `write.data.path` is unset, the older `write.folder-storage.path` and the
+   deprecated but still honoured `write.object-storage.path`. A client-named
+   `write.location-provider.impl` places files wherever its class decides. Left
    unchecked, a client could point its data files at a different bucket entirely; the
    catalog would commit it, because we validate the `metadata.json` location and never
    read manifests. The result is a table whose data sits outside the backing bucket —
    outside the encryption claim (§10), outside `delete_table` cleanup, and outside any
-   future per-table authorization. Validate both properties on `create_table` and on
-   any `set-properties` update, and reject values outside the table's own location,
-   using the rule of §6.1.1.
+   future per-table authorization. Validate all four path properties on
+   `create_table` and on any `set-properties` update, rejecting values outside the
+   table's own location by the rule of §6.1.1, and refuse
+   `write.location-provider.impl` outright.
    This is not a privilege escalation — the caller is using their own credentials on
    their own table — but it silently breaks properties this design asserts.
 4. **Throw semantic errors only** - the complete set is the §7.3 table, from
@@ -1780,14 +1968,16 @@ sequenceDiagram
 
     E->>S3: PUT parquet and avro - engine writes ALL data files
     E->>T: commit request
-    T->>T: SigV4 verify · action lookup · authorization
+    T->>T: SigV4 verify · action lookup · authorization - body not read
     T->>C: table_api get_table - read pointer
     Note over T,C: in-process fcall<br/>read fresh: never a cached or snapshot value
     C-->>T: metadata_location plus version_token
+    T->>T: admit document size plus body size
+    E->>T: request body - read now, digest and request schema checked
     T->>S3: GET metadata_location - bytes, not parsed
     S3-->>T: current metadata bytes
     T->>W: postMessage metadata bytes plus commit bytes
-    Note over W: parse · check requirements · apply updates<br/>· append metadata-log · serialize
+    Note over W: index · check requirements · apply updates<br/>· append metadata-log · write
     alt unknown update or requirement
         W-->>T: reject
         T-->>E: 400
@@ -1816,20 +2006,27 @@ sequenceDiagram
 
 ### 7.1 The steps
 
-1. **Route and authenticate.** Resolve the table bucket from the ARN or prefix
-   (§3.5), verify SigV4 (§3.6), map the operation to an `s3tables:` action, run the
-   authorization check (§9).
+1. **Route and authenticate - without reading the body.** Resolve the table bucket
+   from the ARN or prefix (§3.5), verify SigV4 from the headers (§3.6), map the
+   operation to an `s3tables:` action, run the authorization check (§9). A
+   `Content-Length` over the request body limit is refused here. Everything this step
+   needs is in the request line and the headers, so the body stays in the socket.
 2. **Read the pointer**, through `BucketSpace` to `table_server` in the same fork
    (§3.4). This read is explicitly uncached and never comes from the `system_store`
    snapshot - a value up to ten minutes stale would let a commit validate its
    preconditions against metadata that has already moved. Being in-process makes the
    uncached read cheap enough that rule 1 of §6.4 costs nothing to honour.
-3. **Fetch the current metadata bytes** from `metadata_location` through
+3. **Admit, then read both inputs.** Learn the document's size from `read_object_md`
+   and take admission for the document, the request body and the output (§8.3). Only then read
+   the request body - checking its digest against the signed payload hash (§3.6) and,
+   over IRC, its shape against the pinned Iceberg spec (§3.8) - and fetch the current
+   metadata bytes from `metadata_location` through
    `object_sdk.read_object_stream` (`src/sdk/object_sdk.js:747-762`), with the
-   pointer's `metadata_etag` as `If-Match` (§3.3). The main thread never parses them.
-4. **Transform, in the worker** (§8): validate the requirement allow-list, check each
-   requirement, validate the update allow-list, apply each update, append the previous
-   location to the metadata log, serialize.
+   pointer's `metadata_etag` as `If-Match` (§3.3). The main thread never parses the
+   document. Admission is held until the commit responds.
+4. **Transform, in the worker** (§8): index the document, validate the requirement
+   allow-list, check each requirement, validate the update allow-list, apply each
+   update, append the previous location to the metadata log, write the new document.
 5. **Write the new `metadata.json`** through `object_sdk.upload_object`
    (`src/sdk/object_sdk.js:881-900`). The UUID in the filename guarantees racing
    committers write different keys, so this step needs no condition and destroys
@@ -1886,14 +2083,16 @@ likely way to corrupt a user's table.
 
 | Stage | Failure | Status | Commit happened? |
 |---|---|---|---|
-| admission | per-fork transform limit and queue full (§8.3) | **`429`** | no - rejected before the body is read |
+| admission | the fork's commit byte budget stays full past the admission timeout, or the commit is larger than the whole budget (§8.3) | **`429`** | no - rejected before the request body or the document is read |
 | body parse | malformed request | `400` | no |
 | allow-list | unknown update action or requirement type | **`400`** | no - required by the REST spec, which states servers "are required to fail with a 400 status code if any unknown updates or requirements are received" |
 | auth | bad signature, no permission | `403` | no |
 | pointer read | no such table or namespace | `404` | no |
 | metadata fetch | `If-Match` fails - current `metadata.json` was modified outside the catalog | **`409`** | **definitely not** - the table needs operator attention; counted as `metadata_integrity_failures`. The client's reload then fails with `503` |
+| transform | the document or the request is over a size limit or a parse cap (§8.1) | `400` | no |
 | requirement check | assertion false | **`409`** | no - reload, rebase, retry |
-| transform | worker died or ran out of memory | **`409`** | **definitely not** - the transform is pure |
+| transform | worker died | **`409`** | **definitely not** - the transform is pure |
+| transform | worker ran out of heap on 1 MB or more of document and request together - the caps make this a defect, not a load condition (§8.3) | **`429`** | **definitely not** - the transform is pure; a reload and retry cannot fix it. Under 1 MB memory is not a credible cause, and it is `409` |
 | metadata write | object PUT failed | **`409`** | **definitely not** - the pointer has not moved |
 | swap | `rowCount === 0`, row still present | **`409`** | no; one file orphaned |
 | swap | `rowCount === 0`, row absent or deleted (§6.3) | `404` | no; one file orphaned |
@@ -1903,8 +2102,8 @@ The discipline: **on a commit, `500` means unknown and nothing else is `5xx`.** 
 failure before the conditional update is issued is a provable no-op, so it is rendered
 as something clients read as *definitely not committed*: `409` for a transient failure -
 the client reloads and retries, which is safe precisely because nothing was committed -
-and `429` for admission rejection, which the Java HTTP client retries with backoff even
-on a `POST`. The single window where the outcome is genuinely indeterminate is between
+and `429` for a capacity refusal - admission, or a worker out of heap - which the
+Java HTTP client retries with backoff even on a `POST`. The single window where the outcome is genuinely indeterminate is between
 issuing the update and observing its result. That, and only that, returns `500`.
 Dressing a lost race or a provable no-op up as `5xx`, or a genuine unknown up as `409`,
 are the ways to make a client do the wrong thing. On operations that are not commits -
@@ -1927,7 +2126,7 @@ This is the complete set of semantic errors the SDK throws (§6.4 rule 4).
 
 | SDK error | Raised when | IRC facade | S3Tables facade |
 |---|---|---|---|
-| `InvalidRequest` | malformed body; failed validation - names, locations, write paths, format-version cap, size cap, AWS dialect refusals (§9) | `400` `BadRequestException` | `400` `BadRequestException` |
+| `InvalidRequest` | malformed body; failed validation - names, locations, write paths, format-version cap, size cap, the parse caps of §8.1, AWS dialect refusals (§9) | `400` `BadRequestException` | `400` `BadRequestException` |
 | `UnsupportedOperation` | unknown update or requirement type; unimplemented operation | `400` or `501` per the Iceberg spec | `400` `BadRequestException` |
 | `AccessDenied` | the authorization check fails (§9) | `403` `ForbiddenException` | `403` `AccessDeniedException` |
 | `TableBucketNotFound`, `NamespaceNotFound`, `TableNotFound` | record absent or deleted, including a swap on a deleted table (§6.3) | `404` `NoSuchNamespaceException` or `NoSuchTableException` | `404` `NotFoundException` |
@@ -1935,9 +2134,9 @@ This is the complete set of semantic errors the SDK throws (§6.4 rule 4).
 | `TableBucketNotEmpty`, `NamespaceNotEmpty` | delete refused while children remain | `409` `NamespaceNotEmptyException` (`NamespaceNotEmpty` only - IRC has no table-bucket delete) | `409` `ConflictException` |
 | `CommitConflict` | swap lost (§6.3); stale `first-row-id` (§8.2) | `409` `CommitFailedException` in an `IcebergErrorResponse` body | `409` `ConflictException` |
 | `RequirementFailed` | a requirement assertion is false | `409` `CommitFailedException` | `409` `ConflictException` |
-| `TransientFailure` | a provable no-op: worker died or ran out of heap, object PUT failed | commit: `409` `CommitFailedException`; otherwise `503` `ServiceUnavailableException` | commit: `409` `ConflictException`; otherwise `503` |
-| `MetadataIntegrity` | `If-Match` on the current `metadata.json` failed (§3.3) | commit: `409` `CommitFailedException`; otherwise `503` `ServiceUnavailableException` | commit: `409` `ConflictException`; otherwise `503` |
-| `Throttled` | the per-fork transform admission limit is reached (§8.3) | `429` | `429` `TooManyRequestsException` |
+| `TransientFailure` | a provable no-op: worker died, or ran out of heap on under 1 MB of document and request together; object PUT failed | commit: `409` `CommitFailedException`; otherwise `503` `ServiceUnavailableException` | commit: `409` `ConflictException`; otherwise `503` |
+| `MetadataIntegrity` | `If-Match` on the current `metadata.json` failed (§3.3); the stored document is not valid JSON or not valid UTF-8 (§8.1) | commit: `409` `CommitFailedException`; otherwise `503` `ServiceUnavailableException` | commit: `409` `ConflictException`; otherwise `503` |
+| `Throttled` | the fork's commit byte budget stayed full past the admission timeout; the commit is larger than the whole budget; the worker ran out of heap on 1 MB or more of document and request together (§8.3) | `429` | `429` `TooManyRequestsException` |
 | `CommitStateUnknown` | the swap was issued and its result not observed | `500` `CommitStateUnknownException` | `500` `InternalServerException` |
 
 The rule behind the two split rows: **on the two commit operations, only
@@ -1953,6 +2152,7 @@ The rule behind the two split rows: **on the two commit operations, only
 | Crash between the metadata write and the swap | Pointer unchanged. The table loads at the old version; the new file is orphaned. **Swapping only after writing gives crash safety for free** |
 | Crash between the swap and the response | The commit **succeeded**. The client sees a dropped connection, retries, and its precondition now fails; it reloads and finds its own snapshot already present. This is exactly what those preconditions exist for |
 | Two `CreateTable` on the same name | The unique partial index rejects the loser with a duplicate key → `409` already-exists |
+| **A rejected first commit from AWS's catalog library** | The library deletes the table it created, passing the version token (§6.1.5), and the `metadata.json` it had already written is orphaned. Measured, not assumed ([Spike B](spike-b-aws-catalog-findings.md)) |
 | Endpoint pod restarts mid-commit | Same as the crash rows; no in-flight state exists outside core and the backing bucket |
 
 This behaviour was verified during exploration rather than reasoned about: twenty
@@ -1974,15 +2174,22 @@ preview tells us whether the rate is interesting.
 
 ### 8.1 Structure
 
-Four modules, mirroring a prototype built during exploration that reached roughly
-1,000 lines of Node with a single runtime dependency:
+Eight modules, mirroring a prototype built during exploration that reached roughly
+1,000 lines of Node with a single runtime dependency, plus the shared semantic error
+set of [§7.3](#73-how-each-facade-renders-those-errors) in
+`s3_tables_errors.js`. Every file in `src/sdk/s3_tables/` carries the directory's
+prefix, as `endpoint/iam/` and `endpoint/sts/` do:
 
 | Module | Responsibility | Side effects |
 |---|---|---|
-| `table_metadata.js` | The table-metadata document model, Iceberg constants, initial-metadata construction | none |
-| `commit_engine.js` | `check_requirements` and `apply_updates`; the allow-lists; a dispatch table keyed by action name | none |
-| `commit_worker.js` | Worker entry: bytes → parse → the two functions above → serialize → bytes | none |
-| `engine.js` | Worker pool, request correlation, failure handling | worker lifecycle, message passing |
+| `s3_tables_table_metadata.js` | The table-metadata document model, Iceberg constants, initial-metadata construction | none |
+| `s3_tables_commit_engine.js` | `check_requirements` and `apply_updates`; the allow-lists; a dispatch table keyed by action name | none |
+| `s3_tables_lossless_json.js` | JSON parse and serialize that keep out-of-range integers as raw text | none |
+| `s3_tables_json_index.js` | One strict pass over the document's bytes: where every top-level field and every element of a large array starts and ends | none |
+| `s3_tables_raw_document.js` | The document as the engine sees it: fields parsed on first read, large arrays as lists of byte ranges, and the writer that copies unchanged ranges to the output | none |
+| `s3_tables_commit_worker.js` | Worker entry: bytes → index → the two functions above → write → bytes | none |
+| `s3_tables_transfer_utils.js` | Buffer handling for the worker boundary, used by both sides of it (§8.3) | none |
+| `s3_tables_commit_worker_host.js` | The **one** worker, request correlation, admission, failure handling | worker lifecycle, message passing, reads `config` |
 
 Being **effect-free** is a constraint, not a description. It is what allows the
 transform to run in a worker at all (a worker has none of the main thread's database
@@ -1991,20 +2198,32 @@ classification sound: a worker death provably means no commit happened, because 
 have written anything. If applying an update ever needed to fetch something, both
 properties would collapse at once.
 
+**`s3_tables_commit_worker_host.js` is the single exception**, and deliberately so: it owns the worker
+lifecycle and is the only module that reads `config`. It runs on the main thread and
+is never loaded by the worker, so the constraint does not apply to it - a unit test
+sweeps this directory and asserts the rule for every other file. Note also that it is
+**not a pool**: one worker per process, for the reasons in §8.3.
+
+Every other module requires nothing but node builtins and its siblings - **not even
+`config.js`**, whose loading reads `/etc/noobaa.conf.d`, sets `process.env` and starts
+a file watcher. The config values the transform needs - the format-version cap, the two
+metadata size limits and the three parse caps below - arrive in the commit context the
+SDK builds on the main thread, one read per operation.
+
 Note these functions are effect-free but **not deterministic** - initial metadata
 draws a UUID, and every commit stamps `last-updated-ms` from the clock. That is
 precisely why §12's differential conformance test has to normalize uuids and
 timestamps before diffing; confining the nondeterminism to those two things is what
 keeps the normalization small.
 
-**The model is the parsed JSON document itself**, not a typed class hierarchy. That
+**The model is the JSON document itself**, not a typed class hierarchy. That
 is the structural choice that keeps format versions and views additive:
 
 - **Format versions are data, not code shape.** Handlers dispatch on action name, not
   version. Because the document is never round-tripped through a typed model that drops
-  unknown fields, a field this engine does not recognise survives a commit unchanged.
-  The property comes from the *absence of a schema-shaped model* - see the note on
-  copying below.
+  unknown fields, a field this engine does not recognise survives a commit unchanged -
+  byte for byte, since a field no handler reads is never parsed (below).
+  The property comes from the *absence of a schema-shaped model*.
 - **Views stay additive.** A view is a parallel entity with its own metadata document
   and its own paths, reusing the pointer record, the swap, and the write-then-swap
   protocol unchanged. The `kind` discriminator in §5 is the only provision for it in this phase.
@@ -2012,14 +2231,151 @@ is the structural choice that keeps format versions and views additive:
   rather than being ignored, so a newer client fails loudly instead of writing a table
   we half-understand.
 
-**Mutate the parsed document in place.** `commit_worker.js` parses from bytes it was
-handed, so the object graph it produces is already private - no other thread has a reference, and the
-source buffer was transferred rather than shared (§8.3). An explicit clone on top of
-the parse would be a second full-document traversal, on the hot path,
-buying nothing: at the 50 MB cap that is another pass over 172,000 snapshot objects and
-another ~950 MB of peak resident memory to hold two copies at once. **The parse is the
-clone.** The rule to implement is therefore "no typed model, no field allow-list on the
-document" - not "copy defensively".
+**Parse only what a commit reads.** A whole-document `JSON.parse` is what a transform
+cannot afford. The heap it needs follows the number of JSON values, not the bytes: a
+50 MB table of snapshots needs about 290 MB, and a document dense in small values
+needs up to 80 times its size. No limit on bytes bounds that, and the worker's heap
+limit does not contain an overrun (§8.3). So the engine never builds the document's
+object graph. It works on the bytes:
+
+- **One pass indexes the document.** `s3_tables_json_index.js` walks the bytes once and
+  records where each top-level field starts and ends. It builds no objects.
+- **Six arrays stay raw.** `snapshots`, `snapshot-log`, `metadata-log`, `statistics`,
+  `partition-statistics` and `schemas` grow with a table's history, and a commit only
+  searches them by id, appends to them, or filters them. Each is a **raw list**: one
+  byte range per element, plus the one or two scalars the engine reads from it
+  (`snapshot-id`, `timestamp-ms`, `schema-id`), taken straight from the bytes. An
+  element is parsed only when a handler needs the rest of it - a stored schema that an
+  `add-schema` is compared with - one element at a time, and dropped after. A pass
+  over a list keeps indices, not elements: the snapshot-log rewrite after an expiry
+  filters the list rather than collecting it, because the log is as long as the
+  element cap and an object kept per entry is memory no cap sees.
+- **Every other top-level field is parsed on first read.** A normal append reads the
+  scalars, `properties` (the metadata-log trim reads one key) and `refs`. A field no
+  handler reads - `partition-specs` on an append, or a field this engine does not know
+  - is never parsed.
+- **The output is spliced, not serialized.** The writer copies every unchanged byte
+  range from the input and serializes only what was parsed or added. An unchanged
+  element keeps its original bytes, whitespace included, so the output of a document
+  the catalog did not write is not necessarily compact.
+
+The handlers do not change with this. A raw list answers `find`, `filter`, `map`,
+`push` and iteration with the same meaning an array has, and a field read still
+returns a plain value. Measured on a prototype of this design, on a 50 MB document of
+124,000 snapshots (Node 24.4.1, macOS; to be repeated on the shipped code and on Linux):
+
+| | Whole-document parse | This design |
+|---|---|---|
+| Smallest worker heap that completes an append | 288 MB | 6 MB |
+| The same, expiring half the snapshots | 288 MB | 32 MB |
+| One append | ~1.2 s | ~0.25 s |
+| Peak process memory | ~600 MB | ~230 MB |
+
+The output was byte-identical to the whole-document engine on every commit compared.
+The 32 MB of the expiry is the 62,000 ids of the request and the sets built from them:
+it follows the request, not the document.
+
+The implementation, through the real worker on the same machine: a `set-properties` on
+a 50 MB document takes ~0.16 s, and the smallest worker heap that completes it is 6 MB
+for a 1 MB document, 6 MB for 10 MB and 8 MB for 50 MB. Below that the worker failed
+with a clean out-of-memory error every time, and the process never aborted.
+
+**Three caps make the heap a constant.** With the document's bulk never parsed, what is
+left to bound is what a commit does parse, and each part has its own limit:
+
+| Cap | Default | Bounds |
+|---|---|---|
+| `S3_TABLES_MAX_PARSED_BYTES` | 1 MiB | the bytes of the stored document one commit passes to `JSON.parse` - the top-level fields it reads plus any element parsed on demand |
+| `S3_TABLES_MAX_COMMIT_BYTES` | 1 MiB | the request body, which is parsed whole |
+| `S3_TABLES_MAX_RAW_ELEMENTS` | 1,000,000 | the elements of all raw lists together. The index costs 24 bytes per element outside the V8 heap, and up to 56 while it grows and is edited, which the heap limit does not see |
+
+Two megabytes of JSON cost at most about 160 MB of heap at the worst factor measured,
+whatever the document's size, and §8.3 sizes the worker from that. Exceeding a cap is
+`InvalidRequest`, like a document over the parse limit below.
+
+**Parsing is not the only thing that grows with a document.** Anything the worker keeps
+*per item* of the input needs a bound of its own, because no parse cap sees it. The
+element cap above is one. The index also keeps a decoded key, a range and an accessor
+for every top-level field, so two more limits are fixed in the code rather than
+configured - nothing legitimate comes near them, since table metadata has about 25
+top-level fields with names under 30 bytes:
+
+| Limit | Value | Without it |
+|---|---|---|
+| Distinct top-level fields | 1,024 | 45 MB of tiny fields filled a 256 MB worker heap and aborted the process |
+| Encoded length of a top-level key | 1,024 bytes | a key is decoded to be compared: a 20 MB key ran a dev-sized worker out of heap |
+
+A scalar the index locates inside an element - a `snapshot-id` - is checked against
+the parsed cap before it is copied when it is longer than 32 bytes: a run of digits of
+any length is a valid JSON integer.
+
+The caps are also product limits, and the documentation states them: with the
+defaults, 512 KiB for every top-level field but the large arrays together - refs
+and table properties are nearly all of it, so about 4,000 refs with no properties -
+one schema of up to 512 KiB (a few thousand columns), and a `remove-snapshots` of
+about 50,000 ids in one request. The parse caps apply to what one commit reads, so a
+table with one oversized field - stored under a cap since lowered - still accepts
+every commit that neither reads it nor grows the fields.
+
+**Every limit a commit is read under is checked again on what it writes.** A limit
+checked only on the way in lets a commit produce a document that no later commit can
+open - not even the one that would shrink it. Five checks, made as the output is
+written:
+
+- **The document's top-level fields, other than the large arrays, may grow to at most
+  half the parsed cap together.** The other half is kept for one stored element that
+  a later commit parses beside them - a schema `add-schema` compares, charged against
+  what the fields left of the cap. Without this, `set-properties` could grow
+  `properties` past the cap one request at a time, and every later commit - each
+  reads `properties` - would be refused; or grow them close to it, and a commit that
+  reads `properties` and then compares a large stored schema would be. Every field
+  counts, the ones the commit only copied as well as the ones it parsed:
+  `set-properties` does not read `refs` and an append reads both, so a check on the
+  parsed fields alone would let `properties` and `refs` each reach the limit, and
+  refuse every later append. Fields already over half - stored under a cap since
+  lowered - are accepted as long as the commit does not grow them, measured against
+  the stored fields, so a field the commit sets without reading - `current-snapshot-id`
+  on every append - is not mistaken for growth.
+- **The large arrays together must still fit the element cap.** The index refuses a
+  document over it, so a commit that appended to a table at the cap would leave one
+  that nothing could open again. Every commit adds a `metadata-log` entry until that
+  log reaches its trim length, so a table exactly at the cap accepts only commits
+  that remove something.
+- **An element the commit wrote into a large array must fit half the parsed cap.** A
+  stored element is parsed when a handler needs more of it than its located scalars -
+  a schema that `add-schema` compares - and that parse has to fit in what the commit's
+  fields left of the cap: the half the check above keeps. A stored element is not
+  measured: only what a commit writes is.
+- **The document must still have at most 1,024 top-level fields.** A format upgrade
+  adds `next-row-id`, so a format-2 document at the limit cannot be upgraded.
+- **Every value the commit serialized must nest at most 512 containers deep**, the
+  index's limit. A schema of nested structs reaches it in about 15 KB, far inside every
+  byte cap; stored, it would refuse every later commit to the table.
+
+The key-length limit needs no check on write: a commit writes only the keys the stored
+document had and the fixed names of Iceberg's fields.
+
+A new table's first document passes the same checks, so `create_table` cannot
+store a table whose first commit is refused. With them, what a commit could read
+together the next commit can read together. A commit that shrinks a field is accepted
+unless another limit refuses it: a table exactly at the element cap takes only commits
+that remove elements, because each commit adds a `metadata-log` entry. Lowering the
+cap below what a table's fields already need is the one way to refuse commits to that
+table, as with the parse limit below, and raising it again is the way back.
+
+**The index is the only reader of the raw parts, so it is strict.** Nothing else checks
+those bytes before they are copied into the next document. The indexer therefore
+accepts the grammar `JSON.parse` accepts, with duplicate keys resolved to the last
+one, and the whole input is checked as UTF-8 first. It adds one structural limit of
+its own, a nesting depth of 512 containers: its walk keeps the open containers on a
+fixed stack. A document past it is refused as `InvalidRequest`, like one past a cap,
+and the writer checks it on everything a commit serializes. A
+whole-document parse would silently replace an invalid sequence; a byte copy would
+preserve it. A document that fails is `MetadataIntegrity`, as a document that is not
+JSON always was.
+
+The rule to implement is therefore "no typed model, no field allow-list on the
+document, and no parse of anything a commit does not read".
 
 **Format-v2 constants that diverge from the reference implementation if guessed.**
 All of these were confirmed during exploration by diffing against the Apache
@@ -2035,8 +2391,31 @@ reference catalog:
   snapshot list and raises the sequence number; the accompanying `set-snapshot-ref`
   on `main` is what sets the current pointer and appends to the snapshot log. They are
   two separate updates inside one commit.
-- Clients assign snapshot ids and sequence numbers themselves. The server takes the
-  maximum for `last-sequence-number`; no server-side sequence assignment is needed.
+- Clients assign snapshot ids and sequence numbers themselves; no server-side
+  sequence assignment is needed. But a snapshot with a parent must carry a
+  sequence number **above** `last-sequence-number`, or the commit fails as a conflict
+  the client retries - v2 applies delete files by sequence number, so accepting a
+  stale one silently changes query results.
+- The snapshot-log entry a `set-snapshot-ref` on `main` appends carries the
+  snapshot's own timestamp only when the same commit added that snapshot; a rollback
+  to an older one logs the commit time. The reference's `TableMetadata` refuses to
+  load a document whose `snapshot-log` or `metadata-log` is out of order by more than
+  a minute, or whose `last-updated-ms` is more than a minute before the newest
+  snapshot-log entry, so the engine refuses to write one.
+- The server never takes a schema, spec or sort-order id from the client. An add
+  equal to an existing entry reuses its id; anything else gets the next free one.
+  Replacing an entry by the client's id would silently reinterpret every file
+  written under the old one. The unsorted order is always id `0`.
+- `remove-snapshots` also drops the removed snapshots' statistics, and a removed
+  snapshot's log entry clears all history before it - keeping `[s1, s3]` after `s2`
+  goes would claim `s1` was current until `s3`.
+- Table property values are strings. The reference parses `properties` as a string
+  map and fails the whole document on anything else.
+- `set-snapshot-ref` requires `type`, as the REST spec and the reference parser do;
+  defaulting it would silently turn an existing tag into a branch and change what
+  expiry keeps. An explicit change of type is accepted, as in the reference, and a tag
+  cannot carry the branch-only retention fields `min-snapshots-to-keep` and
+  `max-snapshot-age-ms`.
 
 **Snapshot ids must survive the round trip, and by default they will not.** Iceberg
 generates snapshot ids by XORing the two halves of a random UUID and masking to 63
@@ -2058,9 +2437,14 @@ differential test would also miss it if it normalizes client-random snapshot ids
 which is exactly what the exploration prototype's comparison did.
 
 The engine must therefore parse and serialize these fields losslessly. Node 21+
-supplies both halves natively and NooBaa pins 24.13 (`.nvmrc`): the `JSON.parse`
+supplies both halves natively and NooBaa pins 26.13 (`.nvmrc`): the `JSON.parse`
 reviver receives the raw source text for primitives, and `JSON.rawJSON` emits an
 integer literal unchanged. Verified on the pinned version.
+
+A stored element that a commit does not change is not at risk at all: its bytes are
+copied (above), so nothing in it is ever converted to a number. The lossless parse is
+for what the engine does parse - the request body, the top-level fields a commit reads,
+and the scalars the index takes out of a raw element.
 
 **Snapshot ids, their `parent-snapshot-id` references, and the snapshot-log entries
 are the fields at risk in practice.** The rule is nevertheless uniform, so no field
@@ -2073,11 +2457,18 @@ list has to be maintained:
 - The fields the engine **computes on** - `sequence-number` / `last-sequence-number`,
   and the v3 `first-row-id`, `added-rows` and `next-row-id` - must be safe integers,
   and so must any value the engine computes from them before it is stored (the sum
-  `first-row-id + added-rows`, §8.2); anything else is rejected with `400`. Organic
+  `first-row-id + added-rows`, §8.2); anything else is rejected. Organic
   growth never gets there
   (`sequence-number` starts at 1 and increments; the row-id fields would need
   quadrillions of rows), so the check exists to stop a buggy client from pushing
   `next-row-id` into a range where comparisons silently round.
+- **Which error depends on which side the bad value came from.** A field the request
+  carried is `InvalidRequest` - a `400` the client can act on. A field read out of the
+  stored document, which for row lineage means `next-row-id` and nothing else, is
+  `MetadataIntegrity`: the request carries no such field, so a `400` would blame the
+  client for a file only the catalog can fix, and §7.3 already renders
+  `MetadataIntegrity` as the `409` a commit should see. This is the same split
+  `transform()` makes for a stored document that is not JSON or not an object.
 
 **A writer obligation this phase must ship: trim the metadata log.** Iceberg specifies
 `write.metadata.previous-versions-max` (default **100**) - the writer trims
@@ -2106,6 +2497,43 @@ supported" - at roughly 172,000 snapshots.
 
 That is nearer than it sounds for streaming ingestion: a table committed every five
 minutes reaches the cap in about twenty months, and every minute in about **four**.
+
+**Two size limits: one on what the catalog reads or writes, one on growth.** The
+**parse limit** (`S3_TABLES_MAX_METADATA_PARSE_BYTES`, 50 MB) is the most the catalog
+reads or writes, checked on the byte length before anything reads it; it is the
+worst-case document the commit buffer budget is sized against (§8.3). The **cap**
+(`S3_TABLES_MAX_METADATA_BYTES`, 50 MB) limits growth: a document over it is written
+only if it is no larger than the document it replaces. The two are independent -
+neither is computed from the other - and the parse limit binds both ways, so **the
+catalog never writes a document it would refuse to read.**
+
+Every way a document comes into existence is checked the same way: a commit's result
+(§7), a new table's first document, which is built from the client's schema and
+properties - and the IRC facade bounds the `createTable` body before buffering it, as
+it does for `updateTable` - and the document the imperative path validates (§6.1.4).
+So with the defaults no table exceeds 50 MB.
+
+What this buys is that **lowering the cap is always safe.** A table over a lowered cap
+is still within the parse limit, so it stays readable; it cannot grow, because any
+growth is over the cap and larger than its input; and snapshot expiry, which only
+shrinks, still runs and brings it back under. A strict check on the input would
+instead freeze such a table - refused for every commit, including the expiry that
+would recover it.
+
+Raising the cap alone has no effect above the parse limit: allowing larger tables means
+raising both, and going back means lowering only the cap. The one way to make a table
+unreadable is to lower the parse limit itself below its size - unavoidable, since the
+catalog cannot shrink a document it refuses to read, and an explicit decision about
+commit memory rather than a side effect of the cap. Recovery is to raise the parse
+limit, expire, and lower it again.
+
+**`check_requirements` takes `metadata === null` to mean "the table does not exist".**
+The engine is effect-free, so it has no way to learn that itself - `assert-create` is
+the one requirement whose subject is the absence of a table. The SDK passes null for a
+table with no metadata, including an uninitialized pointer (§6.1.3), and every other
+requirement type fails against null. Building a table from nothing is not the engine's
+job either: initial metadata comes from `build_initial_metadata`, so `apply_updates`
+against null is a bad request rather than an implicit create.
 
 Expiry is **not a catalog function**. It is a standard table operation any engine can
 run - `CALL <catalog>.system.expire_snapshots(...)` in Spark, `expire_snapshots()` in
@@ -2173,22 +2601,62 @@ and rebasing. Together with an assertion that `next-row-id` never decreases, the
 invariants are what make shipping v3 without a full conformance suite defensible
 (§14).
 
+**The spec prescribes equality; the reference is the looser one - a known difference for
+§12 test 1.** The sentence quoted above has the writer assign `first-row-id` from the
+table's current `next-row-id` on *every* commit attempt, so equality is the spec's own
+rule rather than a restriction we added. `TableMetadata.Builder.addSnapshot` checks only
+`first-row-id >= next-row-id` - raising a *retryable* validation exception when it is
+behind - and then advances the counter with `nextRowId += snapshot.addedRows()`.
+
+Those two halves are unsafe together, so a value *ahead* of `next-row-id` corrupts as
+surely as a stale one; it just takes one more commit to show. Adding `added-rows` to the
+*table's* counter rather than to the end of the range just handed out leaves
+`next-row-id` **below ids already assigned**:
+
+| | `next-row-id` before | `first-row-id` sent | `added-rows` | rows assigned | `next-row-id` after |
+|---|---|---|---|---|---|
+| reference, snapshot A | 0 | 10 | 5 | 10-14 | 5 |
+| reference, snapshot B | 5 | 5 | 10 | 5-14 | 15 |
+
+Snapshot B overlaps A on ids 10-14 - two rows in one table sharing a `_row_id`, which is
+the exact corruption row lineage exists to prevent, reached without either commit being
+rejected. Equality rejects both directions, and `first-row-id + added-rows` is the
+advance that cannot fall behind. It is also the cheapest statement of "the client used
+the value we published"; a client that sends anything else is misassigning the field,
+and in a preview whose v3 conformance testing is deferred (§15), failing loudly is the
+point.
+
+One consequence to keep in mind at GA: both `first-row-id` and `added-rows` are
+*required* at v3, and `added-rows` is specified as "the upper bound of the number of
+rows with assigned row IDs" - it may exceed the rows actually added, which is why the
+counter advances by it rather than by any count the catalog derives itself.
+
+**Initialization has to place the field, not just set it.** `TableMetadataParser` writes
+`next-row-id` directly after `current-snapshot-id`, and §12 test 1 diffs field order. A
+table created at v3 gets that position from the document literal, but a table *upgraded*
+to v3 is a parsed object, and a key assigned to one of those serializes last - so the
+upgrade reinserts the keys after the anchor rather than appending. Without it the two
+ways of reaching v3 produce documents at the same version with different field order,
+and every upgraded table carries a difference the test-1 allow-list does not cover. It
+runs once in a table's life, on the single commit that raises its version.
+
 The rest of v3 support:
 
 | Work | Size |
 |---|---|
 | Maintain `next-row-id` on `add-snapshot` | ~5 lines |
 | Validate `first-row-id` against `next-row-id`; monotonicity assertion | ~5 lines |
-| Initialize `next-row-id = 0` on upgrade to v3 | ~2 lines |
+| Initialize `next-row-id = 0` on upgrade to v3, in the reference field position | ~10 lines |
 | Raise the accepted version cap | config (§3.7) |
 | New schema types and column defaults | pass-through; confirm the field-id walk handles them |
 | Deletion vectors | none - invisible to the catalog |
 | Table encryption keys (`add-encryption-key`) | deferred; the allow-list returns `400` |
 
 **The cap is configuration, not a constant.** `config.S3_TABLES_MAX_FORMAT_VERSION`
-defaults to 3 **once the row-lineage rules below exist** - it is introduced at 2 and
-raised when they land, so no build can create a v3 table before it can maintain
-`next-row-id`. It gates every way a table's version can rise - `create_table` with a
+defaults to 3, raised from its interim 2 by the story that added the row-lineage rules
+above, so no build could create a v3 table before it could maintain `next-row-id`. The
+cap is what the engine *accepts*, not what it picks: tables are still created at v2
+unless the client asks for v3. It gates every way a table's version can rise - `create_table` with a
 `format-version` property, an `upgrade-format-version` update on the IRC path, and a
 document with a higher `format-version` on the S3Tables path (§6.1.4). An operator can set it to 2 to stop
 new v3 tables without a rebuild; tables already at v3 keep working, since the check
@@ -2201,7 +2669,8 @@ becomes v3 later without rewriting data.
 
 ### 8.3 The worker boundary
 
-The **transform, and only the transform**, crosses into the worker. Authentication,
+The **transform, and the imperative path's document validation** (§6.1.4), run in the
+worker; nothing else does. Authentication,
 routing, the pointer read, the object write and the swap all stay on the main thread - they
 are I/O-bound and belong on the event loop.
 
@@ -2218,12 +2687,12 @@ worker.postMessage(
 // { id, ok: true, next_bytes, header: { version, location, table_uuid } }
 ```
 
-Two copying rules follow from this, and they point in the same direction. **The main
-thread never parses**, so it never holds an object graph to copy. **The worker never
-copies the one it parsed** (§8.1) - it owns it outright, because the buffer was
-transferred, so the transform mutates in place and the only full-document traversals in
-a commit are the parse and the serialize. Anything that adds a third is a defect, not a
-safety measure.
+Two rules follow from this, and they point in the same direction. **The main
+thread never parses**, so it never holds an object graph. **The worker never builds
+the document's graph either** (§8.1) - it owns the input buffer outright, because it
+was transferred, so it indexes those bytes and copies the unchanged ranges into the
+output. The only full-document passes in a commit are the index and that copy.
+Anything that adds a third is a defect, not a safety measure.
 
 Never structured-clone the parsed object graph. This was measured during
 exploration: at 50 MB of metadata - 172,000 snapshots, AWS's documented cap - an
@@ -2233,6 +2702,35 @@ it in a worker holds the stall at about 13 ms. Passing a 50 MB buffer by
 removes even that, at the cost of neutering it on the main thread, which is fine
 because nothing there reads it.
 
+*Implementation note (story 9).* Main-thread lag with the implemented worker measures
+**p99 1 ms, max 2 ms** over a transform of a 50 MB document, on an unloaded
+many-core machine - better than the ~13 ms above, which likely included the
+`postMessage` copy that transferring removes. On a CPU-limited pod the worker shares
+the quota with the main thread, so expect the ~13 ms figure there rather than the 1 ms;
+§12 test 19 should measure it on a real pod.
+
+**Transferring makes the caller's buffers unusable.** After `postMessage` with a
+transfer list the main thread's views are detached and read as zero length. That is
+the intended trade, but it is a contract the commit path has to respect: capture any
+size it still needs *before* the call. One wrinkle to know about - a `Buffer` under
+4 KiB is a view into Node's shared 8 KiB pool, so transferring its `ArrayBuffer` would
+detach the pool and silently empty unrelated buffers. Small buffers are therefore
+copied into a fresh `ArrayBuffer` before transfer, which also means the neutering is
+*inconsistent*: large inputs are detached, small ones survive. Code that relies on a
+small buffer surviving breaks only at scale.
+
+**A transform at the cap takes about a quarter of a second.** Measured on the §8.1
+prototype against a 50 MB document of 124,000 snapshots with out-of-range ids (median
+of six runs, Node 24.4.1, Apple M-series): ~0.25 s for an append, ~0.4 s for an expiry
+of half the snapshots, ~0.17 s for a `set-properties`. Nearly all of it is the index
+pass and the copy into the output. The lossless reviver of §8.1 - about seven times the
+cost of a plain `JSON.parse`, because it fires for every value - now runs over
+kilobytes instead of the document, which is why a whole-document transform of the same
+bytes takes ~1.2 s. Main-thread event-loop lag is unaffected either way, since all of
+it is inside the worker; what the transform time sets is **throughput per fork**, and
+therefore how long a queued commit waits for admission. Expect a sustained rate at the
+cap of a few commits per second per fork, and lower on a CPU-limited pod (below).
+
 The same measurements ruled out a second runtime. A Go implementation using
 `apache/iceberg-go` produced byte-identical metadata and matched the worker on
 event-loop lag (~12 ms versus ~13 ms), but was three times slower at the transform
@@ -2241,43 +2739,261 @@ chain for a Node-based image. The worker is roughly fifty lines of in-house code
 
 **Bound the backlog, not just the document.** The 50 MB cap applies to one document;
 it says nothing about how many are in flight. With a single worker per fork, a burst
-of large commits queues their buffers in the pending map while one is processed, and
-those buffers live on the main thread, outside the worker's heap limit - enough of
-them push the whole process past the container limit (§14). So
-the design needs an explicit **per-fork limit on concurrent transforms and a bounded
-queue, applied before the request body is buffered**, with excess work rejected as
-`Throttled` (`429`, §7.3) rather than admitted and held. Sizing follows from the measured ~954 MB peak at
-the 50 MB cap: the limit is a memory budget divided by the worst-case document, not a
-number chosen for throughput.
+of large commits queues their buffers while one is processed, and those buffers live
+on the main thread, outside the worker's heap limit - enough of them push the whole
+process past the container limit (§14). So the design needs explicit admission: a
+commit that does not fit waits for a bounded time and is then rejected as `Throttled`
+(`429`, §7.3). It is never admitted and held.
+
+**Admission charges bytes, and is taken before the bytes are read.** The details:
+
+- **Bytes, not a count of concurrent transforms.** Documents span four orders of
+  magnitude - 10 KB for a young table, 50 MB at the cap. A count sized for the worst
+  case throttles a pod at a couple of ordinary commits; a count sized for ordinary
+  commits admits gigabytes of large ones. The reservation is a byte budget, metered by
+  a counting `Semaphore` exactly as `buffer_utils.BuffersPool` meters buffer bytes
+  (`src/util/buffer_utils.js:251`).
+- **One charge, taken before either input is read.** A commit has two inputs, the
+  request body and the current document, and both sizes are known without reading
+  either. The table is named in the URL, so the commit path reads the pointer and
+  learns the document's size from `read_object_md` while the body is still in the
+  socket; the body's size is its `Content-Length`. It charges both, and the output
+  with them, and only then reads the body and fetches the document. Reserving after a read would report on the
+  peak instead of bounding it: with N commits arriving together, all N buffers would
+  be resident before the first could be refused. This places admission in
+  `s3_table_sdk`, not in the facade, and the facade passes the SDK a reader for the
+  body in place of the body (§3.8). A size that is not a number is a programming error
+  and throws; it is never charged a default, which would let every commit in at the
+  minimum charge.
+- **The charge covers the output.** The new document is a buffer on the main thread
+  from the moment the worker returns it until the write ends, and for a while the input
+  is still resident beside it. Almost everything an update adds comes from the request
+  body. The catalog adds a few hundred bytes of its own - the `metadata-log` entry for
+  the previous file, a moved `next-row-id` - so the output is at most the document plus
+  the body plus those bytes. The charge is twice the inputs: both inputs, and the
+  output less those few hundred bytes, which the budget leaves uncounted - under 1% of
+  even the 64 KiB minimum charge.
+- **An unread body costs the endpoint almost nothing.** A request is a stream the
+  handler pulls from. Until it does, Node buffers about one stream high-water mark of
+  it and pauses the socket. The rest stays in the kernel's socket buffer and, past
+  that, in the client: TCP flow control holds it back. A waiting commit therefore
+  holds a connection, its parsed headers and a few tens of KB of stream buffer - not
+  its body.
+- **The read of an admitted body is bounded in time too.** The reservation is held
+  from admission through the body read, so a client that stops sending holds its
+  charge. Today the bound is the endpoint's `server.requestTimeout`,
+  `config.ENDPOINT_HTTP_SERVER_REQUEST_TIMEOUT` (300 s, `src/util/http_utils.js:1109`):
+  past it Node closes the socket, the read throws, and `admit()` releases the
+  reservation as it does on any throw - a client that disconnects is released the
+  same way. 300 s is long for a charge that can be 100 MB, so the commit path adds a
+  body read deadline of its own, separate from the admission timeout and no longer
+  than it ([implementation plan](s3-tables-implementation-plan.md), story 12).
+- **A body with no `Content-Length` is charged the request body limit.** A chunked
+  request does not state its size, so the charge is the most the facade would accept:
+  `S3_TABLES_MAX_COMMIT_BYTES`, 1 MiB (§8.1). The reader enforces the limit while it
+  reads, whatever the headers said, and the engine checks it again on the bytes it is
+  handed.
+- **The wait is bounded in time and in depth.** In time by the semaphore's own
+  timeout, mapped to `Throttled` - the mechanism `object_io` already uses
+  (`src/sdk/object_io.js:128`). It is `config.S3_TABLES_ADMISSION_TIMEOUT_MS`, 30 s:
+  shorter than `object_io`'s 120 s because a commit is a foreground catalog operation
+  whose transform takes about a second, and a prompt `429` serves the client better
+  than a long block. In depth by the charges waiting: a commit that cannot be
+  admitted at once is refused at once when its charge would take the waiting charges
+  past one budget. A commit that fits the free bytes while others wait cannot be
+  admitted at once either: the semaphore is fair, so it would queue behind them. A waiter does
+  not hold its body, which is not read until it is admitted, but it holds a
+  connection, its headers, a small stream buffer and a promise, and without a depth
+  bound their number is the arrival rate times the timeout. One budget of waiters is
+  all that a full release could admit, so a later arrival could only wait out the
+  timeout and get the same `429` thirty seconds later.
+- **One refusal needs no wait, and it comes before any read.** A commit larger than
+  the entire budget is refused at once: the semaphore is fair, so a request no release
+  could satisfy would block every waiter behind it until it timed out. The sizes are
+  already known, so it costs no read.
+
+*Open for story 12.* Three questions are left to the first real call site, which is
+`commit_table`:
+
+- **What the facade's shape validation costs on the main thread.** It parses the
+  request body there, and the heap that needs follows the number of JSON values, not
+  the bytes: at the 1 MiB body limit the worst case is about 80 MB, in one native call
+  on the event loop. Either the limit is acceptable as it is for that parse, or the
+  shape check moves into the worker with the transform.
+- **Where the semaphore lives.** It is in `s3_tables_commit_worker_host.js`, beside the
+  heap limit it is carved from, while every caller is in `s3_table_sdk`. The alternative
+  is to extract the whole budget - sizing, semaphore and both admission checks - into
+  its own module that the host and the SDK each consume.
+- **What a commit does when the pointer moved while it waited.** The size has to be
+  known before admission, so the pointer read that finds it comes first. A commit can
+  then wait up to the timeout, and another commit can move the pointer meanwhile.
+  Fetching and transforming the document it sized would spend the reservation on a
+  commit that must lose the swap. The commit path has to read the pointer again once
+  admitted; what it does when the location changed - start over with the new size, or
+  fail as `CommitConflict` - is decided there, together with where the per-table
+  commit serialization (§14) sits relative to admission.
 
 **The budget is per fork, carved from a shared pod.** Every fork has its own worker
 and its own admission limit, so sizing each from the pod's memory limit would let N
 forks together claim N times the pod. The pod budget is divided first: a fork's share
-is `config.CONTAINER_MEM_LIMIT / config.ENDPOINT_FORKS` (or all of it when the endpoint
-does not fork), and a configured fraction of that share - a new
+is the pod's memory limit divided by `config.ENDPOINT_FORKS` (or all of it when the
+endpoint does not fork), and a configured fraction of that share -
 `config.S3_TABLES_MEM_FRACTION`, default 0.25 until §12 test 19 measures it - bounds
-the worker heap plus in-flight commit buffers. The rest of the share stays with the fork's ordinary S3 work and baseline
-heap. If a fork's tables budget cannot hold one worst-case transform, commits at the
-50 MB cap are rejected with `429` on that deployment; the documentation states the
-memory per fork that the cap needs.
+everything a commit uses. The rest of the share stays with the fork's ordinary S3 work
+and baseline heap.
 
-**Worker lifecycle and death.** One long-lived worker per fork, created lazily, with
-a pending-request map keyed by a monotonic id. On error or non-zero exit: reject
-every pending request as `TransientFailure`, clear the map, drop the reference so the
-next commit creates a fresh worker. "Definitely not committed" is the honest answer
+**That budget is split into fixed parts, and only the last is metered.** Nothing in the
+split depends on a document:
+
+| Part | Default | What bounds it |
+|---|---|---|
+| Worker heap | 256 MB | the parsed cap and the request body limit (§8.1): 2 MiB of JSON at the worst factor measured is about 160 MB, and the rest is room |
+| Worker baseline | 32 MB | the worker's own code and stacks |
+| Index reserve | 56 MB | the element cap (§8.1): 24 bytes per element, doubled for the capacity left as the index grows, plus 8 bytes for the list's own item slots and the copy a filter makes of them |
+| **Commit buffers** | **424 MB** | what is left. This is the admission semaphore's budget |
+
+The heap is not charged to a commit. It is one fixed reservation, and the one worker
+uses it for one commit at a time. A 50 MB table charges about 100 MB of buffers, so
+four such commits are admitted together, and commits to small tables by the hundreds.
+
+On a budget too small for those defaults the heap takes at most a third of it, and the
+two caps it is sized from shrink until together they fit it, as the element cap does
+with the index reserve. Each cap first keeps its minimum of 64 KiB, and only what the
+heap holds beyond both minimums is shared, in proportion to the configured caps -
+otherwise raising a small cap to its minimum would come out of heap already given to
+the other. On the smallest budgets the index gives way first: the heap, the worker
+baseline and the 16 MB floor of the buffer budget are reserved before it, and it keeps
+at least 10,000 elements. So the four parts fit any budget from about 80 MB up. Below
+that their minimums exceed the budget, and the fork logs a warning at startup. The caps
+a fork ends up with are derived once at startup and logged.
+
+Three things make that concrete:
+
+- **The pod's limit is divided exactly once.** `config.CONTAINER_MEM_LIMIT` is
+  `env.CONTAINER_MEM_LIMIT || config.OS_MEM_LIMIT` (`config.js:46`), and `OS_MEM_LIMIT`
+  is already divided by `ENDPOINT_FORKS` (`config.js:28`). So the share is
+  `config.CONTAINER_MEM_LIMIT / config.ENDPOINT_FORKS` when the environment variable is
+  set - the operator sets it from `limits.memory` - and `config.OS_MEM_LIMIT` as it is
+  otherwise. The second case is dev and NSFS, which are where forks are actually used.
+- **In every shipped profile "per fork" means per pod.** noobaa-operator never sets
+  `ENDPOINT_FORKS` - it appears nowhere in `pkg/` or `deploy/` - so the endpoint is a
+  single process and scales by pod count. Endpoint resources come from the performance
+  profile, not from `deployment-endpoint.yaml`, which the operator overwrites
+  (`phase4_configuring.go:372`): **3 Gi / 1999m** by default, 4 Gi / 3999m for
+  MixedWorkload and SmallObjects, 500 Mi for DevEnv and MiniEnv. At the default profile
+  a 0.25 fraction gives 768 MB for tables, which is the split above. The dev profiles
+  get 125 MB: smaller caps, and a buffer budget that admits tables of roughly 20 MB and
+  refuses larger commits with `429`, which is the intended under-provisioned behaviour.
+- **The CPU limit bounds commit throughput as tightly as memory does**, and the budget
+  does not account for it. The worker shares the pod's quota with the main thread, which
+  is itself near-saturated ("a single-process endpoint serving small objects is
+  main-thread bound and tops out at ~1 core", `performance_profiles.go`). Expect the
+  sustained rate at the cap to be well below the unloaded figure above.
+
+**Worker lifecycle and death.** One long-lived worker per fork, created lazily. **One
+request is dispatched at a time**; the rest wait in a queue on the main thread, each
+keyed by a monotonic id. On error or non-zero exit: reject the dispatched request, drop
+the reference, and run the queue on a fresh worker - the queued requests were never
+posted into the dead one, so nothing else fails with it. A death that is not heap
+exhaustion is `TransientFailure`. "Definitely not committed" is the honest answer
 because the transform is pure and precedes every write, so a worker death provably
-means no commit happened; on a commit it renders as `409` (§7.2).
+means no commit happened; on a commit it renders as `409` (§7.2). Heap exhaustion is
+the case below.
 
-**Two different out-of-memory cases, handled differently.** The worker is started
-with `resourceLimits.maxOldGenerationSizeMb`, sized from the fork's tables budget
-above and the worst-case document (~954 MB peak at the 50 MB cap). Exhausting that heap
-terminates **only the worker** (`ERR_WORKER_OUT_OF_MEMORY`); the main thread sees an
-`error` event and the rules above fail the commit as `TransientFailure`. What a worker does *not* isolate is the
-container's memory limit: if the process as a whole exceeds it, the kernel kills the
-endpoint. That case is prevented rather than handled - the per-fork budget and
-admission limit above keep every fork's in-flight buffers and worker heap inside its
-share, so the forks together stay inside the pod. §14 lists what would change the
-answer.
+- **Why one at a time.** The worker is single-threaded, so this costs no throughput.
+  It makes the victim of a death unambiguous without an acknowledgement protocol, and
+  it bounds worker-side memory to one document.
+- **One worker per process, and not a pool.** The reason is memory, not cores: each
+  worker reserves its own heap and index, so a second one buys parallelism by taking
+  about 300 MB from the commit buffers. On profiles with more CPU this is a choice
+  rather than a constraint. The dispatch path is written against a set of workers,
+  but the budget split reserves one worker's heap, baseline and index, so the host
+  refuses a second until the split reserves each.
+- **A deadline on every transform.** A transform at the 50 MB cap takes a few
+  seconds. One still running after `config.S3_TABLES_TRANSFORM_TIMEOUT_MS`, 60 s, is a
+  defect, and with one worker it would hold the worker and its commit's reservation
+  for good - every later commit on the fork would wait out admission and get a `429`.
+  The host terminates the worker and fails the commit with `TransientFailure` only on
+  the worker's `exit`, so the reservation ends after the memory it stood for is gone.
+  The semaphore's own work timeout is not used: it releases the capacity while the
+  work still runs.
+- **A five-minute idle timeout.** V8 does not return a grown old-space to the OS, so a
+  pod that served one heavy commit would otherwise hold whatever the worker's heap
+  grew to for its lifetime. Respawning costs ~17 ms, which a steadily committing table
+  never pays and a one-off commit pays once.
+
+**Two different out-of-memory cases, handled differently.** The first is the
+container's memory limit, which a worker does not isolate: if the process as a whole
+exceeds it, the kernel kills the endpoint. That case is prevented rather than handled -
+the per-fork budget and admission limit above keep every fork's in-flight buffers and
+worker heap inside its share, so the forks together stay inside the pod. §14 lists what
+would change the answer.
+
+The second is the worker's own heap. The worker is started with
+`resourceLimits.maxOldGenerationSizeMb`, and exhausting it is meant to terminate only
+the worker (`ERR_WORKER_OUT_OF_MEMORY`). **It does not do so reliably**, which is why
+the design never lets a commit get there. Measured with a whole-document parse of a
+50 MB document needing 256 MB of old-space, each attempt in its own process:
+
+```
+128MB=clean-oom  160MB=PROCESS-ABORT  192MB=PROCESS-ABORT  224MB=clean-oom  256MB=ok
+```
+
+A limit below what a parse needs can abort the whole process with
+`FATAL ERROR: Reached heap limit` instead of raising `ERR_WORKER_OUT_OF_MEMORY`. Node
+asks the worker to stop when its heap nears the limit, but the request only takes
+effect where V8 checks for interrupts, and `JSON.parse` is one long native call with
+no such check: it uses up the remaining room first. The outcome is not monotonic in
+the limit, so there is no "safely too small" setting to rely on. The only safe state
+is a heap that no single native call can fill.
+
+**That is what the caps of §8.1 buy.** The largest `JSON.parse` a commit can make is
+1 MiB of the request body and 1 MiB of the stored document, and the heap is sized for
+both at the worst factor measured, with room to spare. The rest of the transform is
+ordinary JavaScript - the index pass, the list operations, the copy into the output -
+which V8 can interrupt, so running out of heap there ends the worker and nothing
+else. On the §8.1 prototype every run below the minimum heap ended in a clean
+`ERR_WORKER_OUT_OF_MEMORY`, and none aborted.
+
+That is an observation about those runs and not a guarantee. A worker whose heap was
+filled by ordinary JavaScript - millions of small objects kept by the index, before the
+field limit of §8.1 existed - still aborted the process. Nothing makes an overrun safe;
+what makes the design safe is that every structure that grows with the input is
+capped, so the heap is never filled.
+
+No size estimate is involved, so there is nothing to tune and no document shape that
+escapes it. Six hostile documents, run through a whole-document parse with a 400 MB
+heap, and through the prototype with a 64 MB heap (the first three) or the
+implementation with its default 256 MB heap (the last three):
+
+| Document | Whole-document parse | This design |
+|---|---|---|
+| 20 MB of empty objects inside one `statistics` entry | process abort | committed in ~60 ms: the entry is never parsed |
+| 20 MB of empty objects as `snapshots` elements | process abort | refused by the element cap |
+| 16 MB of tiny keys in `properties` | 2.8 s and ~620 MB | refused by the parsed cap |
+| 45 MB of tiny top-level fields | process abort | refused by the field limit |
+| a 40 MB top-level key | - | refused by the key limit |
+| a 40 MB integer as a `snapshot-id` | - | refused by the parsed cap, before it is copied |
+
+§12 test 19 runs all six on the implementation with the default 256 MB heap,
+and adds two cases. The one the heap is sized for: `refs` and the request body each
+filled to their 1 MiB cap with empty objects. And an expiry over a `snapshot-log` of
+~800K entries, every one with an escaped key - a whole-element parse each - and every
+one surviving. When the rewrite collected those entries instead of filtering them,
+the expiry needed between 192 and 256 MB of heap at the default caps, and ran a
+dev-sized worker out of heap at 11 MB of document. Both commit, as they do on a
+dev-sized pod with the caps and the heap that pod derives. The heap is not flat in
+one respect: an expiry and the log rewrite each build a set of the retained snapshot
+ids, which grows with the history, not with the request. Test 19 bounds it with an
+expiry of one snapshot from a history that fills the element cap with the smallest
+snapshots there are. It needs 48-64 MB at the default 1M elements, against a 256 MB
+heap, and 16-24 MB at a dev pod's 167K, against 42 MB.
+
+A worker that does run out of heap fails its commit as `Throttled` (`429`) when the
+document and the request together are 1 MB or more - it is capacity, and a reload and
+retry cannot fix it - and as `TransientFailure` below that, where memory is not a
+credible cause. The cutoff counts both inputs because the worker parses the request
+as well as the document.
 
 ## 9. Authentication and authorization
 
@@ -2616,16 +3332,16 @@ conformance rather than breadth.
 | <a id="test-7"></a>7 | **Client matrix** - PyIceberg, then Spark, then DuckDB over the IRC protocol; the `aws s3tables` CLI and AWS's Spark catalog client library over the S3Tables protocol | The preview's actual promise. Pin Python 3.12: PyArrow wheels lag and newer Pythons break the install |
 | <a id="test-8"></a>8 | **Backing-bucket guards** - attempt each refused operation from §3.2 against a backing bucket over the ordinary S3 endpoint **and over the management RPC path** (`noobaa` CLI or `bucket_api` directly, as the system owner), including a **rename and a versioning change through `update_bucket` and through the bulk `update_buckets`**, and confirm `delete_table_bucket` still removes it; repeat with the feature disabled, so `table_store` does not exist | That the guards fire on every path - including the two a bucket policy would miss (§10) - that the internal path is exempt, and that disabling the feature does not disarm them. `DeleteBucket` and lifecycle are the two worth asserting first: both destroy data silently, and neither has any other backstop |
 | <a id="test-9"></a>9 | **Backing-bucket data path through the AWS SDK** - drive a full table lifecycle with a client whose file I/O uses the AWS SDK, against a backing bucket, and confirm every object request reaches our S3 endpoint | That the backing-bucket name is not special-cased by SDK endpoint resolution (§3.2). This is the failure a reserved suffix such as AWS's `--table-s3` would cause, and it is silent from the catalog's side |
-| <a id="test-10"></a>10 | **Integer fidelity** - commit a snapshot whose id exceeds 2^53 and assert the value stored in `metadata.json` is byte-identical to the one sent, and matches the manifest-list filename; send a v3 `added-rows` or `first-row-id` above 2^53 and assert `400`, and exactly 2^53 as a boundary case; send a table whose stored `next-row-id` is itself outside the safe range and assert the commit is refused rather than computed on; send safe `first-row-id` and `added-rows` whose sum exceeds 2^53 - 1 and assert `400` with `next-row-id` unchanged | The §8.1 lossless-JSON rule. A plain round trip corrupts ~99.9% of real snapshot ids without any error, and a normalizing differential test will not see it |
-| <a id="test-11"></a>11 | **Protocol parity of validation** - drive the same invalid commit over both protocols: foreign `write.data.path`, a changed `location`, format version raised above the cap, stale `first-row-id`, gzip-compressed metadata, a replayed older `metadata.json`, and the near-misses §6.1.1 refuses - a location or write path using `..`, an empty segment, a percent-encoded `/`, a different scheme or bucket; and a commit to a v3 table after the cap is lowered to 2, which must succeed; and the spellings a real client emits for the assigned `location` - with and without its trailing `/` - and for the `metadata-log` entry the descent check compares, as established by Spike B | That the imperative path applies the same checks as the declarative one (§6.1.4). Any check present on one protocol only is exploitable by choosing the other |
+| <a id="test-10"></a>10 | **Integer fidelity** - commit a snapshot whose id exceeds 2^53 and assert the value stored in `metadata.json` is byte-identical to the one sent, and matches the manifest-list filename; send a v3 `added-rows` or `first-row-id` above 2^53 and assert `400`, and exactly 2^53 as a boundary case; send a table whose stored `next-row-id` is itself outside the safe range, negative or missing and assert the commit is refused rather than computed on, as `MetadataIntegrity` and not `400` - the request carries no such field (§8.1); send safe `first-row-id` and `added-rows` whose sum exceeds 2^53 - 1 and assert `400` with `next-row-id` unchanged | The §8.1 lossless-JSON rule. A plain round trip corrupts ~99.9% of real snapshot ids without any error, and a normalizing differential test will not see it |
+| <a id="test-11"></a>11 | **Protocol parity of validation** - drive the same invalid commit over both protocols: foreign `write.data.path`, a changed `location`, format version raised above the cap, stale `first-row-id`, gzip-compressed metadata, a replayed older `metadata.json`, and the near-misses §6.1.1 refuses - a location or write path using `..`, an empty segment, a percent-encoded `/`, a different scheme or bucket; and a commit to a v3 table after the cap is lowered to 2, which must succeed; and the spellings [Spike B](spike-b-aws-catalog-findings.md) recorded - the assigned `location` **without** a trailing `/`, which must be accepted, the same location **with** one, which must be rejected, and the `metadata-log` entry the descent check compares | That the imperative path applies the same checks as the declarative one (§6.1.4). Any check present on one protocol only is exploitable by choosing the other |
 | <a id="test-12"></a>12 | **Lifecycle failure injection** - fail each step of table-bucket create and delete, then attempt recovery the way §6.1.5 prescribes - `DeleteTableBucket` on the name, then a fresh create, never a second create alone; assert on the state left in *both* stores each time, and that an S3 `DeleteBucket` against the half-created backing bucket is refused at every step. Include the **stalled-creation cases**: a second `CreateTableBucket` for a name held by a `provisioning` record must fail `AlreadyExists` without touching it - it never completes the crashed creation; a `DeleteTableBucket` against that name must clear it, including when the record is already `aborting`; a `DeleteTableBucket` racing a creation that is still running, **in both orderings** - the creation must fail when the abort transition wins and may succeed when `provisioning → ready` wins first; and the **late-provisioning pause**: a creation paused after inserting its record and before calling core, a `DeleteTableBucket` that completes meanwhile, then the creation resuming - it must delete the bucket it provisions and fail, and, with a crash injected before that cleanup, the next `CreateTableBucket` for the name must clear the ownerless bucket and succeed | That the marker arms the guard from the bucket's first moment; that exactly one of completion and cleanup wins the `provisioning` transition, and that the losing creation's *response* says so (§6.1.3); and that the only states a crash can leave are a `provisioning`, `aborting` or `deleting` record, or a marked bucket whose record is provably gone - which the next create for that name clears (§6.4 rule 2) |
-| <a id="test-13"></a>13 | **Write-path validation** - `create_table` and `set-properties` carrying a `write.data.path` outside the table's location; `createTable` naming another `location`; a `set-location` update | That §6.4's rule 3 rejects it. Without this a table's data silently lands outside the backing bucket, invalidating the encryption and cleanup claims |
+| <a id="test-13"></a>13 | **Write-path validation** - `create_table` and `set-properties` carrying a `write.data.path`, `write.metadata.path`, `write.folder-storage.path` or `write.object-storage.path` outside the table's location, or any `write.location-provider.impl`; `createTable` naming another `location`; a `set-location` update | That §6.4's rule 3 rejects it. Without this a table's data silently lands outside the backing bucket, invalidating the encryption and cleanup claims |
 | <a id="test-14"></a>14 | **Authorization matrix** - per action, each caller in the §9 ownership table (system owner, owner, IAM user of the owner with and without an allowing policy and with an explicit deny, unrelated account and its IAM user, anonymous); repeated with the table-bucket and namespace caches warmed by a different caller, and after a table bucket is deleted and recreated under the same name by another account while another endpoint still caches the old record; and `ListTableBuckets` for an IAM user, which returns its root account's table buckets when its policy allows the action (§9) | The outcome the §9 table states for each caller. Small here precisely because no resource policies exist; it grows when they arrive |
 | <a id="test-15"></a>15 | **Row-lineage invariants** - a commit carrying a stale `first-row-id`, and a sequence of v3 commits checked for monotonic `next-row-id` | That §8.2's two guards fire. Full v3 conformance is deferred (§14), so these invariants are the only thing standing between a bookkeeping bug and silent lineage corruption - they are not optional |
 | <a id="test-16"></a>16 | **`table_api` reachable in both routing modes** - run the table-bucket/namespace/table/commit suite once with `LOCAL_MD_SERVER=true` and once without, so `md` resolves to `fcall` in one run and to `MD_ADDR` in the other | That `table_server` is registered by the helper *both* `md_server.register_rpc()` and `web_server.js:55-57` call. Registering it in only one place works under the containerized endpoint and 404s everywhere else - the specific mistake §3.4's shape invites, and one no single-mode test can see |
 | <a id="test-17"></a>17 | **Collection DDL** - start N endpoint forks simultaneously against an empty database and assert `table_buckets`, `table_namespaces`, `table_pointers` and their unique partial indexes exist exactly once; start a fresh installation with `S3_TABLES_ENABLED=false` and assert none exists; disable and re-enable an installation holding tables and assert all three collections and their records survive and are served again | That racing `CREATE TABLE IF NOT EXISTS` and index creation from every fork (§5) converges, and that disabling the feature deletes nothing (§3.7). Same behaviour `md_store` has today, but these indexes are the correctness backstop for `CreateTable` and `RenameTable`, so it is worth pinning rather than inheriting on faith |
 | <a id="test-18"></a>18 | **Metadata integrity** - overwrite the current `metadata.json` over the S3 endpoint, then load and commit | That the `If-Match` read fails the request - load with `503`, commit with `409` and nothing committed - instead of serving or committing on unvalidated bytes (§3.3) |
-| <a id="test-19"></a>19 | **Worker memory** - a commit whose transform exceeds the worker heap limit, and concurrent commits at the 50 MB cap spread across every fork while ordinary S3 traffic runs | That heap exhaustion kills only the worker and fails the commit as `TransientFailure` (`409`), and that the per-fork budgets and admission limits reject excess with `429` before the forks together reach the pod limit (§8.3) |
+| <a id="test-19"></a>19 | **Worker memory** - commits to documents from 1 MB to the 50 MB cap; the six hostile shapes of §8.3 (a `statistics` entry dense in small values, a large array of empty elements, `properties` with a million tiny keys, 45 MB of tiny top-level fields, a 40 MB top-level key, a 40 MB integer as a `snapshot-id`); a document and a request at each parse cap; an expiry over ~800K escaped `snapshot-log` entries that all survive; an expiry of one snapshot from a history of distinct snapshots that fills the element cap; and concurrent commits at the 50 MB cap spread across every fork while ordinary S3 traffic runs | That the worker heap a commit needs stays within the heap derived from the caps, whatever the size of the document - the id set an expiry builds over the retained snapshots included; that every hostile shape ends in a commit or a `400`, never a dead worker or a dead process; that a clean worker OOM is `429`, or `409` under 1 MB of document and request; that the per-fork budgets and admission limits reject excess with `429` before the forks together reach the pod limit; and main-thread lag on a CPU-limited pod. Each case runs in a process of its own, so a regression that aborts fails one case and not the suite |
 | <a id="test-20"></a>20 | **Uninitialized tables** - AWS's catalog client creating a table (S3Tables `CreateTable` without metadata, then its own first commit); IRC `loadTable`, `tableExists` and `listTables` before that commit; a second "first" commit, and a first commit with a non-empty `metadata-log` or another `location`; a first commit forced to fail, followed by the client's `DeleteTable` with its version token; `DeleteTable` and `RenameTable` with a stale token | That the first-commit flow of §6.1.3 works before any append does, establishes the uuid once, and keeps the table invisible over IRC until then; that the client's cleanup delete succeeds, and a stale token fails `409` |
 | <a id="test-21"></a>21 | **Parent/child races and crashes** - `DeleteNamespace` racing `CreateTable` and a cross-namespace `RenameTable`, and `DeleteTableBucket` racing `CreateNamespace`, across forks; **two renames racing on one table** - a same-namespace rename against a cross-namespace one, followed by deletion of the emptied source namespace - and a `DeleteTable` racing a cross-namespace rename; then the same with the child killed right after its insert or move, and a `delete_table_bucket` killed after marking `deleting`; two overlapping `DeleteTableBucket` calls on one table bucket | Every interleaving and every crash point ends with no live child under a deleted parent (§6.1.2): the row lock serializes the two sides and a crash rolls the transaction back, so a failed rename leaves the table in its source namespace under its original name and a namespace created against a table bucket being deleted fails `TableBucketNotFound`. Two overlapping deletions converge on the same end state rather than interleaving, with no token and no lease. A rename or delete whose pointer moved meanwhile matches zero rows and fails `TableNotFound`, never writing its destination onto a pointer that has moved (§6.1.2). A child that loses to a delete which is then refused fails spuriously - rare, and a retry succeeds |
 
@@ -2650,7 +3366,7 @@ of every story, so item 14 spreads across them.
 | 4 | `s3_table_sdk` skeleton plus table-bucket, namespace and table CRUD | 3 | 5–7 d | 10, 11 |
 | 5 | Metadata engine: model, requirements, updates, allow-lists | - | 5–7 d | 7 |
 | 5b | Format version 3: `next-row-id` maintenance, `first-row-id` validation, upgrade initialization | 5 | 2–3 d | 8 |
-| 6 | Worker boundary: worker entry, pool, transfer protocol, death handling | 5 | 2–3 d | 9 |
+| 6 | Worker boundary: worker entry, host, transfer protocol, death handling | 5 | 2–3 d | 9 |
 | 7 | Commit path: `commit_table`, the swap, error semantics | 3,5,6 | 4–5 d | 12 |
 | 8 | IRC facade: routing, request/response shapes, error rendering | 1,4,7 | 4–5 d | 13, 14 |
 | 9 | S3Tables facade: routing, AWS shapes, pagination, full error model | 1,4,7 | 7–10 d | 15, 16 |
@@ -2675,7 +3391,9 @@ independent and parallelize immediately.
 | **`table_api` registered in one routing mode only** | §3.4 puts `table_server` on the `md` domain, which is `fcall` in the endpoint under `LOCAL_MD_SERVER=true` and `MD_ADDR` otherwise. Registering the service in `md_server.register_rpc()` but not beside the object services in `web_server.js` - or the reverse - produces a build that works in one deployment and 404s in the other, and neither single-mode CI run would notice. Table buckets now ride on this API too, so the blast radius is every catalog operation rather than the table ones | Register through the one helper both call, as `register_object_services()` already is; §12 test 16 runs the suite in both modes |
 | **The catalog record and the backing-bucket marker diverge** | §3.4 puts the table-bucket record in PostgreSQL and its backing bucket in `system_store`, each naming the other. A crash between the two writes, or a compensation that removes them in the wrong order, leaves a bucket whose owner is unclear - and the guards are what stand between that bucket and a `DeleteBucket` | Both create and delete remove the bucket before the record, so a crash leaves only a `provisioning`, `aborting` or `deleting` record, or a marked bucket whose record is provably gone, which the next create for that name clears (§6.4 rule 2); every completing or destructive step is gated on a state transition only one actor can win, so a creation and whatever tears it down cannot both act on one record, and no second creation ever adopts it (§6.1.3); the marker keeps the guards armed in every intermediate state. §12 test 12 injects a failure at each step, including the stalled-creation cases, and asserts on both stores |
 | **Commit throughput** | Commit rate, not table count, is what grows on these workloads (§3.2). It is bounded by PostgreSQL contention on `table_pointers` and by the per-table semaphore, and the partial-index risk above compounds it | The swap is issued from the endpoint fork (§3.4), so there is no single-process ceiling and the limit is a database question. Measure it during the preview, together with the index plans from the row above |
-| **Metadata size in the tail** | 50 MB of metadata costs roughly 954 MB resident in the worker; several concurrent large commits - on one fork, or spread across forks that each size themselves from the whole pod - could exceed the pod's memory limit, and that kills the endpoint process | Worker `resourceLimits` so heap exhaustion fails only the commit (`409`, definitely not committed); a per-fork budget carved from the pod (`S3_TABLES_MEM_FRACTION` of the fork's share) and a per-fork concurrency limit and bounded queue applied *before* buffering, rejecting excess with `429` (§8.3); reject documents over 50 MB as AWS does. §12 test 19 |
+| **Metadata size in the tail** | A commit at the 50 MB cap holds about 100 MB of buffers - the document and its successor. Several concurrent large commits could exceed the pod's memory limit, and that kills the endpoint process | A per-fork budget carved from the pod (`S3_TABLES_MEM_FRACTION` of the fork's share), split into a fixed worker heap, a fixed index reserve and a commit buffer budget metered in **bytes** and charged *before* either input is read; a commit that does not fit waits up to `S3_TABLES_ADMISSION_TIMEOUT_MS` and is then rejected with `429` (§8.3); reject documents over 50 MB as AWS does. §12 test 19 |
+| **The indexer is the only reader of the bytes it copies** | The large arrays are never parsed (§8.1), so `JSON.parse` never sees them. An indexer that accepts something `JSON.parse` rejects would copy malformed bytes into the next `metadata.json`, and every client would fail to load the table | The indexer is strict and the whole input is checked as UTF-8; a unit suite runs generated and malformed documents through the indexer and `JSON.parse` and requires the same verdict; the transform's output is compared byte for byte with a whole-document reference on the fixture commits |
+| **The parse caps are product limits** | One commit parses at most 1 MiB of a stored document and 1 MiB of request (§8.1). A commit cannot grow a table's top-level fields other than its large arrays - nearly all of it refs and properties - together past 512 KiB (about 4,000 refs), or add a schema over 512 KiB, and a `remove-snapshots` is limited to about 50,000 ids per request | The limits are far above ordinary use and are documented. They are config, and the worker heap is derived from them, so raising one is a memory decision and not a code change. A cap on value count instead of bytes would admit more for the same heap; not built |
 | **Metadata growth on streaming workloads** | Nothing expires snapshots automatically, and `metadata.json` grows on every commit. A minute-cadence table reaches AWS's 50 MB limit in roughly four months (§8.1) - at which point operations on it start failing | Honour `write.metadata.previous-versions-max`; document scheduled `expire_snapshots` as an operational requirement (§10). The engine already accepts `remove-snapshots`, so the remedy exists today and is a matter of telling users to use it |
 | **Orphan accumulation** | Nothing reclaims orphaned metadata files or dropped-table data; a client in a hot retry loop could generate many | Ship the two counters in §7.4; if the preview shows a real rate, pull maintenance work forward |
 | **Integer fidelity in metadata** | Snapshot ids are 63-bit and ~99.9% exceed JavaScript's safe integer range. A default JSON round trip rounds them silently, leaving the catalog self-consistent but disagreeing with the client-written Avro files | Every out-of-range integer kept as raw text; fields the engine computes on must be safe integers or the commit is rejected (§8.1); §12 test 10 |
@@ -2685,12 +3403,16 @@ independent and parallelize immediately.
 
 ## 15. Open questions
 
-- **Which encoding real clients sign.** The §3.6 reproduction shows NooBaa matches
-  neither single- nor double-encoding, so the fix is needed either way - but the
-  target must be pinned empirically. Iceberg's SigV4 support has moved
-  (`rest.sigv4-enabled` is deprecated in favour of `rest.auth.type=sigv4`), and the
-  AWS SDK's double-encoding default for non-S3 services was not verified from a
-  primary source here.
+- ~~**Which encoding real clients sign.**~~ **Answered by
+  [Spike A](spike-a-sigv4-findings.md)** (2026-09-25): all four clients measured - the
+  `aws s3tables` CLI, PyIceberg 0.12.0, Iceberg Java 1.11.0 and the AWS SDK JS v3 - sign the
+  double-encoded, dot-and-empty-segment-normalized wire path, with `%2F` preserved as
+  `%252F`. No disagreement, so no per-client tolerance. Iceberg 1.11.0 does deprecate
+  `rest.sigv4-enabled` in favour of `rest.auth.type=sigv4`, but both spellings load the same
+  `RESTSigV4AuthManager` and sign identically, and the signing name and region keep the same
+  property names (`rest.signing-name`, `rest.signing-region`). The spike found two further
+  defects §3.6 now records: the canonical query string, and Iceberg Java's base64
+  `x-amz-content-sha256`. 31 replayable fixtures are committed for [test 6].
 - **The exact set of S3 object operations AWS supports on table data.** AWS states
   that "[S3 Tables supports Amazon S3 API operations such as `GetObject` and
   `PutObject`](https://docs.aws.amazon.com/AmazonS3/latest/API/developing-s3-tables-APIs.html)",
@@ -2722,14 +3444,20 @@ independent and parallelize immediately.
   map serves generic Iceberg clients; narrowing to `owner` is AWS parity. Neither
   affects correctness, and what AWS does with properties a client sends anyway - ignore
   or reject - was not tested.
-- **The exact spelling clients round-trip for `location` and `metadata-log`.** §6.1.4
-  compares the document's `location` with the assigned one, and the last `metadata-log`
-  entry with the stored `metadata_location`, literally (§6.1.1). §3.3 writes the
-  assigned location with a trailing `/`; Iceberg conventionally stores `location`
-  without one. If AWS's catalog client library returns `warehouseLocation` with a
-  different spelling, every `UpdateTableMetadataLocation` fails `400`. Spike B
-  establishes what the library sends; the comparison rule is settled against that, not
-  assumed.
+- ~~**The exact spelling clients round-trip for `location` and `metadata-log`.**~~
+  **Answered by [Spike B](spike-b-aws-catalog-findings.md)** (2026-09-28), and it changed
+  the design. AWS's catalog client library was driven through `CreateTable` without
+  metadata and two commits against a stateful stub, with the metadata files read back out
+  of a real NooBaa bucket, under a `warehouseLocation` assigned both with and without a
+  trailing `/`. **It never round-trips the slash**: `location` came back stripped both
+  times, so §3.3 now assigns the stripped form and §6.1.4's comparison stays literal. The
+  `metadata-log` entry matched the stored `metadata_location` byte for byte, and the first
+  commit's log was empty, so that half needed no change. The same run confirmed that
+  neither the library nor the CLI validates the ARN client-side - a well-formed ARN, an
+  empty region and account, and a bare name were all sent - that `s3tables.endpoint` is
+  honoured unconditionally, that the signing region comes from the client rather than the
+  ARN, and that a rejected first commit makes the library issue `DeleteTable` with the
+  version token, which is what story 16 relies on.
 - **Catalog configuration content.** The prototype returned empty defaults and
   overrides and clients were satisfied; whether Spark or Trino need specific values
   was not tested.

@@ -28,7 +28,8 @@ Short, time-boxed investigations whose findings unblock a story. Details in
   ARN in the path ([§3.6], [§15]). Blocks story 2.
 - **[Spike B: AWS catalog client library ARN check](#spike-b-aws-catalog-client-library-arn-check)** -
   point it at a stub endpoint, issue one `CreateNamespace`, confirm which ARN shapes
-  the SDK lets through ([§3.5], [§14]). Blocks story 15.
+  the SDK lets through ([§3.5], [§14]). Blocks stories 15 and 17, and settles story 16's
+  version-token requirement.
 
 ## Overview
 
@@ -236,13 +237,18 @@ core release that contains every story above - never before.
 ### Metadata engine
 
 **7. Metadata engine core (v2)**
-- Scope: `table_metadata.js` and `commit_engine.js` ([§8.1]) - document model,
-  initial metadata, requirements, updates, allow-lists; `S3_TABLES_MAX_FORMAT_VERSION`,
+- Scope: `s3_tables_table_metadata.js` and `s3_tables_commit_engine.js` ([§8.1]) - document model,
+  initial metadata, requirements, updates, allow-lists; the semantic error set of the
+  [§7.3] table, which story 10 consumes rather than defines - the engine already has to
+  throw `InvalidRequest`, `UnsupportedOperation`, `RequirementFailed` and
+  `MetadataIntegrity`, so the set is introduced complete here;
+  `S3_TABLES_MAX_FORMAT_VERSION`,
   introduced here at **2** and raised to 3 by story 8 ([§8.2]); lossless JSON for every
   out-of-range integer, with computed fields required to be safe integers; metadata-log
   trimming (`write.metadata.previous-versions-max`); format-version cap on version
   rises ([§8.2]); `write.data.path` / `write.metadata.path` checks on `set-properties`
-  and `set-location` refused unless unchanged ([§6.4] rule 3); 50 MB cap.
+  and `set-location` refused unless unchanged ([§6.4] rule 3); the 50 MB size limits -
+  never write what cannot be read, and no growth over the cap ([§8.1]).
 - Done when: pure unit tests cover the [§8.1] v2 constants and [test 10].
 
 **8. Format v3 row lineage**
@@ -253,10 +259,10 @@ core release that contains every story above - never before.
 - Done when: [test 15] and the v3 part of [test 10] pass.
 
 **9. Metadata engine worker**
-- Scope: `commit_worker.js` and `engine.js` ([§8.3]) - lazy per-fork worker with a
-  heap limit, transferred buffers, pending map, worker death rejects all pending as
-  retryable, per-fork concurrency limit with a bounded queue, all sized from the fork's
-  share of the pod's memory (`S3_TABLES_MEM_FRACTION`).
+- Scope: `s3_tables_commit_worker.js` and `s3_tables_commit_worker_host.js` ([§8.3]) - lazy per-fork worker with a
+  fixed heap limit, transferred buffers, one request dispatched at a time, worker death
+  rejects the dispatched request as retryable, per-fork byte budget with a bounded wait,
+  all sized from the fork's share of the pod's memory (`S3_TABLES_MEM_FRACTION`).
 - Done when: death and backlog-rejection tests and the worker half of [test 19] pass;
   the main thread
   never parses.
@@ -264,7 +270,8 @@ core release that contains every story above - never before.
 ### SDK
 
 **10. `s3_table_sdk`: skeleton, authorization, table buckets, namespaces**
-- Scope: per-request SDK and semantic error classes ([§6], [§6.4] rule 4); [§9]
+- Scope: per-request SDK, consuming story 7's semantic error module ([§6], [§6.4]
+  rule 4); [§9]
   action map through `authorize_request_iam_policy_impl(..., 's3tables')` plus the
   table-bucket ownership check; `get_catalog_config`; table-bucket CRUD (delete marked
   `deleting` inside the transaction that counts namespaces, and refused while any
@@ -300,9 +307,10 @@ core release that contains every story above - never before.
 
 **13. IRC facade: config, namespaces, tables**
 - Scope: `{prefix}` parsing - permissive in, canonical out ([§3.5]); `getConfig`, all
-  namespace and table operations except `updateTable`; `IcebergErrorResponse`
-  rendering ([§7.3]); AWS dialect behaviours - multi-level namespace 400, views 501,
-  drop without purge 400 ([§9]).
+  namespace and table operations except `updateTable`; request validation against the
+  pinned Iceberg REST spec, for every IRC body including `updateTable`'s ([§3.8]);
+  `IcebergErrorResponse` rendering ([§7.3]); AWS dialect behaviours - multi-level
+  namespace 400, views 501, drop without purge 400 ([§9]).
 - Done when: PyIceberg creates, loads, lists, renames and drops over the wire.
 
 **14. IRC facade: `updateTable`**
@@ -362,7 +370,18 @@ they unblock, where they become test fixtures.
 
 ### Spike A: SigV4 encoding capture
 
-*Blocks: story 2 · Design: [§3.6], [§15] · Time-box: 1-2 days*
+*Blocks: story 2 · Design: [§3.6], [§15] · Time-box: 1-2 days ·
+**Done 2026-09-25 - results in [Spike A findings](spike-a-sigv4-findings.md)***
+
+**Result:** all four clients measured sign the same canonical URI - remove dot and empty
+path segments, then URI-encode the already-encoded wire path a second time, so `%2F` survives
+as `%252F`. No disagreement, so no tolerance mechanism. The spike also found two defects
+beyond the path: the canonical query string must be the wire bytes verbatim, and Iceberg
+Java's `x-amz-content-sha256` is base64 while the signature covers the hex digest. 31
+fixtures are committed unwired under `signature_test_suite/s3tables/`,
+`src/tools/sigv4_capture_server.js` is the stub, reusable for Spike B, and the validated
+prototype of story 2's change is
+[`spike-a-story2-prototype.diff`](spike-a-story2-prototype.diff).
 
 Goal: pin the exact canonical URI real clients sign when a percent-encoded table-bucket
 ARN appears in the path, so story 2 targets the right encoding instead of guessing.
@@ -387,7 +406,37 @@ Done when:
 
 ### Spike B: AWS catalog client library ARN check
 
-*Blocks: stories 15 and 17 · Design: [§3.5], [§6.1.4], [§14], [§15] · Time-box: half a day*
+*Blocks: stories 15 and 17 · Design: [§3.5], [§6.1.4], [§14], [§15] · Time-box: half a day ·
+**Done 2026-09-28 - results in [Spike B findings](spike-b-aws-catalog-findings.md)***
+
+**Result, and it changed the design.** AWS's catalog client library **never round-trips a
+trailing slash** on the table location: run against a stub assigning `warehouseLocation`
+both with and without one, the `location` in its `metadata.json` came back stripped both
+times. [§3.3] assigned the slashed form, and [§6.1.4] compares literally, so every
+`UpdateTableMetadataLocation` would have failed `400`. [§3.3], [§6.1.4] and [§6.2] now
+assign and compare the stripped form. The `metadata-log` entry matched the stored
+`metadata_location` byte for byte and the first commit's log was empty, so that comparison
+needed no change.
+
+Everything else came back clean. Neither the library nor the `aws s3tables` CLI validates
+the ARN client-side - a well-formed ARN, an empty region and account, and a bare table
+bucket name were all sent unchanged - so [§3.5]'s permissive parser is reachable and the
+well-formed placeholder stays the documented shape for a different reason than [§3.5] gave.
+`s3tables.endpoint` is honoured unconditionally, and the signing region comes from the
+client, never from the ARN. Every capture matched Spike A's canonical rule and not NooBaa's
+current one, so story 2's fix covers this client with nothing added: 8 of 9 new fixtures
+fail on `master` and the suite runs 262 passing, 0 failing with Spike A's prototype
+applied.
+
+Two things the spike found that the design did not ask for: a rejected first commit makes
+the library issue `DeleteTable` carrying the version token - confirming story 16's
+requirement from the client side, and leaving an orphaned `metadata.json` ([§7.4]) - and
+`GetTableMetadataLocation` must echo the stored metadata location byte for byte, because
+the library compares it against its own base location client-side and fails the commit on
+any difference.
+
+`src/tools/s3tables_stub_server.js` is the stateful stub, and 9 fixtures are committed
+unwired under `signature_test_suite/s3tables/awscatalog/`.
 
 Goal: confirm that AWS's S3 Tables catalog client library, and the AWS SDK beneath it,
 will actually send requests for the ARN shapes the design accepts, before the S3Tables
@@ -451,19 +500,33 @@ Acceptance criteria:
 
 *Depends on: 1, [Spike A](#spike-a-sigv4-encoding-capture) · Design: [§3.6], [§15]*
 
-Work:
-- Pin, from the spike, the path encoding real clients sign for ARN-bearing URLs.
-- Add a canonical-path rule for the `s3tables` signing service that keeps encoded
-  slashes intact and applies the non-S3 SigV4 encoding rule.
+Work, all three pinned by [Spike A](spike-a-sigv4-findings.md) - keyed on
+`service === 's3tables'` and nothing else, since the `aws4_testsuite` fixtures sign a service
+literally named `service` and expect the single-encoded form. The spike's validated prototype
+of the first two is [`spike-a-story2-prototype.diff`](spike-a-story2-prototype.diff) - a
+starting point, not a finished patch: the `SPIKE A PROTOTYPE` markers come out, and the
+payload-hash rule belongs wherever the TABLES listener sets `req.content_sha256_sig`, not
+only in the test harness.
+- Canonical path: do not collapse `%2F` and do not `decodeURI`; return
+  `path.posix.normalize(<raw wire path>)` from `pathname()` and let the SDK signer's single
+  `uriEscapePath()` produce the double-encoded result.
+- Canonical query string: sort the wire pairs and emit them verbatim, decoding nothing.
+- Payload hash: use the hex SHA-256 of the body whenever `x-amz-content-sha256` is not a
+  lowercase 64-char hex digest and not one of the payload markers `UNSIGNED-PAYLOAD` or
+  `STREAMING-AWS4-HMAC-SHA256-PAYLOAD` (Iceberg Java sends base64 while signing hex), and do not
+  reject a non-hex header as `InvalidDigest`. Without this every commit from Spark fails.
+- Wire the spike's fixtures in with one line:
+  `add_tests_from(path.join(SIG_TEST_SUITE, 's3tables'), '.sreq');`
 - Authenticate every request on the TABLES listener with SigV4 (signing name
   `s3tables`), resolving the caller the same way the S3 endpoint does. No OAuth, no
   anonymous access.
 
 Acceptance criteria:
-- [test 6]: requests from PyIceberg and the `aws s3tables` CLI carrying a
-  percent-encoded table-bucket ARN in the path authenticate.
+- [test 6]: all 31 committed `signature_test_suite/s3tables/` fixtures pass - real captures
+  from the `aws s3tables` CLI, PyIceberg, Iceberg Java and the AWS SDK JS v3, plus synthetic
+  dot-segment, empty-segment and query-string probes.
 - A wrong key or a tampered path is rejected with a signature error.
-- Existing S3 and vector signature tests pass unchanged.
+- Existing S3 and vector signature tests pass unchanged (222 pre-existing fixtures).
 
 ### 3. Operator wiring (noobaa-operator)
 
@@ -618,6 +681,11 @@ Work:
   encryption setting, creation time), namespaces (table bucket, name, properties) and
   table pointers (table bucket, namespace name, name, metadata location, metadata ETag,
   version token, table uuid, kind).
+- **Consider a `metadata_size` field on the pointer**, written by the same swap that
+  writes the location and the ETag - it knows the size of the document it just wrote.
+  Story 12's admission needs the current document's size *before* fetching it
+  ([§8.3]), and without this it costs a `read_object_md` on every commit. Cheap to add
+  while the schema is unwritten; a migration later.
 - Add unique partial indexes: table-bucket name per system, namespace name per table
   bucket, table name per namespace name. Key the pointer on
   `{table_bucket, namespace_name, name}`, so a table is found in one indexed lookup
@@ -692,7 +760,17 @@ Acceptance criteria:
 
 *Depends on: - · Design: [§6.4], [§8.1], [§8.2]*
 
+> **Changed after this story was delivered.** The text below is the story as it was
+> implemented and merged: the engine parses the whole document and mutates the parsed
+> object. Story 9 replaces that with a partial parse - see
+> [Partial parse of the metadata document](#partial-parse-of-the-metadata-document).
+> What an update or a requirement *means* is unchanged; how the document is read and
+> written is not what this text describes any more. [§8.1] has the current design.
+
 Work:
+- Introduce the complete semantic error set of the [§7.3] table, protocol-neutral - no
+  HTTP status, since each facade renders the same error twice. The engine is the first
+  code that must throw these, so it owns the module; story 10 consumes it.
 - Operate on the parsed metadata document directly, with no typed model, so fields the
   engine does not know survive a commit.
 - Build initial metadata for a new table from schema, partition spec, sort order and
@@ -717,18 +795,28 @@ Work:
   value as a bad request ([§6.4] rule 3).
 - Add `S3_TABLES_MAX_FORMAT_VERSION` with the interim value **2**, and enforce it on
   every version rise (creation and upgrade) - never on commits to a table already above
-  it - together with a 50 MB document limit. The key lives with the engine that reads
-  it, so this story needs nothing from story 1. Story 8 raises the default to 3, since
+  it - together with the two independent metadata size limits:
+  `S3_TABLES_MAX_METADATA_PARSE_BYTES` (50 MB), the most the catalog reads or writes,
+  and `S3_TABLES_MAX_METADATA_BYTES` (50 MB), a growth cap - a larger document is
+  written only if it did not grow. A table over a lowered cap cannot grow, and expiry
+  brings it back ([§8.1]). Size-check a new table's first document the same way
+  (`serialize_initial_metadata`). The keys are added here, so this story needs nothing from story 1,
+  but the engine does not read them: it requires no `config.js`, and the caller passes
+  them in the commit context (story 11). Story 8 raises the default to 3, since
   that story is what makes 3 valid: until it lands, a client asking for v3 gets a clean
   bad request instead of a v3 table with no `next-row-id` ([§8.2]).
-- Keep the engine free of I/O.
+- Keep the engine free of I/O, requiring nothing beyond node builtins and its own
+  modules - not even `config.js`, whose loading has side effects of its own.
 
 Acceptance criteria:
 - Unit tests cover every requirement and update type, including the §8.1 v2
   constants: sort order id 1, `last-partition-id` 999, null `assert-ref-snapshot-id`
   meaning "ref must not exist", and `add-snapshot` not moving `main`.
-- [test 10]: a snapshot id above 2^53 round-trips byte-identical and matches the
-  manifest-list filename.
+- [test 10], byte-identity half: a snapshot id above 2^53 round-trips byte-identical
+  through parse, apply and serialize, asserted on the serialized text rather than on a
+  parsed Number; and an `assert-ref-snapshot-id` that only *rounds* to the stored id
+  fails. The other half - that the stored id matches the manifest-list filename - needs
+  a real client artifact, so it belongs to the client matrix (story 19).
 - An out-of-range sequence number is rejected as a bad request.
 - A `set-location` to a different location is rejected; to the same location it is a
   no-op.
@@ -781,30 +869,108 @@ Work:
   size everything from the fork's share of the pod: the container memory limit divided
   by the fork count, of which that fraction goes to the worker heap and in-flight commit
   buffers and the rest stays with ordinary S3 work ([§8.3]).
-- Start the worker with a heap limit sized from that budget and the worst-case
-  document, so heap exhaustion terminates only the worker.
+- Start the worker with a fixed heap limit, derived from the parse caps of [§8.1] and
+  not from any document; reserve the index beside it, and give what is left of the
+  budget to commit buffers. On a small budget shrink the heap and the caps together
+  ([§8.3]).
 - Pass bytes in and out, transferring buffers rather than copying; the main thread
   never parses metadata.
 - Return the serialized document plus the few header fields the caller needs.
 - Correlate concurrent requests to their responses.
-- On worker error or exit - including running out of heap - fail every pending request
-  as a transient, definitely-not-committed failure and start a fresh worker on the next
-  commit.
-- Add admission control: a per-fork limit on concurrent transforms and a bounded
-  queue, sized so in-flight buffers plus worker heap stay inside the fork's budget,
-  applied before the request body is buffered, rejecting excess as throttled (`429`).
+- Dispatch one request at a time. On worker error or exit, fail the dispatched request
+  as a definitely-not-committed failure - transient, or throttled when it ran out of
+  heap on 1 MB or more of document and request - and run the queue on a fresh worker.
+- Add admission control: a per-fork byte budget for commit buffers, charged once -
+  both inputs and the bound on the output - before either input is read. A
+  commit that does not fit waits up to `S3_TABLES_ADMISSION_TIMEOUT_MS` and is then
+  rejected as throttled (`429`); one that arrives while a whole budget already waits
+  is rejected at once.
+- Give every dispatched transform a deadline (`S3_TABLES_TRANSFORM_TIMEOUT_MS`): past
+  it, terminate the worker and fail the commit as transient on the worker's exit.
+
+#### Partial parse of the metadata document
+
+*Reworks story 7's document handling · Design: [§8.1], [§8.3]*
+
+Story 7's engine parses the whole document. Building the worker showed that this
+cannot be made safe: the heap a parse needs follows the number of JSON values and not
+the bytes, and a worker's heap limit does not contain an overrun. So this story
+changes how the engine reads and writes the document, and leaves every handler's
+meaning as story 7 defined it.
+
+Work:
+- Index the document's bytes in one strict pass (`s3_tables_json_index.js`), as strict
+  as `JSON.parse`, and check the input as UTF-8: the indexer is the only reader of the
+  bytes the writer copies.
+- Keep `snapshots`, `snapshot-log`, `metadata-log`, `statistics`,
+  `partition-statistics` and `schemas` as lists of byte ranges, each element with the
+  scalars the engine reads from it. A raw list answers `find`, `filter`, `map`, `push`
+  and iteration as an array does, so the handlers keep their code.
+- Parse any other top-level field only when a handler reads it.
+- Write the output by copying every unchanged range and serializing only what was
+  parsed or added (`s3_tables_raw_document.js`).
+- Add and enforce the three parse caps - `S3_TABLES_MAX_PARSED_BYTES` (1 MiB),
+  `S3_TABLES_MAX_COMMIT_BYTES` (1 MiB) and `S3_TABLES_MAX_RAW_ELEMENTS` (1,000,000) -
+  passed in the commit context like the other limits.
+- Check on write every limit a document is read under: the top-level fields other than
+  the large arrays - copied or parsed - together against half the parsed cap, an element the commit wrote against the other half, the large arrays
+  against the element cap, the top-level field count, and the nesting depth of every
+  value the commit serialized. Apply the same checks to a new table's first document.
+- Limit what the index keeps per top-level field: at most 1,024 fields, and keys of at
+  most 1,024 bytes, refused before a key is decoded.
+- Keep the v3 upgrade's key reordering ([§8.2]) working without parsing the fields it
+  moves.
 
 Acceptance criteria:
-- Killing the worker mid-transform fails in-flight requests as retryable, and the next
-  commit succeeds.
-- [test 19], worker half: a transform exceeding the heap limit kills only the worker and
-  fails as retryable, and load beyond the admission limit is rejected rather than
-  queued. The integrated half - concurrent commits at the 50 MB cap, spread across every
-  fork while ordinary S3 traffic runs - needs the commit path and belongs to story 12.
-- Load beyond the limit is rejected rather than queued without bound.
+- Story 7's unit tests pass with their assertions unchanged.
+- The transform's output is byte-identical to a whole-document parse and serialize on
+  the fixture commits, for a compact input.
+- The indexer and `JSON.parse` give the same verdict on generated and malformed
+  documents.
+- A field no update reads is not parsed, and reaches the output byte for byte.
+- A document or a request over a cap is refused as a bad request, and no commit
+  writes a document that a later commit would refuse to open.
+
+**Four things the story learned by building it; [§8.3] records each with its
+measurement.**
+
+- **`resourceLimits` does not reliably contain a heap overrun.** When one native
+  `JSON.parse` fills the heap, V8 aborts the whole process instead of the worker. No
+  estimate from a document's size prevents that, because heap need follows the number
+  of JSON values and not the bytes. So the transform never makes a large parse: the
+  caps of [§8.1] bound every one, and the heap is sized from the caps.
+- **Admission charges bytes, once, before the request body or the document is read** -
+  not a count of transforms. The document's size comes from `read_object_md` and the
+  body's from `Content-Length`, so the reservation precedes both allocations; charging
+  afterwards reports on the peak instead of bounding it. This puts admission in
+  `s3_table_sdk` rather than the facade. The wait is bounded by the semaphore's own timeout, as
+  `object_io` uses it, and its depth by the charges waiting: a commit that would take
+  them past one budget is refused at once (`429`) instead of queueing.
+- **Only the dispatched request fails on a worker death.** One request is in the worker
+  at a time, so the queue - never posted - runs on a fresh worker.
+- **A five-minute idle timeout** returns a grown worker heap to the pod.
+
+Acceptance criteria:
+- Killing the worker mid-transform fails the dispatched request as retryable, leaves
+  queued requests to a fresh worker, and the next commit succeeds. So does a transform
+  that runs past its deadline, and its reservation ends only after its worker is gone.
+- [test 19], worker half: the heap a commit needs stays within the derived heap,
+  whatever the size of the document, an expiry over a long retained history included;
+  each hostile shape of [§8.3] ends in a commit or a bad request, never a dead worker
+  or a dead process; load beyond the byte budget waits for the admission timeout
+  and is then rejected; and load beyond one budget of waiters is rejected without
+  waiting. The integrated half - concurrent commits at the 50 MB cap, spread across
+  every fork while ordinary S3 traffic runs - needs the commit path and belongs to
+  story 12.
+- A size that is not a number is refused as a programming error, never charged a
+  default.
 - Main-thread event-loop lag stays in the low tens of milliseconds while a 50 MB
   document is transformed.
 - Worker output is identical to running the engine directly.
+- Admission releases its reservation however the commit ends - returned, thrown or
+  rejected. That the commit was admitted at all is the caller's contract, not something
+  the host checks: a token proving it was tried and removed as more ceremony than value,
+  since the only callers are the two commit paths and a token is forgeable anyway.
 
 ### 10. `s3_table_sdk`: skeleton, authorization, table buckets, namespaces
 
@@ -813,10 +979,10 @@ Acceptance criteria:
 Work:
 - Add the shared logic layer used by both facades, constructed per request with the
   authenticated caller.
-- Define the semantic error set exactly as the [§7.3] table lists it - invalid
+- Use the semantic error set story 7 introduced - exactly the [§7.3] table: invalid
   request, unsupported, access denied, not found, already exists, not empty, commit
   conflict, requirement failed, transient failure, metadata integrity, throttled,
-  commit state unknown; facades render it.
+  commit state unknown. This story adds no error class of its own; facades render them.
 - Authorize every operation once, here: map each to its `s3tables:` action(s) per
   [§9] and evaluate through the existing IAM policy engine, with table resources named
   by table id (`<table-bucket>/table/<table-id>`, [§3.5]).
@@ -867,9 +1033,21 @@ Acceptance criteria:
 *Depends on: 7, 10 · Design: [§3.3], [§6.1], [§6.2], [§6.4]*
 
 Work:
+- Build the engine's commit context for every create and commit: backing bucket, table
+  id, assigned location, the previous metadata location, the three limits read
+  from `config` (`S3_TABLES_MAX_FORMAT_VERSION`, `S3_TABLES_MAX_METADATA_BYTES`,
+  `S3_TABLES_MAX_METADATA_PARSE_BYTES`) on the main thread, and the three parse caps
+  (`max_parsed_bytes`, `max_commit_bytes`, `max_raw_elements`) from the commit worker
+  host's instance, as it scaled them to the worker heap - not from `config` ([§8.1]).
+  The host overwrites the caps on every transform it dispatches, but create table
+  serializes on the main thread: a first document written under the unscaled `config`
+  caps could be one the worker cannot read on a small pod.
 - Create table: validate the name, allocate the table id, derive the location from
-  the backing bucket and table id, build initial metadata through the engine, write the
-  first `metadata.json`, insert the pointer with that object's ETag. Reject staged
+  the backing bucket and table id - `s3://<backing-bucket>/<table-id>`, **no trailing
+  slash** ([§3.3]), the one spelling every client round-trips
+  ([Spike B](spike-b-aws-catalog-findings.md)) - build initial metadata through the engine and
+  serialize it with `serialize_initial_metadata`, which applies the size limits,
+  write the first `metadata.json`, insert the pointer with that object's ETag. Reject staged
   creation, a requested `location` other than the derived one, and write paths
   outside the location.
 - Create table without a schema (an S3Tables `CreateTable` with no metadata): insert
@@ -925,6 +1103,33 @@ Work:
   conditional on the stored ETag, transform in the worker, write a new uniquely named
   `metadata.json`, swap on the version token - storing the new file's ETag with the
   new location.
+- **Take admission before reading the request body or fetching the document**
+  ([§8.3]): read the current document's size - `read_object_md`, or the pointer record
+  if story 6a adds a size column - add the body's `Content-Length`, or the request
+  body limit when there is none, and charge the engine's byte budget with twice the
+  sum - the output is at most as large as both inputs together.
+  Then read the body through the reader the facade passed in, and fetch the document,
+  both *inside* the reservation. Reserving after a read bounds nothing, because the
+  buffer already exists. The whole commit runs inside the host's `admit(bytes, fn)`,
+  which releases however `fn` exits and throws on a size that is not a number.
+- **Enforce the request body limit** (`S3_TABLES_MAX_COMMIT_BYTES`, [§8.1]) in the
+  reader, and decide whether the facade's shape validation may parse a body of that
+  size on the main thread or moves into the worker ([§8.3]).
+- **Bound the body read in time** ([§8.3]). The reservation is held through the read,
+  and the only bound today is the endpoint's 300 s `requestTimeout`. Add a deadline of
+  its own (a new `S3_TABLES_BODY_READ_TIMEOUT_MS`, no longer than the admission
+  timeout) that fails the read, so `admit()` releases. Test a client that stalls
+  mid-body and one that disconnects: both release the reservation.
+- **Read the pointer again once admitted** ([§8.3]). The commit may have waited up to
+  the admission timeout, and the pointer may have moved. Decide here what a moved
+  pointer means - start over with the new size, or fail as a commit conflict - and
+  where the per-table serialization below sits relative to admission.
+- **Decide where the admission semaphore belongs.** Story 9 left it in `s3_tables_commit_worker_host.js`,
+  beside the heap limit it is carved from, while every caller is here in the SDK. The
+  alternative is to extract sizing, semaphore and both admission checks into their own
+  module that the host and the SDK each consume. This story is the first real call
+  site, so it is the one that can judge: if `commit_table` reads naturally with the
+  budget as its own collaborator, move it; the pieces move as a unit.
 - Serialize commits to the same table within a fork, so same-fork races fail before
   writing an orphan.
 - Classify every failure per the [§7.2] table. On a commit, `500` only for an
@@ -958,16 +1163,36 @@ Acceptance criteria:
 
 ### 13. IRC facade: config, namespaces, tables
 
-*Depends on: 2, 11 · Design: [§3.5], [§6.1], [§7.3], [§9]*
+*Depends on: 2, 11 · Design: [§3.5], [§3.8], [§6.1], [§7.3], [§9]*
 
 Work:
 - Serve the IRC protocol under both `/iceberg/v1` and `/v1`.
+- Validate request shape against the Apache Iceberg REST OpenAPI spec, pinned to one
+  Iceberg release ([§3.8]):
+  - Add a generator script that reads the spec at a release tag and writes the schemas
+    reachable from the routed operations as JSON with sorted keys, under a header
+    recording the tag, its commit, the source file's SHA-256 and the generator version.
+    Commit its output; nothing reads YAML at runtime.
+  - One validator for every IRC operation, driven by the spec's `paths` section: the
+    four request bodies (`CreateNamespaceRequest`, `CreateTableRequest`,
+    `RenameTableRequest`, `CommitTableRequest`) and the query parameters. Story 14
+    calls it for `updateTable`; nothing more is needed there.
+  - Pick the update and requirement schema by `action` / `type` rather than through
+    the spec's `anyOf` and `discriminator`. An unknown action or type is
+    `UnsupportedOperation`, any other failure `InvalidRequest` - both 400.
+  - Check every schema against the Java `MetadataUpdateParser` and request parsers of
+    the pinned release; where the spec is stricter than the parser, follow the parser.
+  - Pin the same release as the reference image of the differential conformance test
+    (story 18).
 - Parse `{prefix}` permissively (a percent-decoded table-bucket ARN with optional
   region and account, or a bare name) and echo a well-formed ARN.
 - Implement config, namespace (list, create, load, exists, drop) and table (list,
   create, load, exists, drop, rename) operations - all of AWS's IRC profile except
   `updateTable`.
 - Use Iceberg request and response shapes, including pagination tokens.
+- Enforce a request size limit on `createTable` before buffering the body, as story 14
+  does for `updateTable`: its schema and properties become the table's first metadata
+  document ([§8.1]).
 - Render semantic errors as Iceberg error responses per [§7.3].
 - Apply AWS dialect behaviours: staged creation, drop without purge and multi-level
   namespaces return 400; views return 501; metadata over 50 MB returns 400.
@@ -977,6 +1202,12 @@ Acceptance criteria:
   lists, loads, renames and drops namespaces and tables.
 - `/iceberg/v1` and `/v1` behave identically.
 - Error bodies match the Iceberg REST spec's shape.
+- A malformed body for each of the four operations returns 400 naming the failing
+  field; a well-formed request every PyIceberg operation sends passes.
+- A test fails when the spec's update actions and requirement types differ from the
+  engine's dispatch tables, so a spec bump cannot add an action silently.
+- Regenerating from the pinned tag reproduces the committed JSON byte for byte.
+- An oversized `createTable` body is refused before it is buffered.
 
 ### 14. IRC facade: `updateTable`
 
@@ -988,6 +1219,10 @@ Work:
 - Render commit outcomes: conflict, transient failure and metadata integrity failure
   409, throttled 429, unknown state 500, unknown action 400 - never 503.
 - Enforce the request size limit before buffering the body.
+- Do not read `updateTable`'s body in the facade. Verify SigV4 from the headers
+  ([§3.6]), then pass the SDK a reader that reads the body as bytes, stops at the
+  size limit, checks the digest against the signed payload hash and validates the
+  shape ([§3.8]). The SDK calls it once the commit is admitted ([§8.3]).
 
 Acceptance criteria:
 - A full PyIceberg lifecycle passes: create, append, scan, append, add column, set
@@ -1002,7 +1237,11 @@ Acceptance criteria:
 *Depends on: 2, 10, [Spike B](#spike-b-aws-catalog-client-library-arn-check) · Design: [§3.5], [§7.3], [§10]*
 
 Work:
-- Route S3Tables REST operations, including percent-encoded ARNs in paths.
+- Route S3Tables REST operations, including percent-encoded ARNs in paths. The ARN is one
+  non-greedy path segment, so its colons and its single slash arrive percent-encoded;
+  [Spike B](spike-b-aws-catalog-findings.md) confirmed both AWS clients send a well-formed
+  ARN, one with an empty region and account, and a **bare table bucket name** without
+  validating any of them, so [§3.5]'s permissive parser is on the hot path from day one.
 - Use AWS JSON shapes and continuation-token pagination.
 - Map semantic errors to AWS exception types per [§7.3], in the form AWS SDKs parse.
 - Implement `CreateTableBucket`, `GetTableBucket`, `ListTableBuckets`,
@@ -1015,6 +1254,8 @@ Acceptance criteria:
 - Encryption reads back `AES256`; setting `aws:kms` fails with a clear error.
 - Deferred operations fail cleanly in the CLI.
 - Listing pages correctly across more than one page.
+- All three ARN shapes reach the same table bucket, and the response echoes the
+  well-formed shape ([§3.5]).
 
 ### 16. S3Tables facade: namespaces and tables
 
@@ -1029,7 +1270,14 @@ Work:
 - Honour the optional version token AWS defines on `DeleteTable` and `RenameTable`:
   when given, the operation is conditional on it, and a mismatch fails as
   `ConflictException` ([§6.1.5]). AWS's catalog client relies on this to delete a table
-  whose first commit failed.
+  whose first commit failed - [Spike B](spike-b-aws-catalog-findings.md) observed exactly
+  that: a rejected first commit produced
+  `DELETE /tables/{arn}/{ns}/{name}?versionToken=<the CreateTable token>`.
+- Return the stored metadata location from `GetTableMetadataLocation` **byte for byte**.
+  AWS's catalog library compares it against its own base location client-side and throws
+  `CommitFailedException` on any difference, so normalizing the string on the way out -
+  stripping a slash, re-encoding, canonicalising the scheme - breaks every commit after
+  the first ([Spike B](spike-b-aws-catalog-findings.md)).
 
 Acceptance criteria:
 - The `aws s3tables` CLI drives namespace and table lifecycle.
@@ -1057,7 +1305,10 @@ Work:
   metadata is rejected with a bad request, although AWS accepts it.
 - Validate the document with the same checks as the IRC path: table uuid, `location`
   equal to the assigned location, write paths, v3 row-lineage invariants - under the
-  same size limit and in the worker.
+  same size limit and in the worker. The `location` comparison is literal against the
+  assigned location **without a trailing slash** ([§3.3]); that is the spelling AWS's
+  catalog library writes back whatever the server assigned
+  ([Spike B](spike-b-aws-catalog-findings.md)).
 - Accept the first commit of an uninitialized table ([§6.1.3]): the same checks except
   that the document's `table-uuid` is established rather than matched - the swap
   stores it - and its `metadata-log` must be empty instead of naming a predecessor.
@@ -1080,8 +1331,10 @@ Acceptance criteria:
   raised above the cap, stale `first-row-id`, compressed metadata, a replayed older
   `metadata.json`, and containment near-misses (`..`, an empty segment, a
   percent-encoded `/`, another scheme or bucket) - is rejected identically over both
-  protocols; a commit to a v3 table after the cap is lowered to 2 succeeds; and a commit
-  using the `location` and `metadata-log` spellings Spike B recorded is accepted.
+  protocols; a commit to a v3 table after the cap is lowered to 2 succeeds; and, on the
+  spellings [Spike B](spike-b-aws-catalog-findings.md) recorded, a commit whose `location`
+  is the assigned one is accepted while the same location with a trailing `/` is rejected,
+  and the recorded `metadata-log` entry satisfies the descent check.
 - [test 3]: one client committing over each protocol to one table serialize
   correctly. A `DeleteTable` without a version token racing a commit resolves in one
   of two orders, both asserted: the swap lands first, so the commit returns success and the delete then
@@ -1167,6 +1420,7 @@ Acceptance criteria:
 [§3.5]: s3-tables-design.md#35-addressing-table-bucket-arns-and-the-irc-prefix
 [§3.6]: s3-tables-design.md#36-authentication-and-the-action-vocabulary
 [§3.7]: s3-tables-design.md#37-service-name-and-port
+[§3.8]: s3-tables-design.md#38-request-validation-against-the-pinned-iceberg-rest-spec
 [§4]: s3-tables-design.md#4-architecture
 [§5]: s3-tables-design.md#5-entities-and-stored-records
 [§6]: s3-tables-design.md#6-s3_table_sdk-operations

@@ -21,6 +21,7 @@ const blob_rest = require('./blob/blob_rest');
 const sts_rest = require('./sts/sts_rest');
 const iam_rest = require('./iam/iam_rest');
 const vector_rest = require('./vector/vector_rest');
+const { tables_rest } = require('./tables/tables_rest');
 const endpoint_utils = require('./endpoint_utils');
 const StsSDK = require('../sdk/sts_sdk');
 const ObjectIO = require('../sdk/object_io');
@@ -29,8 +30,8 @@ const NBAccountSDK = require('../sdk/nb_account_sdk');
 const xml_utils = require('../util/xml_utils');
 const http_utils = require('../util/http_utils');
 const net_utils = require('../util/net_utils');
-const addr_utils = require('../util/addr_utils');
 const fork_utils = require('../util/fork_utils');
+const api = require('../api');
 const md_server = require('../server/md_server');
 const server_rpc = require('../server/server_rpc');
 const debug_config = require('../util/debug_config');
@@ -63,14 +64,24 @@ const SERVICES_TYPES_ENUM = Object.freeze({
     STS: 'STS',
     IAM: 'IAM',
     VECTOR: 'VECTOR',
+    TABLES: 'TABLES',
     METRICS: 'METRICS',
     FORK_HEALTH: 'FORK_HEALTH',
 });
 
-const new_umask = process.env.NOOBAA_ENDPOINT_UMASK || 0o000;
-const old_umask = process.umask(new_umask);
 let fork_count;
-dbg.log0('endpoint: replacing old umask: ', old_umask.toString(8), 'with new umask: ', new_umask.toString(8));
+
+/**
+ * set_endpoint_umask replaces the process umask so the endpoint creates files/dirs (e.g. on NSFS buckets)
+ * with its own modes. Called when an endpoint actually starts - from main (each fork re-runs main) and from
+ * start_local_s3_endpoint (the bg executor's in-process endpoint) - not at module load, so importing this
+ * module, e.g. from bg_workers via bg_task_executor, does not change the importing process's umask.
+ */
+function set_endpoint_umask() {
+    const new_umask = process.env.NOOBAA_ENDPOINT_UMASK || 0o000;
+    const old_umask = process.umask(new_umask);
+    dbg.log0('endpoint: replacing old umask: ', old_umask.toString(8), 'with new umask: ', new_umask.toString(8));
+}
 
 /**
  * @typedef {import('http').IncomingMessage & {
@@ -96,6 +107,7 @@ dbg.log0('endpoint: replacing old umask: ', old_umask.toString(8), 'with new uma
  *  https_port_sts?: number;
  *  https_port_iam?: number;
  *  https_port_vector?: number;
+ *  https_port_tables?: number;
  *  http_metrics_port?: number;
  *  https_metrics_port?: number;
  *  nsfs_config_root?: string;
@@ -113,6 +125,10 @@ async function main(options = {}) {
     let bucket_logger;
     let notification_logger;
     try {
+        // The endpoint manages file/dir modes explicitly, so it runs with its own umask. Set it here (each
+        // fork re-runs main) rather than at module load, so importing this module does not change the caller's umask.
+        set_endpoint_umask();
+
         // setting process title needed for letting GPFS to identify the noobaa endpoint processes see issue #8039.
         if (config.ENDPOINT_PROCESS_TITLE) {
             process.title = config.ENDPOINT_PROCESS_TITLE;
@@ -152,17 +168,7 @@ async function main(options = {}) {
         dbg.log0('Configured Virtual Hosts:', virtual_hosts);
         dbg.log0('Configured Location Info:', location_info);
 
-        const node_name = process.env.NODE_NAME || os.hostname();
-        bucket_logger = config.BUCKET_LOG_TYPE === 'PERSISTENT' &&
-            new PersistentLogger(config.PERSISTENT_BUCKET_LOG_DIR, config.PERSISTENT_BUCKET_LOG_NS + '_' + node_name, {
-                locking: 'SHARED',
-                poll_interval: config.NSFS_GLACIER_LOGS_POLL_INTERVAL,
-            });
-
-        notification_logger = config.NOTIFICATION_LOG_DIR && get_notification_logger(
-            'SHARED', //shared locking for endpoitns
-            undefined, //use default namespace based on hostname
-            config.NSFS_GLACIER_LOGS_POLL_INTERVAL);
+        ({ bucket_logger, notification_logger } = create_endpoint_loggers());
 
         process.on('warning', e => dbg.warn(e.stack));
 
@@ -173,7 +179,7 @@ async function main(options = {}) {
         if (!init_request_sdk) {
 
             const rpc = server_rpc.rpc;
-            rpc.router = get_rpc_router(process.env);
+            rpc.router = api.new_router_from_env(process.env);
 
             // Register the process as an md_server if needed.
             if (process.env.LOCAL_MD_SERVER === 'true') {
@@ -206,6 +212,7 @@ async function main(options = {}) {
         const https_port_sts = options.https_port_sts || config.ENDPOINT_SSL_STS_PORT;
         const https_port_iam = options.https_port_iam || config.ENDPOINT_SSL_IAM_PORT;
         const https_port_vector = options.https_port_vector || config.ENDPOINT_SSL_VECTOR_PORT;
+        const https_port_tables = options.https_port_tables || config.ENDPOINT_SSL_TABLES_PORT;
 
         await start_endpoint_server_and_cert(SERVICES_TYPES_ENUM.S3, init_request_sdk, {
             ...options,
@@ -218,6 +225,10 @@ async function main(options = {}) {
         await start_endpoint_server_and_cert(SERVICES_TYPES_ENUM.STS, init_request_sdk, { https_port: https_port_sts, virtual_hosts });
         await start_endpoint_server_and_cert(SERVICES_TYPES_ENUM.IAM, init_request_sdk, { https_port: https_port_iam });
          await start_endpoint_server_and_cert(SERVICES_TYPES_ENUM.VECTOR, init_request_sdk, { https_port: https_port_vector });
+        // The TABLES listener (S3 Tables, §3.7) exists only when the feature flag is on
+        if (config.S3_TABLES_ENABLED) {
+            await start_endpoint_server_and_cert(SERVICES_TYPES_ENUM.TABLES, init_request_sdk, { https_port: https_port_tables });
+        }
         const is_nc = is_nc_environment();
         // fork health server currently runs only on non containerized enviorment
         if (is_nc) {
@@ -282,8 +293,70 @@ async function main(options = {}) {
 }
 
 /**
+ * create_endpoint_loggers creates the persistent loggers the S3 handler writes to:
+ * bucket_logger for guaranteed (persistent) bucket logging, notification_logger for bucket notifications.
+ * Each is undefined when the matching feature is not configured.
+ * @returns {{ bucket_logger?: PersistentLogger, notification_logger?: PersistentLogger }}
+ */
+function create_endpoint_loggers() {
+    const node_name = process.env.NODE_NAME || os.hostname();
+    const bucket_logger = config.BUCKET_LOG_TYPE === 'PERSISTENT' ?
+        new PersistentLogger(config.PERSISTENT_BUCKET_LOG_DIR, config.PERSISTENT_BUCKET_LOG_NS + '_' + node_name, {
+            locking: 'SHARED',
+            poll_interval: config.NSFS_GLACIER_LOGS_POLL_INTERVAL,
+        }) : undefined;
+
+    const notification_logger = config.NOTIFICATION_LOG_DIR ? get_notification_logger(
+        'SHARED', //shared locking for endpoitns
+        undefined, //use default namespace based on hostname
+        config.NSFS_GLACIER_LOGS_POLL_INTERVAL) : undefined;
+
+    return { bucket_logger, notification_logger };
+}
+
+/**
+ * start_local_s3_endpoint serves the real S3 handler on an ephemeral loopback port, in this process.
+ * It lets a background process (the bg executor) send S3 requests to itself, so a request gets everything
+ * the endpoint does (auth, bucket logging, notifications, stats) while its data path and md calls run here
+ * and not in an endpoint pod.
+ * @param {{
+ *  rpc: nb.RPC,
+ *  internal_rpc_client: nb.APIClient,
+ *  object_io: ObjectIO,
+ *  bucket_logger?: PersistentLogger,
+ *  notification_logger?: PersistentLogger,
+ * }} params
+ * @returns {Promise<{ endpoint: string, close: () => Promise<void> }>}
+ */
+async function start_local_s3_endpoint({ rpc, internal_rpc_client, object_io, bucket_logger, notification_logger }) {
+    // This endpoint serves real S3 requests and creates files/dirs on NSFS buckets (e.g. replication copies),
+    // which rely on the endpoint umask. Set it here too, since this path does not go through main().
+    set_endpoint_umask();
+
+    // Serve md in-process, the way main() does with LOCAL_MD_SERVER, so this endpoint's md calls run here
+    // and not on an endpoint pod. The host process (bg executor) already registered common services, owns
+    // the db connection and loaded the system store, so only the object service is registered.
+    if (process.env.LOCAL_MD_SERVER === 'true') {
+        dbg.log0('start_local_s3_endpoint: serving md in-process');
+        md_server.register_rpc_by_executor();
+    }
+
+    const handler = create_endpoint_handler(
+        SERVICES_TYPES_ENUM.S3,
+        create_init_request_sdk(rpc, internal_rpc_client, object_io),
+        { virtual_hosts: [], bucket_logger, notification_logger },
+    );
+    const server = await http_utils.start_loopback_http_server(SERVICES_TYPES_ENUM.S3, handler);
+    const { port } = /** @type {import('net').AddressInfo} */ (server.address());
+    return {
+        endpoint: `http://localhost:${port}`,
+        close: () => new Promise(resolve => server.close(() => resolve())),
+    };
+}
+
+/**
  * start_endpoint_server_and_cert starts the server by type and options and creates a certificate if required
- * @param {('S3'|'IAM'|'STS'|'VECTOR')} server_type
+ * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES')} server_type
  * @param {EndpointHandler} init_request_sdk
  * @param {{ http_port?: number, https_port?: number, virtual_hosts?: readonly string[],
  * bucket_logger?: PersistentLogger, notification_logger?: PersistentLogger,
@@ -306,7 +379,7 @@ async function start_endpoint_server_and_cert(server_type, init_request_sdk, opt
 }
 
 /**
- * @param {('S3'|'IAM'|'STS'|'VECTOR')} server_type
+ * @param {('S3'|'IAM'|'STS'|'VECTOR'|'TABLES')} server_type
  * @param {EndpointHandler} init_request_sdk
  * @param {{virtual_hosts?: readonly string[], bucket_logger?: PersistentLogger, notification_logger?: PersistentLogger}} options
  * @returns {EndpointHandler}
@@ -329,11 +402,11 @@ function create_endpoint_handler(server_type, init_request_sdk, { virtual_hosts,
                 return fork_count_handler(req, res);
             } else if (req.url.startsWith('/_/')) {
                 // internals non S3 requests
-                const api = req.url.slice('/_/'.length);
-                if (api === 'version') {
+                const internal_api = req.url.slice('/_/'.length);
+                if (internal_api === 'version') {
                     return version_handler(req, res);
                 } else {
-                    return internal_api_error(req, res, `Unknown API call ${api}`);
+                    return internal_api_error(req, res, `Unknown API call ${internal_api}`);
                 }
             } else {
                 return s3_rest.handler(req, res);
@@ -375,6 +448,17 @@ function create_endpoint_handler(server_type, init_request_sdk, { virtual_hosts,
             return vector_rest(req, res);
         };
         return vector_endpoint_request_handler;
+    }
+
+    if (server_type === SERVICES_TYPES_ENUM.TABLES) {
+        /** @type {EndpointHandler} */
+        const tables_endpoint_request_handler = (req, res) => {
+            endpoint_utils.set_noobaa_server_header(res);
+            endpoint_utils.prepare_rest_request(req);
+            // No authentication yet - story 2 adds SigV4 on this listener (init_request_sdk is wired then)
+            return tables_rest(req, res);
+        };
+        return tables_endpoint_request_handler;
     }
 }
 
@@ -465,24 +549,6 @@ function create_init_request_sdk(rpc, internal_rpc_client, object_io) {
         });
     };
     return init_request_sdk;
-}
-
-function get_rpc_router(env) {
-    const hostname = 'localhost';
-    const ports = addr_utils.get_default_ports();
-
-    // for dev (when env.MD_ADDR is not set) we increment md port to
-    // make it route to the s3 endpoints port rather than the default web server.
-    ports.md += 1;
-
-    return {
-        default: env.MGMT_ADDR || addr_utils.format_base_address(hostname, ports.mgmt),
-        md: env.MD_ADDR || addr_utils.format_base_address(hostname, ports.md),
-        bg: env.BG_ADDR || addr_utils.format_base_address(hostname, ports.bg),
-        hosted_agents: env.HOSTED_AGENTS_ADDR || addr_utils.format_base_address(hostname, ports.hosted_agents),
-        master: env.MGMT_ADDR || addr_utils.format_base_address(hostname, ports.mgmt),
-        syslog: env.SYSLOG_ADDR || "udp://localhost:514",
-    };
 }
 
 async function get_auth_token(env) {
@@ -617,20 +683,22 @@ async function init_ldap_client(nsfs_config_root) {
     }
     const fs = require('fs');
     if (!config.LDAP_CONFIG_PATH || !fs.existsSync(config.LDAP_CONFIG_PATH)) return;
+    // load_ldap_config only applies settings; connect() must be called after every load
+    // (including watch reloads) because load no longer reconnects internally.
     const apply = async () => {
         try {
             const params = JSON.parse(fs.readFileSync(config.LDAP_CONFIG_PATH).toString());
             await ldap_client.instance().load_ldap_config(params);
+            if (await ldap_client.is_ldap_configured()) {
+                ldap_client.instance().connect();
+            }
         } catch (err) {
             dbg.error('failed to load LDAP config file', err);
         }
     };
     await apply();
-    if (await ldap_client.is_ldap_configured()) {
-        ldap_client.instance().connect();
-    }
     fs.watchFile(config.LDAP_CONFIG_PATH, {
-        interval: config.NC_RELOAD_CONFIG_INTERVAL
+        interval: config.LDAP_RELOAD_CONFIG_INTERVAL
     }, () => apply()).unref();
 }
 
@@ -660,6 +728,8 @@ async function fork_message_request_handler(msg) {
 exports.main = main;
 exports.create_endpoint_handler = create_endpoint_handler;
 exports.create_init_request_sdk = create_init_request_sdk;
+exports.create_endpoint_loggers = create_endpoint_loggers;
+exports.start_local_s3_endpoint = start_local_s3_endpoint;
 exports.endpoint_fork_id_handler = endpoint_fork_id_handler;
 exports.fork_message_request_handler = fork_message_request_handler;
 

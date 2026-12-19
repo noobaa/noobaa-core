@@ -22,6 +22,7 @@ const os_utils = require('../../util/os_utils');
 const kube_utils = require('../../util/kube_utils');
 const { RpcError, RPC_BUFFERS } = require('../../rpc');
 const nb_native = require('../../util/nb_native');
+const SensitiveString = require('../../util/sensitive_string');
 const Dispatcher = require('../notifications/dispatcher');
 const size_utils = require('../../util/size_utils');
 const server_rpc = require('../server_rpc');
@@ -42,6 +43,7 @@ const url_utils = require('../../util/url_utils');
 const ssl_utils = require('../../util/ssl_utils');
 const yaml_utils = require('../../util/yaml_utils');
 const js_utils = require('../../util/js_utils');
+const account_util = require('../../util/account_util');
 const { KubeStore } = require('../kube-store.js');
 
 const SYSLOG_INFO_LEVEL = 5;
@@ -64,16 +66,20 @@ const SYS_NODES_INFO_DEFAULTS = Object.freeze({
 
 // called on rpc server init
 let _is_initialized = false;
+
 async function _init() {
     const DEFAULT_DELAY = 5000;
-    let update_done = false;
+    let setup_done = false;
 
-    while (!update_done) {
+    for (;;) {
         try {
             await P.delay_unblocking(DEFAULT_DELAY);
-            if (system_store.is_finished_initial_load && system_store.data.systems.length) {
-                const [system] = system_store.data.systems;
+            if (!system_store.is_finished_initial_load || !system_store.data.systems.length) {
+                continue;
+            }
+            const [system] = system_store.data.systems;
 
+            if (!setup_done) {
                 // Register a routing resolver to provide routing tables for incoming
                 // rpc connections.
                 server_rpc.rpc.register_routing_authority(_resolve_routing);
@@ -81,14 +87,25 @@ async function _init() {
                 await _initialize_debug_level();
                 await _configure_system_address(system._id, system.owner.id);
 
-                update_done = true;
+                setup_done = true;
+                _is_initialized = true;
             }
+
+            // Recover a system that a previous create_system left stuck in
+            // INITIALIZING (ie. it committed the system and accounts but the core
+            // process died before marking it READY)
+            if (system.state && system.state.mode === 'INITIALIZING') {
+                if (Date.now() - (system.state.last_update || 0) <= config.CREATE_SYSTEM_INITIALIZING_GRACE_MS) {
+                    continue; // not stuck long enough yet - re-check next tick
+                }
+                await _recover_stuck_initializing_system(system._id);
+            }
+            return;
 
         } catch (err) {
             dbg.error('system_server _init', 'UNCAUGHT ERROR', err, err.stack);
         }
     }
-    _is_initialized = true;
 }
 
 function is_initialized() {
@@ -324,6 +341,36 @@ async function _update_system_state(system_id, mode) {
         }
     });
 }
+
+/**
+ * Finish a create_system that was interrupted after committing the system and its
+ * accounts but before reaching the final READY mark (e.g. the core pod was
+ * restarted mid-create_system). Without this the system stays INITIALIZING
+ * forever and the operator can never read it. If the essential records the
+ * operator depends on are missing, the system is too incomplete to salvage, so
+ * we mark it COULD_NOT_INITIALIZE to surface a clear error instead of a broken READY.
+ * @param {*} system_id 
+ * @returns 
+ */
+async function _recover_stuck_initializing_system(system_id) {
+    const support_account = _.find(system_store.data.accounts, account => account.is_support);
+    const operator_account = system_store.get_account_by_email(
+        new SensitiveString(config.OPERATOR_ACCOUNT_EMAIL));
+    const system = system_store.data.get_by_id(system_id);
+    const owner = system && system.owner;
+
+    if (!support_account || !owner || !operator_account) {
+        dbg.error('_recover_stuck_initializing_system: system', system_id,
+            'is missing essential records (support/owner/operator account), marking COULD_NOT_INITIALIZE');
+        await _update_system_state(system_id, 'COULD_NOT_INITIALIZE');
+        return;
+    }
+
+    dbg.warn('_recover_stuck_initializing_system: completing interrupted create_system for', system_id);
+    await _ensure_internal_structure(system_id);
+    await _update_system_state(system_id, 'READY');
+    dbg.log0('_recover_stuck_initializing_system: system', system_id, 'is now READY');
+}
 /**
  *
  * CREATE_SYSTEM
@@ -424,6 +471,20 @@ async function _get_cluster_info() {
     return cluster_info;
 }
 
+/**
+ * Creates the owner account of a new system.
+ * This calls account_util directly and not the account.create_account RPC on purpose.
+ * The new_system_parameters are not part of the public RPC API, so that no external caller
+ * can use them to create an admin account with a caller supplied account and system ids.
+ * @param {*} name
+ * @param {*} email
+ * @param {*} password
+ * @param {boolean} must_change_password
+ * @param {*} account_id
+ * @param {*} system_id
+ * @param {*} default_resource
+ * @returns {Promise<{auth_token: string}>}
+ */
 async function _create_owner_account(
     name,
     email,
@@ -434,19 +495,29 @@ async function _create_owner_account(
     default_resource
 ) {
     dbg.log0(`create_system: creating account for ${name}, ${email}`);
-    const { token: auth_token } = await server_rpc.client.account.create_account({
-        name,
-        email,
-        password,
-        has_login: true,
-        s3_access: true,
-        must_change_password,
-        new_system_parameters: {
-            account_id: account_id.toString(),
-            new_system_id: system_id.toString(),
-            default_resource: default_resource.toString(),
+    // Build the req by hand, as the RPC layer would. create_system takes name as a plain string
+    // while the account API expects a SensitiveString.
+    const req = {
+        rpc_params: {
+            name: new SensitiveString(name),
+            email,
+            password,
+            has_login: true,
+            s3_access: true,
+            must_change_password,
+            // INTERNAL ONLY, not part of the account_api schema.
+            // The system and its default pool are already written to the DB, but the owner account
+            // does not exist yet. These pre generated ids tell account_util to link the new account
+            // to that system, and to skip the existing system lookups.
+            new_system_parameters: {
+                account_id: account_id.toString(),
+                new_system_id: system_id.toString(),
+                default_resource: default_resource.toString(),
+            },
         },
-    });
+    };
+    account_util.validate_create_account_params(req);
+    const { token: auth_token } = await account_util.create_account(req);
     return { auth_token };
 }
 
@@ -841,16 +912,19 @@ function log_client_console(req) {
     });
 }
 
-function _init_system(sysid) {
-    dbg.log0('init system - calling init_cluster and collecting first system stats');
-    return cluster_server.init_cluster()
-        .then(() => stats_collector.collect_system_stats())
-        .then(() => Dispatcher.instance().alert(
-            'INFO',
-            sysid,
-            "Welcome to NooBaa! It is time to get started. Connect your first resources, either 3 nodes or 1 cloud resource",
-            Dispatcher.rules.only_once
-        ));
+/**
+ * Collects first system stats and posts the welcome alert after system creation.
+ * @param {*} sysid
+ */
+async function _init_system(sysid) {
+    dbg.log0('init system - collecting first system stats');
+    await stats_collector.collect_system_stats();
+    await Dispatcher.instance().alert(
+        'INFO',
+        sysid,
+        "Welcome to NooBaa! It is time to get started. Connect your first resources, either 3 nodes or 1 cloud resource",
+        Dispatcher.rules.only_once
+    );
 }
 
 async function _ensure_internal_structure(system_id) {
@@ -1548,6 +1622,7 @@ async function upgrade_master_keys() {
 // EXPORTS
 exports._init = _init;
 exports.is_initialized = is_initialized;
+exports._recover_stuck_initializing_system = _recover_stuck_initializing_system;
 exports.new_system_defaults = new_system_defaults;
 exports.new_system_changes = new_system_changes;
 

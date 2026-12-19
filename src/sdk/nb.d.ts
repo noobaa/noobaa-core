@@ -60,6 +60,15 @@ type ReplicationLogCandidates = Record<string, { action: ReplicationLogAction, t
 
 type BucketDiffKeysDiff = { [key: string]: Array<object> };
 
+type NoobaaBucketLog = {
+    op: string
+    noobaa_bucket_logging: boolean
+    source_bucket: string
+    object_key: string
+    http_status: number
+    timestamp: Date
+}
+
 interface MapByID<T> { [id: string]: T }
 
 interface Base {
@@ -299,6 +308,7 @@ interface LocationInfo {
 
 interface Chunk {
     readonly _id: ID;
+    readonly pending_delete?: Date;
     readonly bucket_id: ID;
     readonly tier_id: ID;
     readonly size: number;
@@ -437,6 +447,7 @@ interface ObjectMD {
     delete_marker?: boolean;
     size: number;
     num_parts: number;
+    multipart_upload?: boolean;
     content_type: string;
     content_encoding?: string;
     upload_size?: number;
@@ -639,6 +650,7 @@ interface ChunkSchemaDB {
     _id: ID;
     system: ID;
     deleted?: Date;
+    pending_delete?: Date;
     bucket: ID;
     tier: ID;
     tier_lru: Date;
@@ -762,6 +774,45 @@ interface APIClient {
 
 type DBType = 'postgres' | 'none';
 
+/**********************************************************
+ *
+ * Message Queue CLIENT
+ *
+ **********************************************************/
+
+
+type MessageQueueType = 'postgres' | 'none';
+
+interface QueueMessage {
+    _id: string;
+    queue: string;
+    task_type: string;
+    payload: object;
+    retry_count: number;
+    lock_token: string;
+    enqueued_at: Date;
+    locked_until: Date;
+    last_error?: string;
+    dead_at?: Date;
+}
+
+interface MessageQueueNackResult {
+    dropped: boolean;
+}
+
+interface MessageQueueClient {
+    connect(queue: string, options?: { visibility_ms?: number, retry_limit?: number, dead_retention_ms?: number, retry_delay_ms?: number }): Promise<void>;
+    disconnect(): Promise<void>;
+    enqueue(queue: string, payload: object, task_type: string): Promise<string>;
+    dequeue(queue: string): Promise<QueueMessage | null>;
+    size(queue: string): Promise<number>;
+    ack(message: QueueMessage): Promise<void>;
+    nack(message: QueueMessage, reason?: string): Promise<MessageQueueNackResult>;
+    is_retry_limit_exceeded(message: QueueMessage): boolean;
+    dead_letter_abandoned_messages(limit: number): Promise<{ removed: number, had_errors: boolean, has_work: boolean }>;
+    remove_expired_dead_messages(limit: number): Promise<{ removed: number, had_errors: boolean, has_work: boolean }>;
+}
+
 interface DBClient {
     operators: Set<string>;
 
@@ -774,6 +825,7 @@ interface DBClient {
     get_db_name(): string;
 
     define_collection(params: object): DBCollection;
+    define_native_table(params: object): DBNativeTable;
     define_sequence(params: object): DBSequence;
     collection(name: string): DBCollection;
     validate(name: string, doc: object, warn?: 'warn'): object;
@@ -806,12 +858,28 @@ interface DBClient {
 
     executeSQL<T>(query: string, params: Array<any>, options?: { query_name?: string, preferred_pool?: string }): Promise<sqlResult<T>>;
 
-    initializeMultiTableBulkOp(pool_name?: string): MultiTableBulkOp;
+    initializeMultiTableBulkOp(options?: {
+        pool_name?: string;
+        transaction_lock?: string;
+    }): MultiTableBulkOp;
 }
 
 interface MultiTableBulkOp {
     length: number;
+    transaction_lock?: string;
     insert_many(entries: { table: DBCollection, docs: object[] }[]): this;
+    update_many(table: DBCollection, selector: object, update: object): this;
+    delete_many(table: DBCollection, selector: object): this;
+    insert(table: DBCollection, doc: object): this;
+    findAndUpdateOne(table: DBCollection, find: object, update: object): this;
+    findAndRemoveOne(table: DBCollection, find: object): this;
+    forTable(table: DBCollection): {
+        insert(doc: object): MultiTableBulkOp;
+        find(selector: object): {
+            updateOne(doc: object): MultiTableBulkOp;
+            removeOne(): MultiTableBulkOp;
+        };
+    };
     add_query(sql: string): void;
     execute(): Promise<BulkOpResult>;
 }
@@ -831,6 +899,13 @@ interface DBSequence {
     nextNsequences(n: number): Promise<{ start: number; end: number}>;
 }
 
+interface DBNativeTable {
+    name: string;
+    schema: any;
+    primary_key?: string[];
+    init_promise?: Promise<void>;
+}
+
 interface sqlResult<T> {
     rows: T[],
     rowCount: number | null,
@@ -842,7 +917,7 @@ interface DBCollection {
     findOneAndUpdate(query: object, update: object, options?: object): Promise<DBDoc>;
     deleteOne(query: object, options?: object): Promise<object>;
     deleteMany(query: object, options?: object): Promise<mongodb.DeleteWriteOpResultObject>;
-    insertOne(doc: DBDoc, options?: object): Promise<object>;
+    insertOne(doc: DBDoc, condition?: object): Promise<object>;
     insertManyUnordered(docs: DBDoc[]): Promise<object>;
     updateOne(query: object, update: object, options?: object): Promise<object>;
     updateMany(query: object, update: object, options?: object): Promise<object>;
@@ -864,6 +939,7 @@ interface DBCollection {
     get_pool(): string;
     name: any;
     schema: any;
+    capacity?: number;
 }
 
 type DBDoc = any;
@@ -1265,6 +1341,7 @@ interface ChunkSplitterState {
     avg_chunk_bits: number;
     calc_md5: boolean;
     calc_sha256: boolean;
+    calc_sha512: boolean;
 }
 
 interface X509Cert {

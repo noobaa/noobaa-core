@@ -43,6 +43,24 @@ module.exports = [{
         }
     },
     {
+        // find_chunks_pending_delete() - the reclaimer's chunk sweep runs on every
+        // cycle, so it must never scan the live chunks. This partial index holds
+        // only the chunks actually queued for deletion, which is a tiny fraction
+        // of the table, and is ordered by the stamp so the sweep drains a backlog
+        // oldest-first.
+        fields: {
+            pending_delete: 1,
+        },
+        options: {
+            unique: false,
+            name: 'pending_delete',
+            partialFilterExpression: {
+                pending_delete: { $exists: true },
+                deleted: null,
+            }
+        }
+    },
+    {
         // aggregate_chunks_by_delete_dates()
         fields: {
             deleted: 1,

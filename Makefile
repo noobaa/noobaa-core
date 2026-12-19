@@ -3,7 +3,7 @@ NOOBAA_BASE_TAG?="noobaa-base"
 NOOBAA_TAG?="noobaa"
 TESTER_TAG?="noobaa-tester"
 NOOBAA_RPM_TAG?="noobaa-rpm-build"
-POSTGRES_IMAGE?="centos/postgresql-12-centos7"
+POSTGRES_IMAGE?="quay.io/sclorg/postgresql-16-c9s"
 CENTOS_VER?=9
 
 #####################
@@ -117,7 +117,7 @@ else ifeq ($(CONTAINER_PLATFORM), linux/ppc64le)
   ARCH_SUFFIX := ppc64le
 endif
 RPM_FULL_PATH := $(RPM_BASE_VERSION).el${CENTOS_VER}.$(ARCH_SUFFIX).rpm
-install_rpm_and_deps_command := dnf install -y make && rpm -i $(RPM_FULL_PATH) && systemctl enable noobaa --now && systemctl status noobaa && systemctl stop noobaa
+install_rpm_and_deps_command := dnf install -y make libatomic && rpm -i $(RPM_FULL_PATH) && systemctl enable noobaa --now && systemctl status noobaa && systemctl stop noobaa
 
 ################## 
 # MINT VARIABLES #

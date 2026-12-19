@@ -20,9 +20,17 @@ class Quota {
      */
     constructor(quota_config) {
         this.size = quota_config && quota_config.size ? quota_config.size : {'value': 0};
-         this.size[RAW_VALUE_FIELD_NAME] = size_utils.size_unit_to_bigint(this.size.value, this.size.unit).toString();
-         this.quantity = quota_config && quota_config.quantity ? quota_config.quantity : {'value': 0};
-         this.quantity[RAW_VALUE_FIELD_NAME] = BigInt(this.quantity.value).toString();
+        this.size[RAW_VALUE_FIELD_NAME] = size_utils.size_unit_to_bigint(this.size.value, this.size.unit).toString();
+        this.quantity = quota_config && quota_config.quantity ? quota_config.quantity : {'value': 0};
+        this.quantity[RAW_VALUE_FIELD_NAME] = BigInt(this.quantity.value).toString();
+        this.mode = (quota_config && quota_config.mode) || 'async';
+        // Not stored. Strict with neither size nor quantity is suspended enforcement.
+        const size_absent = !(quota_config && quota_config.size);
+        const quantity_absent = !(quota_config && quota_config.quantity);
+        this.strict_status = 'enabled';
+        if (this.mode === 'strict' && size_absent && quantity_absent) {
+            this.strict_status = 'suspended';
+        }
     }
 
     /**
@@ -74,7 +82,22 @@ class Quota {
      * @returns - is the quota empty
      */
     is_empty_quota() {
+        // { mode: 'strict' } with no limits is suspended, not a removed quota.
+        if (this.strict_status === 'suspended') return false;
         return this.get_quota_by_size() === '0' && this.get_quota_by_quantity() === '0';
+    }
+    /**
+     * @returns {boolean} true when this quota is in strict mode
+     */
+    is_strict() {
+        return this.mode === 'strict';
+    }
+
+    /**
+     * @returns {boolean} true when strict quota must reject writes that pass a limit
+     */
+    is_strict_enabled() {
+        return this.is_strict() && this.strict_status !== 'suspended';
     }
 
     /**
@@ -96,6 +119,9 @@ class Quota {
         }
         if (this.quantity.value > 0) {
             quota_config.quantity = _.omit(this.quantity, RAW_VALUE_FIELD_NAME);
+        }
+        if (this.is_strict()) {
+            quota_config.mode = 'strict';
         }
         return quota_config;
     }

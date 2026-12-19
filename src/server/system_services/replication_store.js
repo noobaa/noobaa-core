@@ -74,8 +74,7 @@ class ReplicationStore {
 
     async get_replication_by_id(replication_id) {
         dbg.log1('get_replication_by_id: ', replication_id);
-        const repl = await this._replicationconfigs.findOne({ _id: db_client.instance().parse_object_id(replication_id), deleted: null });
-        return repl && repl.rules;
+        return await this._replicationconfigs.findOne({ _id: db_client.instance().parse_object_id(replication_id), deleted: null });
     }
 
     async mark_deleted_replication_by_id(_id) {
@@ -169,7 +168,9 @@ class ReplicationStore {
         const replications = await this._replicationconfigs.find({ deleted: null });
         const reduced_replications = _.filter(
             replications, repl =>
-            repl.log_replication_info?.azure_log_replication_info || repl.log_replication_info?.aws_log_replication_info
+            repl.log_replication_info?.aws_log_replication_info ||
+            repl.log_replication_info?.azure_log_replication_info ||
+            repl.log_replication_info?.noobaa_log_replication_info
         );
         // TODO: Further transformation of the data can be done here - refer to find_rules_updated_longest_time_ago
         dbg.log1('find_log_based_replication_rules: ', reduced_replications);

@@ -36,7 +36,8 @@ module.exports = {
                     },
                     bucket_claim: { $ref: 'common_api#/definitions/bucket_claim' },
                     force_md5_etag: { type: 'boolean' },
-                    custom_bucket_path: { type: 'string' }
+                    custom_bucket_path: { type: 'string' },
+                    create_on_existing_path: { type: 'boolean' }
                 }
             },
             reply: {
@@ -1250,7 +1251,7 @@ module.exports = {
 
         log_replication_endpoint_type: {
             type: 'string',
-            enum: ['AWS', 'AZURE'],
+            enum: ['AWS', 'AZURE', 'NOOBAA'],
         },
 
         bucket_info: {
@@ -1437,7 +1438,7 @@ module.exports = {
                     $ref: 'common_api#/definitions/bucket_website'
                 },
                 s3_policy: {
-                    $ref: 'common_api#/definitions/bucket_policy'
+                    $ref: 'common_api#/definitions/bucket_policy_stored'
                 },
                 replication_policy_id: { objectid: true },
             }
@@ -1582,7 +1583,7 @@ module.exports = {
                     }
                 },
                 s3_policy: {
-                    $ref: 'common_api#/definitions/bucket_policy'
+                    $ref: 'common_api#/definitions/bucket_policy_stored'
                 },
                 bucket_info: {
                     $ref: '#/definitions/bucket_info'
@@ -1753,6 +1754,22 @@ module.exports = {
                             properties: {
                                 prefix: {
                                     type: 'string',
+                                },
+                                endpoint_type: { $ref: '#/definitions/log_replication_endpoint_type' },
+                            }
+                        },
+                        // NooBaa
+                        {
+                            type: 'object',
+                            required: ['logs_location', 'endpoint_type'],
+                            properties: {
+                                logs_location: {
+                                    type: 'object',
+                                    required: ['logs_bucket'],
+                                    properties: {
+                                        logs_bucket: { type: 'string' },
+                                        prefix: { type: 'string' },
+                                    }
                                 },
                                 endpoint_type: { $ref: '#/definitions/log_replication_endpoint_type' },
                             }

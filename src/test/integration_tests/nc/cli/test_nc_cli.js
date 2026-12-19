@@ -394,6 +394,16 @@ mocha.describe('manage_nsfs cli', function() {
             await assert_config_file_permissions(CONFIG_SUBDIRS.BUCKETS, bucket_options.name);
         });
 
+        mocha.it('cli bucket update - principal by name is rejected', async function() {
+            const policy_by_name = generate_s3_policy(account_name2, name, ['s3:ListBucket']).policy;
+            try {
+                await exec_manage_cli(type, ACTIONS.UPDATE, { config_root, name, bucket_policy: policy_by_name });
+                assert.fail('should have failed with invalid bucket policy');
+            } catch (err) {
+                assert_error(err, ManageCLIError.MalformedPolicy);
+            }
+        });
+
         mocha.it('cli bucket update bucket policy - delete bucket policy', async function() {
             const action = ACTIONS.UPDATE;
             bucket_options = { ...bucket_options, bucket_policy: empty_bucket_policy };

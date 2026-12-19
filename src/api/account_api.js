@@ -57,21 +57,6 @@ module.exports = {
                     bucket_claim_owner: {
                         $ref: 'common_api#/definitions/bucket_name'
                     },
-                    //Special handling for the first account created with create_system
-                    new_system_parameters: {
-                        type: 'object',
-                        properties: {
-                            new_system_id: {
-                                type: 'string'
-                            },
-                            account_id: {
-                                type: 'string'
-                            },
-                            default_resource: {
-                                type: 'string',
-                            },
-                        },
-                    },
                     force_md5_etag: {
                         type: 'boolean'
                     },
@@ -113,7 +98,7 @@ module.exports = {
             auth: {
                 account: false,
                 system: false,
-                anonymous: true,
+                anonymous: false,
             }
         },
 

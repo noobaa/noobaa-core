@@ -340,23 +340,45 @@ module.exports = {
 
         bucket_policy_principal: {
             anyOf: [{
-                wrapper: SensitiveString
+                enum: ['*'],
+                type: 'string'
+            }, {
+                type: 'object',
+                required: ['AWS'],
+                properties: {
+                    AWS: {
+                        $ref: '#/definitions/string_or_string_array'
+                    }
+                }
+            }]
+        },
+        // Stored principal: '*' or id.
+        bucket_policy_aws_principal_stored: {
+            oneOf: [{
+                enum: ['*'],
+                type: 'string',
+            }, {
+                objectid: true,
+            }],
+        },
+        bucket_policy_principal_stored: {
+            anyOf: [{
+                enum: ['*'],
+                type: 'string',
             }, {
                 type: 'object',
                 required: ['AWS'],
                 properties: {
                     AWS: {
                         anyOf: [{
-                            wrapper: SensitiveString
+                            $ref: '#/definitions/bucket_policy_aws_principal_stored',
                         }, {
                             type: 'array',
-                            items: {
-                                wrapper: SensitiveString
-                            }
-                        }]
-                    }
-                }
-            }]
+                            items: { $ref: '#/definitions/bucket_policy_aws_principal_stored' },
+                        }],
+                    },
+                },
+            }],
         },
         string_or_string_array: {
             anyOf: [{
@@ -393,6 +415,7 @@ module.exports = {
             }
         },
 
+        // API schema for put_bucket_policy and get_bucket_policy. Put accepts an id, an ARN, or '*'. Get returns an ARN or '*'.
         bucket_policy: {
             type: 'object',
             required: ['Statement'],
@@ -440,6 +463,99 @@ module.exports = {
                             // since the allOf directive requires the object to validate against all schemas, the object will have to validate against
                             // the schema above. these schemas are only here to validate the mutually exclusive required fields
                             // they should be replaced once we support allOf for individual fields
+                            {
+                                oneOf: [{
+                                        type: 'object',
+                                        required: ["Principal"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ["NotPrincipal"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    }
+                                ],
+                            },
+                            {
+                                oneOf: [{
+                                        type: 'object',
+                                        required: ["Action"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ["NotAction"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    }
+                                ],
+                            },
+                            {
+                                oneOf: [{
+                                        type: 'object',
+                                        required: ["Resource"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    },
+                                    {
+                                        type: 'object',
+                                        required: ["NotResource"],
+                                        additionalProperties: true,
+                                        properties: {}
+                                    }
+                                ],
+                            },
+                        ]
+                    }
+                },
+            }
+        },
+        // Persisted s3_policy (bucket schemas, read_bucket, read_bucket_sdk_info). Principal is an account id or '*' only.
+        bucket_policy_stored: {
+            type: 'object',
+            required: ['Statement'],
+            properties: {
+                Version: { type: 'string' },
+                Statement: {
+                    type: 'array',
+                    items: {
+                        allOf: [{
+                                type: 'object',
+                                required: ['Effect'],
+                                properties: {
+                                    Sid: {
+                                        type: 'string'
+                                    },
+                                    Principal: {
+                                        $ref: '#/definitions/bucket_policy_principal_stored'
+                                    },
+                                    NotPrincipal: {
+                                        $ref: '#/definitions/bucket_policy_principal_stored'
+                                    },
+                                    Action: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    NotAction: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    Resource: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    NotResource: {
+                                        $ref: '#/definitions/string_or_string_array'
+                                    },
+                                    Effect: {
+                                        enum: ['Allow', 'Deny'],
+                                        type: 'string'
+                                    },
+                                    Condition: {
+                                        $ref: '#/definitions/policy_condition'
+                                    }
+                                }
+                            },
                             {
                                 oneOf: [{
                                         type: 'object',
@@ -1690,7 +1806,16 @@ module.exports = {
                             "minimum": 1
                         }
                     },
-                }
+                },
+                // 'async' (default, omitted): md_aggregator based enforcement.
+                // 'strict': synchronous per-request reservation; opt-in, empty bucket only.
+                // 'strict' with no size and no quantity is suspended enforcement.
+                //  From enabled strict, the bucket may already have objects. Writes are still
+                //  counted until size and quantity are set again.
+                mode: {
+                    type: 'string',
+                    enum: ['async', 'strict']
+                },
             }
         },
         role_config: {
@@ -1711,6 +1836,14 @@ module.exports = {
             // added values according to the docs here:
             // https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/aws-properties-s3-bucket-noncurrentversiontransition.html#cfn-s3-bucket-noncurrentversiontransition-storageclass
             enum: ['STANDARD', 'GLACIER', 'GLACIER_IR', 'Glacier', 'DEEP_ARCHIVE', 'INTELLIGENT_TIERING', 'ONEZONE_IA', 'STANDARD_IA']
+        },
+        checksum_algorithm_enum: {
+            type: 'string',
+            enum: ['SHA512'],
+        },
+        checksum_type_enum: {
+            type: 'string',
+            enum: ['FULL_OBJECT', 'COMPOSITE'],
         },
         transition_status_enum: {
             type: 'string',

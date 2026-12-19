@@ -32,6 +32,7 @@ const usage_aggregator = require('../bg_services/usage_aggregator');
 const chunk_config_utils = require('../utils/chunk_config_utils');
 const NetStorage = require('../../util/NetStorageKit-Node-master/lib/netstorage');
 const access_policy_utils = require('../../util/access_policy_utils');
+const schema_utils = require('../../util/schema_utils');
 const path = require('path');
 const KeysSemaphore = require('../../util/keys_semaphore');
 const bucket_semaphore = new KeysSemaphore(1);
@@ -39,6 +40,8 @@ const vector_bucket_semaphore = new KeysSemaphore(1);
 const Quota = require('../system_services/objects/quota');
 const { STORAGE_CLASS_GLACIER_IR } = require('../../endpoint/s3/s3_utils');
 const noobaa_s3_client = require('../../sdk/noobaa_s3_client/noobaa_s3_client');
+const replication_utils = require('../../server/utils/replication_utils');
+const auth_server = require('../common_services/auth_server');
 
 const VALID_BUCKET_NAME_REGEXP =
     /^(([a-z0-9]|[a-z0-9][a-z0-9-]*[a-z0-9])\.)*([a-z0-9]|[a-z0-9][a-z0-9-]*[a-z0-9])$/;
@@ -568,8 +571,16 @@ async function put_bucket_encryption(req) {
 async function get_bucket_policy(req) {
     dbg.log0('get_bucket_policy:', req.rpc_params);
     const bucket = find_bucket(req, req.rpc_params.name);
+    let response_policy = bucket.s3_policy;
+    if (bucket.s3_policy) {
+        // convert bucket policy principals to API ARNs
+        response_policy = await access_policy_utils.expand_bucket_policy_principals_for_api(
+            bucket.s3_policy,
+            principal => resolve_stored_principal_to_api_arn(principal)
+        );
+    }
     return {
-        policy: bucket.s3_policy,
+        policy: response_policy
     };
 }
 
@@ -601,23 +612,37 @@ async function account_exists_by_principal_arn(principal_as_string) {
     @param {SensitiveString | String} principal Bucket policy principal
 */
 async function get_account_by_principal(principal) {
-    const principal_as_string = principal instanceof SensitiveString ? principal.unwrap() : principal;
+    const principal_as_string = access_policy_utils.aws_principal_to_string(principal);
     const is_principal_arn = principal_as_string.startsWith('arn:aws:iam::');
+    if (principal_as_string === '*') return '*';
     if (is_principal_arn) {
         const principal_by_arn = await account_exists_by_principal_arn(principal_as_string);
         dbg.log3('get_account_by_principal: principal_by_arn', principal_by_arn);
-        if (principal_by_arn) return true;
-    } else {
-        const account = system_store.data.accounts.find(acc => acc._id.toString() === principal_as_string);
-        if (account && access_policy_utils.is_owned_identity(account)) {
-            dbg.log3('get_account_by_principal: principal_by_id not supported for IAM users');
-            return false;
-        }
-        const principal_by_id = Boolean(account);
-        dbg.log3('get_account_by_principal: principal_by_id', principal_by_id);
-        if (principal_by_id) return true;
+        if (!principal_by_arn) return;
+        // check if the principal ARN matches the account's principal ARN
+        if (access_policy_utils.get_policy_principal_arn(principal_by_arn) !== principal_as_string) return;
+        return principal_by_arn._id.toString();
     }
-    return false;
+    const account = system_store.data.accounts.find(acc => acc._id.toString() === principal_as_string);
+    if (account && access_policy_utils.is_owned_identity(account)) {
+        dbg.log3('get_account_by_principal: principal_by_id not supported for IAM users');
+        return;
+    }
+    return account && account._id.toString();
+}
+
+/**
+ * Map a stored principal to the ARN returned by GetBucketPolicy.
+ * Ids expand to ARNs. Legacy ARN/name strings pass through.
+ * @param {string|SensitiveString} principal
+ * @returns {string}
+ */
+function resolve_stored_principal_to_api_arn(principal) {
+    const principal_as_string = access_policy_utils.aws_principal_to_string(principal);
+    if (!schema_utils.is_object_id_string(principal_as_string)) return principal_as_string;
+    const account = system_store.data.accounts.find(acc => acc._id.toString() === principal_as_string);
+    if (!account) return principal_as_string;
+    return access_policy_utils.get_policy_principal_arn(account);
 }
 
 async function put_bucket_policy(req) {
@@ -634,11 +659,17 @@ async function put_bucket_policy(req) {
             throw new RpcError('UNAUTHORIZED');
     }
 
+    // accept id or ARN; persist only the account id
+    const stored_policy = await access_policy_utils.normalize_bucket_policy_for_storage(
+        req.rpc_params.policy,
+        principal => get_account_by_principal(principal)
+    );
+
     await system_store.make_changes({
         update: {
             buckets: [{
                 _id: bucket._id,
-                s3_policy: req.rpc_params.policy
+                s3_policy: stored_policy
             }]
         }
     });
@@ -904,7 +935,7 @@ async function get_bucket_changes(req, update_request, bucket, tiering_policy) {
     }
 
     if (!_.isUndefined(quota)) {
-        get_bucket_changes_quota(req, bucket, quota, single_bucket_update, changes);
+        await get_bucket_changes_quota(req, bucket, quota, single_bucket_update, changes);
     }
 
     if (update_request.archive_policy || update_request.remove_archive_policy) {
@@ -1011,7 +1042,30 @@ function _validate_not_namespace_bucket(bucket) {
     }
 }
 
-function get_bucket_changes_quota(req, bucket, quota_config, single_bucket_update, changes) {
+/**
+ * Builds the config used to construct the new Quota from the requested quota_config
+ * and the previously stored quota.
+ * - { mode: 'async' } keeps the stored size and quantity.
+ * - { mode: 'strict' } alone is suspended strict (no size and no quantity).
+ * - Any other update uses the requested values, with the previous mode as default.
+ * @param {Quota} prev_quota
+ * @param {Record<string, any>} quota_config - non null quota config from the update request
+ * @returns {Record<string, any>}
+ */
+function _resolve_quota_input(prev_quota, quota_config) {
+    const mode = _.isUndefined(quota_config.mode) ? prev_quota.mode : quota_config.mode;
+    const is_mode_only_update = !_.isUndefined(quota_config.mode) &&
+        !quota_config.size && !quota_config.quantity;
+    if (is_mode_only_update && mode === 'strict') {
+        return { mode: 'strict' };
+    }
+    if (is_mode_only_update) {
+        return { ...prev_quota.get_config(), mode };
+    }
+    return { ...quota_config, mode };
+}
+
+async function get_bucket_changes_quota(req, bucket, quota_config, single_bucket_update, changes) {
     const quota_event = {
         event: 'bucket.quota',
         level: 'info',
@@ -1020,20 +1074,47 @@ function get_bucket_changes_quota(req, bucket, quota_config, single_bucket_updat
         bucket: bucket._id,
     };
 
-    const quota = new Quota(quota_config);
+    if (_.isNull(quota_config)) {
+        single_bucket_update.$unset = { quota: 1 };
+        quota_event.desc = `Bucket quota was removed from ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
+        changes.events.push(quota_event);
+        return;
+    }
+
+    const prev_quota = new Quota(bucket.quota);
+    const quota = new Quota(_resolve_quota_input(prev_quota, quota_config));
     if (quota.is_empty_quota()) {
         single_bucket_update.$unset = { quota: 1 };
         quota_event.desc = `Bucket quota was removed from ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
     } else {
         if (!quota.is_valid_quota()) throw new RpcError('BAD_REQUEST', 'quota config values must be positive');
-
+        if (quota.is_strict()) {
+            if (bucket.namespace) {
+                throw new RpcError('BAD_REQUEST', 'Strict quota is not supported on namespace buckets');
+            }
+            // Entering strict from async or no quota requires an empty bucket,
+            // including suspended strict. Enabled strict to suspended, and
+            // resuming with size and quantity, keep the counter as it is.
+            if (!prev_quota.is_strict()) {
+                const has_objects = await MDStore.instance().has_any_objects_for_bucket(bucket._id);
+                if (has_objects) {
+                    throw new RpcError('INVALID_BUCKET_STATE',
+                        'Strict quota can only be set on an empty bucket');
+                }
+            }
+            if (quota.is_strict() && !prev_quota.is_strict()) changes.enable_strict = true;
+        }
         quota.add_quota_alerts(system_store.data.systems[0]._id, bucket, changes.alerts);
 
         //Make event description
         const quota_size_raw_value = quota.get_quota_by_size();
         const quota_quantity_raw_data = quota.get_quota_by_quantity();
+        let mode_desc = '';
+        if (quota.is_strict()) {
+            mode_desc = quota.is_strict_enabled() ? ' (strict)' : ' (strict suspended)';
+        }
         quota_event.desc = `Quota of ${quota_size_raw_value > 0 ? size_utils.human_size(quota_size_raw_value) : 'unlimited'} size
-        and ${quota_quantity_raw_data > 0 ? size_utils.human_size(quota_quantity_raw_data) : 'unlimited'} qunatity 
+        and ${quota_quantity_raw_data > 0 ? size_utils.human_size(quota_quantity_raw_data) : 'unlimited'} quantity ${mode_desc}
         was set on ${bucket.name.unwrap()} by ${req.account && req.account.email.unwrap()}`;
 
         single_bucket_update.quota = quota.get_config();
@@ -1096,19 +1177,22 @@ async function update_buckets(req) {
     };
     let update_events = [];
     let update_alerts = [];
+    let enable_strict = false;
     dbg.log0(`update buckets: updating with params:`, req.rpc_params);
     for (const update_request of req.rpc_params) {
         const bucket = find_bucket(req, update_request.name);
         const tiering_policy = update_request.tiering &&
             resolve_tiering_policy(req, update_request.tiering);
-        const { updates, inserts, events, alerts } = await get_bucket_changes(
+        const bucket_changes = await get_bucket_changes(
             req, update_request, bucket, tiering_policy);
+        const { updates, inserts, events, alerts } = bucket_changes;
+        enable_strict = enable_strict || Boolean(bucket_changes.enable_strict);
         _.mergeWith(insert_changes, inserts, (existing_inserts, new_inserts) => (existing_inserts || []).concat(new_inserts));
         _.mergeWith(update_changes, updates, (existing_inserts, new_inserts) => (existing_inserts || []).concat(new_inserts));
         update_events = update_events.concat(events);
         update_alerts = update_alerts.concat(alerts);
     }
-
+    if (enable_strict) await create_bucket_quota_trigger(req.system._id);
     await system_store.make_changes({
         insert: insert_changes,
         update: update_changes
@@ -1121,6 +1205,45 @@ async function update_buckets(req) {
 const DELETE_BUCKET_AND_OBJECTS_MESSAGES = {
     OBJECT_LOCKED: 'Cannot delete bucket: one or more objects are protected by Object Lock (retention or legal hold)',
 };
+
+// Holds the in-flight create_quota_trigger call so that concurrent requests
+// (e.g. update_bucket retries) share it instead of installing the trigger twice.
+/** @type {Promise<void> | undefined} */
+let pending_create_quota_trigger;
+
+/**
+ * Call create_quota_trigger only if no call is pending, otherwise await the pending one.
+ * @param {string} system_id
+ */
+async function create_quota_trigger_once(system_id) {
+    if (pending_create_quota_trigger) {
+        dbg.log0('update_buckets: create_quota_trigger already in progress, waiting for it');
+    } else {
+        pending_create_quota_trigger = server_rpc.client.object.create_quota_trigger({}, {
+            auth_token: auth_server.make_auth_token({
+                system_id: system_id,
+                role: 'admin',
+            })
+        }).finally(() => {
+            pending_create_quota_trigger = undefined;
+        });
+    }
+    await pending_create_quota_trigger;
+}
+
+/**
+ * Create quota trigger if the bucket update command enable strict mode for bucket
+ * @param {string} system_id - system id
+ */
+
+async function create_bucket_quota_trigger(system_id) {
+    const start_time = Date.now();
+    dbg.log0(`update_buckets: create_quota_trigger called started at ${start_time}.`);
+    await create_quota_trigger_once(system_id);
+    const end_time = Date.now();
+    const took_ms = end_time - start_time;
+    dbg.log0(`update_buckets: create_quota_trigger called ended at ${end_time}, took ${took_ms} ms`);
+}
 
 // Same idea as can_delete_bucket: return an RPC code when wipe must be refused.
 // Namespace buckets are not hosted object MD, so these checks do not apply.
@@ -1230,7 +1353,28 @@ async function delete_bucket(req) {
             system: req.system._id,
             bucket: bucket._id
         });
+        await delete_bucket_quota_usage(req, bucket);
     });
+}
+
+ /**
+ * Delete the all the bucket related shard from quotausages schema 
+ * @param {Object} req
+ * @param {Object} bucket
+ */
+async function delete_bucket_quota_usage(req, bucket) {
+    try {
+        await server_rpc.client.object.delete_quota_usage({
+            scope_id: bucket._id
+        }, {
+            auth_token: auth_server.make_auth_token({
+                system_id: req.system._id,
+                role: 'admin',
+            })
+        });
+    } catch (err) {
+        dbg.warn('Error deleting quota usage configuration rules', err, err.stack);
+    }
 }
 
 /**
@@ -2156,7 +2300,8 @@ async function get_bucket_replication(req) {
     if (!replication_id) throw new RpcError('NO_REPLICATION_ON_BUCKET');
 
     const replication = await replication_store.instance().get_replication_by_id(replication_id);
-    const bucket_names_replication = _.map(replication, rule => {
+    if (!replication) throw new RpcError('NO_REPLICATION_ON_BUCKET');
+    const bucket_names_replication = _.map(replication.rules, rule => {
         const named_rule = { ...rule, destination_bucket: system_store.data.get_by_id(rule.destination_bucket).name };
         delete named_rule.rule_status;
         return named_rule;
@@ -2164,8 +2309,14 @@ async function get_bucket_replication(req) {
 
     const res = {
         rules: bucket_names_replication,
-        log_replication_info: replication.log_replication_info
     };
+
+    // The RPC API schema expects a flat shape with logs_location / endpoint_type at the top
+    // level, so we must denormalize before returning.
+    const log_replication_info = replication_utils._denormalize_log_replication_info(replication.log_replication_info);
+    if (log_replication_info) {
+        res.log_replication_info = log_replication_info;
+    }
 
     return res;
 }
@@ -2256,6 +2407,36 @@ async function validate_replication(req) {
             }
         }
     }
+
+    validate_log_replication_logs_bucket(req);
+}
+
+function validate_log_replication_logs_bucket(req) {
+    const log_repl_info = req.rpc_params.replication_policy.log_replication_info;
+    if (!log_repl_info) return;
+
+    // Skip for Azure and AWS, as the logs bucket doesn't exist locally.
+    if (log_repl_info.endpoint_type !== 'NOOBAA') return;
+
+    // NOOBAA: logs_location.logs_bucket must be an existing NooBaa bucket.
+    const logs_bucket_name = log_repl_info.logs_location?.logs_bucket;
+    if (!logs_bucket_name) {
+        throw new RpcError('INVALID_TARGET_BUCKET', 'logs_location.logs_bucket is required for NOOBAA log-based replication');
+    }
+
+    const source_bucket = req.system.buckets_by_name && req.system.buckets_by_name[req.rpc_params.name.unwrap()];
+
+    const logs_bucket = req.system.buckets_by_name && req.system.buckets_by_name[logs_bucket_name];
+    if (!logs_bucket) {
+        dbg.error('log replication target bucket not exist', logs_bucket_name);
+        throw new RpcError('INVALID_TARGET_BUCKET', 'The log bucket for log-based replication does not exist');
+    }
+
+    if (source_bucket && !system_store.has_same_id(logs_bucket.owner_account, source_bucket.owner_account)) {
+        dbg.error('log replication target bucket', logs_bucket,
+            'is not owned by the same owner account as the source bucket');
+        throw new RpcError('INVALID_TARGET_BUCKET', 'The log bucket for log-based replication is not owned by you');
+    }
 }
 
 function normalize_replication(req) {
@@ -2274,10 +2455,12 @@ function normalize_replication(req) {
 
     // Check whether endpoint_type was supplied or not
     // A default value of AWS is assumed if not supplied in order to ensure backward compatibility.
-    // No further checks are in place since endpoint_type is defined as an enum in the API spec, and is limited to AWS and AZURE at the moment.
+    // No further checks are in place since endpoint_type is defined as an enum in the API spec, and is limited to AWS, AZURE and NOOBAA at the moment.
     if (req.rpc_params.replication_policy.log_replication_info?.endpoint_type) {
         if (req.rpc_params.replication_policy.log_replication_info.endpoint_type === 'AZURE') {
             replication_info_dict = { azure_log_replication_info: _.omit(log_replication_info, 'endpoint_type') };
+        } else if (req.rpc_params.replication_policy.log_replication_info.endpoint_type === 'NOOBAA') {
+            replication_info_dict = { noobaa_log_replication_info: _.omit(log_replication_info, 'endpoint_type') };
         }
     } else {
         replication_info_dict = { aws_log_replication_info: log_replication_info };
@@ -2771,6 +2954,7 @@ exports.put_bucket_replication = put_bucket_replication;
 exports.get_bucket_replication = get_bucket_replication;
 exports.delete_bucket_replication = delete_bucket_replication;
 exports.validate_replication = validate_replication;
+exports.validate_log_replication_logs_bucket = validate_log_replication_logs_bucket;
 
 exports.get_public_access_block = get_public_access_block;
 exports.put_public_access_block = put_public_access_block;

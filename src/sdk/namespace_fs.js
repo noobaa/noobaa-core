@@ -21,6 +21,7 @@ const size_utils = require('../util/size_utils');
 const http_utils = require('../util/http_utils');
 const native_fs_utils = require('../util/native_fs_utils');
 const FileWriter = require('../util/file_writer');
+const checksum_utils = require('../util/checksum_utils');
 const LRUCache = require('../util/lru_cache');
 const nb_native = require('../util/nb_native');
 const RpcError = require('../rpc/rpc_error');
@@ -75,6 +76,10 @@ const XATTR_USER_PREFIX = 'user.';
 const XATTR_NOOBAA_INTERNAL_PREFIX = XATTR_USER_PREFIX + 'noobaa.';
 // TODO: In order to verify validity add content_md5_mtime as well
 const XATTR_MD5_KEY = XATTR_USER_PREFIX + 'content_md5';
+const XATTR_CHECKSUM_PREFIX = XATTR_NOOBAA_INTERNAL_PREFIX + 'checksum';
+const XATTR_CHECKSUM_ALGORITHM = XATTR_CHECKSUM_PREFIX + '_algorithm';
+const XATTR_CHECKSUM_VALUE = XATTR_CHECKSUM_PREFIX + '_value';
+const XATTR_CHECKSUM_TYPE = XATTR_CHECKSUM_PREFIX + '_type';
 const XATTR_CONTENT_TYPE = XATTR_NOOBAA_INTERNAL_PREFIX + 'content_type';
 const XATTR_CONTENT_ENCODING = XATTR_NOOBAA_INTERNAL_PREFIX + 'content_encoding';
 const XATTR_PART_OFFSET = XATTR_NOOBAA_INTERNAL_PREFIX + 'part_offset';
@@ -1265,6 +1270,7 @@ class NamespaceFS {
                 upload_res = await bp.sem.surround_count(
                     bp.buf_size, async () => this._upload_stream(upload_params));
                 upload_params.digest = upload_res.digest;
+                upload_params.checksum_digest_b64 = upload_res.checksum_digest_b64;
             }
 
             const upload_info = await this._finish_upload(upload_params);
@@ -1385,7 +1391,7 @@ class NamespaceFS {
     // xattr_copy = false implies on non server side copy fallback copy (copy status = FALLBACK)
     // target file can be undefined when it's a folder created and size is 0
     async _finish_upload({ fs_context, params, open_mode, target_file, upload_path, file_path, digest = undefined,
-        copy_res = undefined, offset, object_sdk }) {
+        copy_res = undefined, offset, object_sdk, checksum_digest_b64 = undefined }) {
         const part_upload = file_path === upload_path;
         const same_inode = params.copy_source && copy_res === COPY_STATUS_ENUM.SAME_INODE;
         const should_replace_xattr = params.copy_source ? copy_res === COPY_STATUS_ENUM.FALLBACK : true;
@@ -1443,8 +1449,14 @@ class NamespaceFS {
                 });
             }
         }
+        const applied_checksum = this._apply_checksum_xattr(
+            fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr);
+        fs_xattr = applied_checksum.fs_xattr;
+        // Clear the old checksum before saving the new file info. Otherwise a previous SHA-512 stays.
         if (fs_xattr && !is_disabled_dir_content && should_replace_xattr) {
-            await target_file.replacexattr(fs_context, fs_xattr);
+            await target_file.replacexattr(fs_context, fs_xattr, XATTR_CHECKSUM_PREFIX);
+            // The file info was read before the clear. Remove the old checksum so the reply matches the file.
+            this._drop_cleared_checksum_xattr(stat);
         }
         // fsync
         if (config.NSFS_TRIGGER_FSYNC) await target_file.fsync(fs_context);
@@ -1460,11 +1472,18 @@ class NamespaceFS {
 
         // when object is a dir, xattr are set on the folder itself and the content is in .folder file
         // we still should put the xattr if copy is link/same inode because we put the xattr on the directory
+        // A linked copy uses the same file as the source, so the checksum is saved on the directory instead.
+        let dir_checksum;
         if (is_disabled_dir_content) {
-            await this._assign_dir_content_to_xattr(fs_context, fs_xattr, { ...params, size: stat.size }, copy_xattr);
+            dir_checksum = await this._assign_dir_content_to_xattr(
+                fs_context, fs_xattr, { ...params, size: stat.size }, copy_xattr, copy_res, stat.xattr);
         }
         stat.xattr = { ...stat.xattr, ...fs_xattr };
-        const upload_info = this._get_upload_info(stat, fs_xattr && fs_xattr[XATTR_VERSION_ID]);
+        const upload_info = this._get_upload_info(
+            stat,
+            fs_xattr && fs_xattr[XATTR_VERSION_ID],
+            applied_checksum.stored || dir_checksum || this._checksum_from_xattr(stat.xattr),
+        );
         return upload_info;
     }
 
@@ -1742,6 +1761,7 @@ class NamespaceFS {
                 fs_context,
                 offset,
                 md5_enabled,
+                checksum_algorithm: params.checksum_params?.checksum_algorithm,
                 stats: this.stats,
                 bucket: params.bucket,
                 namespace_resource_id: this.namespace_resource_id,
@@ -1764,7 +1784,12 @@ class NamespaceFS {
             } else {
                 await file_writer.write_entire_stream(params.source_stream, { signal });
             }
-            return { digest: file_writer.digest, total_bytes: file_writer.total_bytes, rdma_reply };
+            return {
+                digest: file_writer.digest,
+                total_bytes: file_writer.total_bytes,
+                rdma_reply,
+                checksum_digest_b64: file_writer.checksum_digest_b64,
+            };
         } catch (error) {
             dbg.error('_upload_stream had error: ', error);
             throw error;
@@ -1842,7 +1867,11 @@ class NamespaceFS {
             params.obj_id = crypto.randomUUID();
             params.mpu_path = this._mpu_path(params);
             await native_fs_utils._create_path(params.mpu_path, fs_context);
-            const create_params = JSON.stringify({ ...params, source_stream: null });
+            const create_params = JSON.stringify({
+                ...params,
+                source_stream: null,
+                checksum_params: checksum_utils.algorithm_only_params(params.checksum_params),
+            });
 
             await this._throw_if_storage_class_not_supported(params.storage_class);
 
@@ -1885,6 +1914,11 @@ class NamespaceFS {
         let part_md_file;
         try {
             await this._load_multipart(params, fs_context);
+            // A part of a SHA-512 upload is hashed even when this request did not repeat the algorithm.
+            const declared_algorithm = await this._declared_checksum_algorithm(params, fs_context);
+            if (declared_algorithm === 'SHA512' && params.checksum_params?.checksum_algorithm !== 'SHA512') {
+                params.checksum_params = { checksum_algorithm: 'SHA512' };
+            }
             await this._throw_if_low_space(fs_context, params.size);
 
             const md_upload_path = this._get_part_md_path(params);
@@ -1922,7 +1956,12 @@ class NamespaceFS {
                 await native_fs_utils.copy_bytes(multi_buffer_pool, fs_context, part_md_file, target_file, params.size, offset, 0);
             }
 
-            md_upload_params = { ...md_upload_params, offset, digest: upload_res.digest };
+            md_upload_params = {
+                ...md_upload_params,
+                offset,
+                digest: upload_res.digest,
+                checksum_digest_b64: upload_res.checksum_digest_b64,
+            };
             const upload_info = await this._finish_upload(md_upload_params);
             return { ...upload_info, rdma_reply: upload_res.rdma_reply };
         } catch (err) {
@@ -1954,12 +1993,15 @@ class NamespaceFS {
                     const num = Number(e.name.slice('part-'.length));
                     const part_path = path.join(params.mpu_path, e.name);
                     const stat = await nb_native().fs.stat(fs_context, part_path);
-                    return {
+                    const part = {
                         num,
                         size: Number(stat.xattr[XATTR_PART_SIZE]),
                         etag: this._get_etag(stat),
                         last_modified: new Date(stat.mtime),
                     };
+                    const part_checksum = this._checksum_from_xattr(stat.xattr);
+                    if (part_checksum) part.checksum_value = part_checksum.checksum_value;
+                    return part;
                 })
             )).filter(e => !Number.isNaN(e.size));
 
@@ -2001,6 +2043,9 @@ class NamespaceFS {
             const { multiparts = [] } = params;
             multiparts.sort((a, b) => a.num - b.num);
             await this._load_multipart(params, fs_context);
+            // Read each part once. The composite and the copied bytes use that same metadata.
+            const { checksum_to_store, part_stats } = await this._completed_multipart_checksum(
+                fs_context, params, multiparts);
             const file_path = this._get_file_path(params);
 
             await this._check_path_in_bucket_boundaries(fs_context, file_path);
@@ -2018,13 +2063,9 @@ class NamespaceFS {
             const last_multipart_num = multiparts[multiparts.length - 1]?.num || 0;
             const is_non_continuous_upload = last_multipart_num !== multiparts.length;
             for (const { num, etag } of multiparts) {
-                const md_part_path = this._get_part_md_path({ ...params, num });
-                const md_part_stat = await nb_native().fs.stat(fs_context, md_part_path);
+                const md_part_stat = part_stats.get(num);
                 const part_size = Number(md_part_stat.xattr[XATTR_PART_SIZE]);
                 const part_offset = Number(md_part_stat.xattr[XATTR_PART_OFFSET]);
-                if (etag !== this._get_etag(md_part_stat)) {
-                    throw new RpcError('INVALID_PART', 'mismatch part etag: ' + util.inspect({ num, etag, md_part_path, md_part_stat, params }));
-                }
                 if (MD5Async) await MD5Async.update(Buffer.from(etag, 'hex'));
 
                 const data_part_path = this._get_part_data_path({ ...params, size: part_size });
@@ -2081,6 +2122,7 @@ class NamespaceFS {
             upload_params.params.content_type = create_params_parsed.content_type;
             upload_params.params.content_encoding = create_params_parsed.content_encoding;
             upload_params.params.lock_settings = create_params_parsed.lock_settings;
+            upload_params.params.checksum_to_store = checksum_to_store;
             if (upload_params.params.lock_settings?.retention?.retain_until_date) {
                 upload_params.params.lock_settings.retention.retain_until_date =
                     new Date(upload_params.params.lock_settings.retention.retain_until_date);
@@ -2747,6 +2789,119 @@ class NamespaceFS {
         return fs_xattr;
     }
 
+    /** Remove checksum fields from file info that was read before those fields were cleared. */
+    _drop_cleared_checksum_xattr(stat) {
+        if (!stat?.xattr) return;
+        stat.xattr = _.pickBy(stat.xattr, (val, key) => !key?.startsWith(XATTR_CHECKSUM_PREFIX));
+    }
+
+    /** Saved SHA-512, or nothing when the file has no checksum. */
+    _checksum_from_xattr(fs_xattr) {
+        if (fs_xattr?.[XATTR_CHECKSUM_ALGORITHM] !== 'SHA512' || !fs_xattr[XATTR_CHECKSUM_VALUE]) return undefined;
+        return {
+            checksum_algorithm: 'SHA512',
+            checksum_value: fs_xattr[XATTR_CHECKSUM_VALUE],
+            checksum_type: fs_xattr[XATTR_CHECKSUM_TYPE],
+        };
+    }
+
+    /** Save a SHA-512. Parts store the digest only. Whole objects also store the type. */
+    _assign_checksum_to_fs_xattr(checksum_params, fs_xattr, include_type) {
+        fs_xattr = Object.assign(fs_xattr || {}, {
+            [XATTR_CHECKSUM_ALGORITHM]: checksum_params.checksum_algorithm,
+            [XATTR_CHECKSUM_VALUE]: checksum_params.checksum_value,
+        });
+        if (include_type && checksum_params.checksum_type) {
+            fs_xattr[XATTR_CHECKSUM_TYPE] = checksum_params.checksum_type;
+        }
+        return fs_xattr;
+    }
+
+    /** Checksum to save, or nothing for a linked copy. A link keeps the checksum already on the file. */
+    _apply_checksum_xattr(fs_xattr, params, checksum_digest_b64, part_upload, should_replace_xattr) {
+        const stored = should_replace_xattr ?
+            this._checksum_to_store(params, checksum_digest_b64, part_upload) : undefined;
+        if (!stored) return { fs_xattr, stored: undefined };
+        return {
+            fs_xattr: this._assign_checksum_to_fs_xattr(stored, fs_xattr, !part_upload),
+            stored,
+        };
+    }
+
+    /** A full copy of a composite keeps that composite. A part stores the hash of its own bytes. */
+    _checksum_to_store(params, checksum_digest_b64, part_upload) {
+        if (params.checksum_to_store) return params.checksum_to_store;
+        const source = params.checksum_params;
+        // A composite value is a hash of part digests, not of the file bytes.
+        if (!part_upload &&
+            source?.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE &&
+            source.checksum_value) {
+            return checksum_utils.checksum_reply_fields(source);
+        }
+        if (!checksum_digest_b64) return undefined;
+        const expected = part_upload && source?.checksum_type === checksum_utils.CHECKSUM_TYPE.COMPOSITE ?
+            { checksum_algorithm: 'SHA512' } :
+            source;
+        const checked = checksum_utils.sha512_checksum_params(checksum_digest_b64, expected);
+        if (!part_upload) return checked;
+        const part = {};
+        checksum_utils.assign_part_checksum(part, checked);
+        return part;
+    }
+
+    /** Source SHA-512 for a linked directory copy. The source file is not changed. */
+    _checksum_carried_on_linked_copy(params, content_xattr) {
+        const from_request = params.checksum_params;
+        if (from_request?.checksum_algorithm === 'SHA512' && from_request.checksum_value) {
+            return checksum_utils.checksum_reply_fields(from_request);
+        }
+        return this._checksum_from_xattr(content_xattr);
+    }
+
+    /** Algorithm saved when the multipart upload was created. */
+    async _declared_checksum_algorithm(params, fs_context) {
+        const { data } = await nb_native().fs.readFile(
+            fs_context,
+            path.join(params.mpu_path, 'create_object_upload'),
+        );
+        const create_params = JSON.parse(data.toString());
+        return create_params.checksum_params?.checksum_algorithm;
+    }
+
+    /**
+     * Read each part once. The ETag check and the composite use that same metadata.
+     * A mismatch on the submitted part SHA-512 fails before the object is assembled.
+     */
+    async _completed_multipart_checksum(fs_context, params, multiparts) {
+        const declared = await this._declared_checksum_algorithm(params, fs_context);
+        const parts = [];
+        const part_stats = new Map();
+        for (const { num, etag, checksum_value } of multiparts) {
+            const md_part_path = this._get_part_md_path({ ...params, num });
+            const stat = await nb_native().fs.stat(fs_context, md_part_path);
+            if (etag !== this._get_etag(stat)) {
+                throw new RpcError('INVALID_PART', 'mismatch part etag: ' + util.inspect({
+                    num, etag, md_part_path, md_part_stat: stat, params,
+                }));
+            }
+            const stored_checksum = stat.xattr?.[XATTR_CHECKSUM_VALUE];
+            // The part checksum was saved at upload. Complete still requires the caller to send it back.
+            if (declared === 'SHA512' && !checksum_value) {
+                throw new RpcError('INVALID_REQUEST',
+                    'The multipart upload was created with SHA-512. Each part in the complete request must include its SHA-512.');
+            }
+            if (checksum_value && checksum_value !== stored_checksum) {
+                throw new RpcError('BAD_DIGEST_CHECKSUM',
+                    'The checksum you specified did not match what we received.');
+            }
+            part_stats.set(num, stat);
+            parts.push(this._checksum_from_xattr(stat.xattr) || {});
+        }
+        const composite = checksum_utils.composite_checksum_from_parts(parts);
+        checksum_utils.assign_multipart_composite(null, declared, composite);
+        return { checksum_to_store: composite, part_stats };
+    }
+
     /**
      * _assign_versions_to_fs_xattr assigns version related xattrs to the file 
      * 1. assign version_id xattr
@@ -2860,15 +3015,26 @@ class NamespaceFS {
      * @returns {Promise<void>}
      * assigns XATTR_DIR_CONTENT xattr to the fs_xattr object of the file and set to the directory
      * existing xattr starting with XATTR_USER_PREFIX will be cleared
+     * A linked copy passes the source checksum. The directory then stores that SHA-512, or drops the previous one.
     */
-    async _assign_dir_content_to_xattr(fs_context, fs_xattr, params, copy_xattr) {
+    async _assign_dir_content_to_xattr(fs_context, fs_xattr, params, copy_xattr, copy_res, content_xattr) {
         const dir_path = this._get_directory_path(params);
         fs_xattr = Object.assign(fs_xattr || {}, {
             [XATTR_DIR_CONTENT]: params.size || 0
         });
-        // when copying xattr we shouldn't clear user xattr
-        const clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
+        const linked_copy = copy_res === COPY_STATUS_ENUM.LINKED;
+        let carried;
+        if (linked_copy) {
+            carried = this._checksum_carried_on_linked_copy(params, content_xattr);
+            if (carried) fs_xattr = this._assign_checksum_to_fs_xattr(carried, fs_xattr, true);
+        }
+        // Copying the caller's attributes keeps those keys. A linked or fallback copy still drops the old directory checksum.
+        let clear_xattr = copy_xattr ? '' : XATTR_USER_PREFIX;
+        if (copy_xattr && (linked_copy || copy_res === COPY_STATUS_ENUM.FALLBACK)) {
+            clear_xattr = XATTR_CHECKSUM_PREFIX;
+        }
         await this.set_fs_xattr_op(fs_context, dir_path, fs_xattr, clear_xattr);
+        return carried;
     }
 
     /**
@@ -3024,6 +3190,11 @@ class NamespaceFS {
             xattr['tape-md5'] = stat.xattr[Glacier.GPFS_DMAPI_XATTR_TAPE_MD5];
         }
 
+        const checksum = this._checksum_from_xattr(stat.xattr);
+        const checksum_reply = checksum && {
+            ChecksumSHA512: checksum.checksum_value,
+            ...(checksum.checksum_type ? { ChecksumType: checksum.checksum_type } : {}),
+        };
         return {
             obj_id: etag,
             bucket,
@@ -3044,6 +3215,10 @@ class NamespaceFS {
             tagging: get_tags_from_xattr(stat.xattr),
             nc_noncurrent_time,
             lock_settings,
+            checksum_algorithm: checksum?.checksum_algorithm,
+            checksum_value: checksum?.checksum_value,
+            checksum_type: checksum?.checksum_type,
+            checksum: checksum_reply,
 
             // temp:
             md5_b64: undefined,
@@ -3062,14 +3237,15 @@ class NamespaceFS {
         return undefined;
     }
 
-    _get_upload_info(stat, version_id) {
+    _get_upload_info(stat, version_id, checksum_params) {
         const etag = this._get_etag(stat);
         const encryption = this._get_encryption_info(stat);
         return {
             etag,
             encryption,
             version_id,
-            size: stat.size
+            size: stat.size,
+            checksum_params,
         };
     }
 
@@ -3881,14 +4057,21 @@ class NamespaceFS {
         }
     }
 
-    // TODO: support GPFS
     async _create_delete_marker(fs_context, params, deleted_version_info, is_dir) {
         let retries = config.NSFS_RENAME_RETRIES;
         let upload_params;
         let delete_marker_version_id;
+        const is_gpfs = native_fs_utils._is_gpfs(fs_context);
+        // On GPFS open an unnamed tmpfile ('wt' / O_TMPFILE) anchored in the destination .versions/
+        // dir and publish it with linkfileat, instead of creating a named entry in the bucket wide
+        // <tmpdir>/uploads/ dir and renaming it across directories. The destination file name is not
+        // known yet (the version id is derived from the new inode), but the destination directory is -
+        // _get_version_path() without a version id returns a path whose dirname is that .versions/ dir.
+        const open_mode = is_gpfs ? 'wt' : 'w';
+        const open_path = is_gpfs ? this._get_version_path(params.key, undefined, is_dir) : undefined;
         for (; ;) {
             try {
-                upload_params = await this._start_upload(fs_context, undefined, undefined, params, 'w');
+                upload_params = await this._start_upload(fs_context, undefined, open_path, params, open_mode);
 
                 const stat = await upload_params.target_file.stat(fs_context);
                 if (this._is_versioning_enabled()) {
@@ -3902,9 +4085,14 @@ class NamespaceFS {
 
                 const fs_xattr = this._assign_versions_to_fs_xattr(stat, undefined, true);
                 if (fs_xattr) await upload_params.target_file.replacexattr(fs_context, fs_xattr);
-                // create .version in case we don't have it yet
-                await native_fs_utils._make_path_dirs(file_path, fs_context);
-                await nb_native().fs.rename(fs_context, upload_params.upload_path, file_path);
+                if (is_gpfs) {
+                    // .versions/ was already created by open_file() when opening the tmpfile
+                    await upload_params.target_file.linkfileat(fs_context, file_path);
+                } else {
+                    // create .version in case we don't have it yet
+                    await native_fs_utils._make_path_dirs(file_path, fs_context);
+                    await nb_native().fs.rename(fs_context, upload_params.upload_path, file_path);
+                }
                 return delete_marker_version_id;
             } catch (err) {
                 dbg.warn(`NamespaceFS: _create_delete_marker failed error: retries=${retries}`, err);

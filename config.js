@@ -75,8 +75,10 @@ config.S3_SERVICE_CERT_PATH = '/etc/s3-secret';
 config.STS_SERVICE_CERT_PATH = '/etc/sts-secret';
 config.IAM_SERVICE_CERT_PATH = '/etc/iam-secret';
 config.VECTOR_SERVICE_CERT_PATH = '/etc/vector-secret';
+config.TABLES_SERVICE_CERT_PATH = '/etc/tables-secret';
 config.MGMT_SERVICE_CERT_PATH = '/etc/mgmt-secret';
 config.EXTERNAL_DB_SERVICE_CERT_PATH = '/etc/external-db-secret';
+config.BG_SERVICE_CERT_PATH = '/etc/bg-secret';
 
 config.TLS_CONFIGURABLE_SERVERS = [
     'S3',
@@ -84,7 +86,9 @@ config.TLS_CONFIGURABLE_SERVERS = [
     'IAM',
     'MGMT',
     'METRICS',
-    'VECTOR'
+    'BG_METRICS',
+    'VECTOR',
+    'TABLES'
 ];
 config.TLS_MIN_VERSION = process.env.TLS_MIN_VERSION || '';
 config.TLS_CIPHERS = process.env.TLS_CIPHERS || '';
@@ -93,7 +97,8 @@ config.TLS_GROUPS = process.env.TLS_GROUPS || '';
 /////////////////
 // LDAP CONFIG //
 /////////////////
-config.LDAP_CONFIG_PATH = '/etc/noobaa-server/ldap_config';
+config.LDAP_CONFIG_PATH = '/etc/noobaa-server/idp/ldap_config/config.json';
+config.LDAP_RELOAD_CONFIG_INTERVAL = 10 * 1000;
 //////////////////
 // OIDC CONFIG  //
 //////////////////
@@ -142,10 +147,27 @@ config.ENABLE_DEV_RANDOM_SEED = process.env.DISABLE_DEV_RANDOM_SEED === 'false' 
 ////////////////
 
 config.AGENT_RPC_PROTOCOL = 'n2n';
-config.AGENT_RPC_PORT = process.env.AGENT_PORT || '9999';
+// Default agent WSS listen (PV-pool). Must match noobaa-pvpool NetworkPolicy (60101-60600).
+config.AGENT_RPC_PORT = process.env.AGENT_PORT || '60101';
+// When AGENT_RPC_PORT is busy (e.g. hostNetwork and another agent on the same node),
+// try the next ports in this range. Endpoints advertise the port that actually bound.
+config.AGENT_RPC_PORT_RANGE_MIN = 60101;
+config.AGENT_RPC_PORT_RANGE_MAX = 60600;
 
 config.RPC_CONNECT_TIMEOUT = 120 * 1000;
 config.RPC_SEND_TIMEOUT = 120 * 1000;
+// Per-endpoint WSS dial handshake timeout.
+// Must stay below RPC_CONNECT_TIMEOUT.
+config.N2N_WSS_DIAL_TIMEOUT_MS = 15 * 1000;
+// Start another endpoint after this delay if no WSS dial has won yet.
+config.N2N_WSS_DIAL_DELAY_MS = 250;
+
+// How long a system may stay in INITIALIZING before _init() treats it as a
+// create_system that died mid-way and completes it. Must be safely above the
+// longest a real create_system can run (bounded by RPC_SEND_TIMEOUT above) so a
+// legitimately in-flight create_system - on this or any replica - is never
+// prematurely recovered.
+config.CREATE_SYSTEM_INITIALIZING_GRACE_MS = 3 * 60 * 1000;
 
 config.RPC_PING_INTERVAL_MS = 20000;
 // setting number of pings above the time it takes to get connect timeout
@@ -155,11 +177,16 @@ config.RECONN_BACKOFF_BASE = 250;
 config.RECONN_BACKOFF_MAX = 5000;
 config.RECONN_BACKOFF_FACTOR = 1.2;
 
+// Cloud hosted agents' N2N listen on core. Must match noobaa-core NetworkPolicy (60100).
 config.CLOUD_AGENTS_N2N_PORT = 60100;
 // TODO: Should check what PORT we are interested in taking
 config.MONGO_AGENTS_N2N_PORT = 60100;
 
 config.N2N_OFFER_INTERNAL = false;
+
+// When true, use legacy ICE for n2n peers (instead of WSS).
+// All agents and core n2n clients must use the same value (no mixed wire protocol).
+config.ROLLBACK_N2N_TO_ICE = process.env.ROLLBACK_N2N_TO_ICE === 'true';
 
 /////////////////////
 // ENDPOINT CONFIG //
@@ -273,9 +300,45 @@ config.ROOT_KEY_MOUNT = '/etc/noobaa-server/root_keys';
 
 config.DB_TYPE = /** @type {nb.DBType} */ (process.env.DB_TYPE || 'postgres');
 
+config.MESSAGE_QUEUE_TYPE = 'postgres';
+config.MESSAGE_QUEUE_DEFAULT_VISIBILITY_MS = 60 * 60 * 1000;
+config.MESSAGE_QUEUE_DEFAULT_RETRY_LIMIT = 0;
+config.MESSAGE_QUEUE_DEFAULT_RETRY_DELAY_MS = 1000;
+config.MESSAGE_QUEUE_DEFAULT_CAPACITY = 10000;
+config.MESSAGE_QUEUE_DEFAULT_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
+config.MESSAGE_QUEUE_MAX_DEAD = 100;
+
+config.MESSAGE_QUEUE_CLEANER_ENABLED = false;
+config.MESSAGE_QUEUE_CLEANER_CYCLE = 15 * 60 * 1000; // 15 minutes, after a pass that deleted rows
+config.MESSAGE_QUEUE_CLEANER_EMPTY_DELAY = 15 * 60 * 1000; // 15 minutes, when nothing was deleted
+config.MESSAGE_QUEUE_CLEANER_ERROR_DELAY = 60 * 1000; // 1 minute, retry after a failed pass
+config.MESSAGE_QUEUE_CLEANER_BATCH_DELAY = 100; // 100ms, delay between batches
+config.MESSAGE_QUEUE_CLEANER_BATCH_SIZE = 1000;
+
+config.BG_EXECUTOR_BATCH_DELAY = 100;
+config.BG_EXECUTOR_EMPTY_DELAY = 1000;
+config.BG_EXECUTOR_ERROR_DELAY = 3000;
+config.BG_EXECUTOR_WORKERS = 1;
+config.BG_EXECUTOR_SYSTEM_WAIT_TIMEOUT_MS = 2 * 60 * 1000;
+// Percent of executor draws for replication. bg_queues_utils.js stores it on BG_TASK_QUEUES.replication.weight.
+config.REPLICATION_EXECUTOR_WEIGHT = 100;
+
 config.POSTGRES_DEFAULT_MAX_CLIENTS = 10;
-config.POSTGRES_MD_MAX_CLIENTS = (process.env.LOCAL_MD_SERVER === 'true') ? 70 : 10;
+// md pool size, default 10. Endpoints serving md in-process (LOCAL_MD_SERVER) get the full pool. The bg
+// executor also serves md in-process but only to copy replicated objects, so it keeps the small default
+// pool to stay cheap as executors scale out (the operator's max_connections budget assumes this).
+config.POSTGRES_MD_MAX_CLIENTS = (process.env.LOCAL_MD_SERVER === 'true' && process.env.BG_WORKERS_MODE !== 'executor') ? 70 : 10;
 config.POSTGRES_CONNECTION_TIMEOUT_MS = 10 * 1000;
+// Idle time before the first TCP keepalive probe on a pooled connection. Keepalive is the only
+// way to notice a peer that vanished while we are waiting to read a query result - there is no
+// unacknowledged data for the kernel to retransmit, so no TCP timer expires on its own.
+// Node's setKeepAlive goes through uv_tcp_keepalive, which hardcodes TCP_KEEPINTVL=1s and
+// TCP_KEEPCNT=10 rather than using net.ipv4.tcp_keepalive_intvl/_probes, so a dead peer is
+// detected about 10s after this idle delay - ~40s in total at the current value.
+// 0 does not disable it, it means "leave TCP_KEEPIDLE at the OS default" (typically 2h).
+config.POSTGRES_TCP_KEEPALIVE_DELAY_MS = 30 * 1000;
+// Bounds waits for MultiTableBulkOp advisory locks (e.g. system_store.make_changes)
+config.POSTGRES_LOCK_TIMEOUT_MS = 10 * 1000;
 
 //whether to use read-only postgres replica cluster
 //ro host is set by operator in process.env.POSTGRES_HOST_RO
@@ -292,7 +355,6 @@ config.INTERNAL_STORAGE_POOL_NAME = 'system-internal-storage-pool';
 // config.SPILLOVER_TIER_NAME = 'bucket-spillover-tier';
 config.ALLOW_BUCKET_CREATE_ON_INTERNAL = true;
 config.BUCKET_AUTOCONF_TIER2_ENABLED = false;
-config.SYSTEM_STORE_LOAD_CONCURRENCY = parseInt(process.env.SYSTEM_STORE_LOAD_CONCURRENCY, 10) || 5;
 // SYSTEM_STORE_SOURCE determines the preferred source for loading system_store data.
 // "DB" = load from the database (backend is chosen by DB_TYPE env, default postgres).
 // "CORE" = load from the system_server in noobaa-core (cluster master in-memory copy).
@@ -350,6 +412,17 @@ config.IO_STREAM_SEMAPHORE_SIZE_CAP = config.IO_STREAM_SPLIT_SIZE * 8;
 config.IO_STREAM_MINIMAL_SIZE_LOCK = 1 * 1024 * 1024;
 config.IO_OBJECT_RANGE_ALIGN = 32 * 1024 * 1024;
 config.IO_STREAM_SEMAPHORE_TIMEOUT = 120 * 1000;
+// NSFS_GET_DRAIN_TIMEOUT bounds how long one GET response chunk may wait for the client
+// socket to drain before the connection is torn down and the nsfs buffer-pool buffers it
+// holds are released. A stalled or zero-window reader otherwise pins two large (nsfs_l)
+// buffers for the life of its connection; enough such readers empty the per-fork pool and
+// healthy GETs then block on the buffer semaphore until IO_STREAM_SEMAPHORE_TIMEOUT and
+// fail with 503 SlowDown.
+// Milliseconds. 0 disables the timeout: the timer restarts for every
+// chunk, so a value of T also cuts off any legitimate client slower than one buffer per T
+// (with NSFS_BUF_SIZE_L at 8 MiB, 600000 means ~14 KB/s). Set it only after checking that
+// floor against the slowest clients you intend to serve.
+config.NSFS_GET_DRAIN_TIMEOUT = 1000 * 60 * 10; //10 minutes
 config.VIDEO_READ_STREAM_PRE_FETCH_LOAD_CAP = 5 * 1000;
 config.IO_SEMAPHORE_CAP = Math.max(
     config.BUFFERS_MEM_LIMIT, // upper limit
@@ -438,6 +511,28 @@ config.OBJECT_RECLAIMER_BATCH_SIZE = 100;
 config.OBJECT_RECLAIMER_BATCH_DELAY = 100;
 config.OBJECT_RECLAIMER_ERROR_DELAY = 3000;
 config.OBJECT_RECLAIMER_ABORT_CONCURRENCY = 100;
+// How many chunks the reclaimer's chunk sweep looks at per cycle.
+config.OBJECT_RECLAIMER_CHUNK_BATCH_SIZE = 1000;
+// How long a deleted object, and a chunk that lost its last part, are left alone
+// before the reclaimer may touch them.
+//
+// This is the margin that lets every liveness check on the upload path be a plain
+// indexed SELECT instead of a row lock. A writer that reads its object (or its
+// chunk) as live knows the reclaimer cannot destroy it for at least this long.
+//
+// What the margin has to cover is the gap between a check and the insert it
+// guards - microseconds - and not how long an upload takes. That distinction is
+// the reason every such check sits immediately before the write rather than
+// wherever the decision was first made: GetMapping picks a dedup target, but it
+// is PutMapping that re-checks it (see PutMapping#check_chunks_referenceable),
+// because the client can spend longer than this grace writing blocks in between.
+//
+// The checks must also read the primary. A read-only replica may lag by more
+// than this value, and "it was live a moment ago" read off a stale snapshot
+// says nothing about the primary.
+//
+// Raising it only delays space reclamation.
+config.RECLAIM_GRACE = 5 * 60 * 1000;
 
 
 //////////////////
@@ -655,8 +750,6 @@ config.NAMED_DEFAULTS = {
     FORWARDERS_OPTION_FILE: '/etc/noobaa_configured_dns.conf'
 };
 
-config.CLUSTER_HB_INTERVAL = 1 * 60000;
-config.CLUSTER_NODE_MISSING_TIME = 3 * 60000;
 config.SUPERVISOR_PROGRAM_SEPERATOR = '#endprogram';
 
 config.SUPERVISOR_DEFAULTS = {
@@ -687,10 +780,10 @@ config.PROMETHEUS_PREFIX = 'NooBaa_';
 
 // Ports where prometheus metrics are served
 config.WS_METRICS_SERVER_PORT = 7001;
-config.BG_METRICS_SERVER_PORT = 7002;
 config.HA_METRICS_SERVER_PORT = 7003;
 config.EP_METRICS_SERVER_PORT = 7004;
 config.EP_METRICS_SERVER_SSL_PORT = 9443;
+config.BG_METRICS_SERVER_SSL_PORT = 9445;
 
 //////////////////////////////
 // OAUTH RELATES            //
@@ -795,8 +888,10 @@ config.BUCKET_REPLICATION_MAX_DST_BUCKETS = 100;
 config.REPLICATION_SEMAPHORE_CAP = 5000;
 config.REPLICATION_SEMAPHORE_TIMEOUT = 300 * 1000;
 config.REPLICATION_ENABLED = true;
+config.REPLICATION_COPY_USE_LOCAL_ENDPOINT = true;
 config.LOG_REPLICATION_ENABLED = true;
 config.AWS_LOG_CANDIDATES_LIMIT = 10;
+config.NOOBAA_LOG_CANDIDATES_LIMIT = 10;
 config.BUCKET_LOG_REPLICATOR_DELAY = 5 * 60 * 1000;
 config.BUCKET_LOG_REPLICATOR_BUSY_DELAY = 5 * 1000;
 config.AZURE_QUERY_TRUNCATION_MAX_SIZE_IN_BITS = 10 * 1024 * 1024;
@@ -806,6 +901,15 @@ config.BUCKET_DIFF_FOR_REPLICATION = true;
 config.BUCKET_REPLICATION_SKIP_METADATA_CHECK_NON_VERSIONED = false;
 config.LOG_REPLICATION_MAX_CONCURRENT_POLICIES = 10;
 config.LOG_REPLICATION_MAX_CONCURRENT_RULES = 10;
+config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = 100;
+config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = 5000;
+config.REPLICATION_COPY_CONCURRENCY = 100;
+config.REPLICATION_QUEUE_VISIBILITY_MS = 60 * 60 * 1000;
+config.REPLICATION_QUEUE_RETRY_LIMIT = 0;
+config.REPLICATION_QUEUE_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
+config.REPLICATION_QUEUE_RETRY_DELAY_MS = 1000;
+// change to 'postgres' to enable replication queue in postgres, or 'none' to disable it
+config.REPLICATION_QUEUE_TYPE = 'none';
 
 ////////////////////////////////
 //      BUCKET LOGGING        //
@@ -1121,6 +1225,9 @@ config.NSFS_LIST_IGNORE_ENTRY_ON_EINVAL = true;
 
 config.NSFS_CUSTOM_BUCKET_PATH_HTTP_HEADER = 'x-noobaa-custom-bucket-path';
 config.NSFS_CUSTOM_BUCKET_PATH_ALLOWED_LIST = ''; // colon separated list of paths prefixes
+// Default for S3 CreateBucket reuse of an existing storage directory (overridable per-request via header)
+config.NSFS_CREATE_BUCKET_ON_EXISTING_PATH_ENABLED = false;
+config.NSFS_CREATE_BUCKET_ON_EXISTING_PATH_HTTP_HEADER = 'x-noobaa-create-bucket-on-existing-path';
 // Per-request header to force-expire a restored glacier/deep-archive object on GET
 config.NSFS_GLACIER_FORCE_EVICT_HTTP_HEADER = 'x-noobaa-glacier-force-evict';
 
@@ -1145,6 +1252,7 @@ config.ENDPOINT_SSL_STS_PORT = Number(process.env.ENDPOINT_SSL_STS_PORT) || 7443
 // Remove the NC NSFS condition when NC NSFS starts to support IAM.
 config.ENDPOINT_SSL_IAM_PORT = Number(process.env.ENDPOINT_SSL_IAM_PORT) || (process.env.NC_NSFS_NO_DB_ENV === 'true' ? -1 : 13443);
 config.ENDPOINT_SSL_VECTOR_PORT = Number(process.env.ENDPOINT_SSL_VECTOR_PORT) || 14443;
+config.ENDPOINT_SSL_TABLES_PORT = Number(process.env.ENDPOINT_SSL_TABLES_PORT) || 15443;
 // each fork will get port in range [ENDPOINT_FORK_PORT_BASE, ENDPOINT_FORK_PORT_BASE + number of forks - 1)]
 config.ENDPOINT_FORK_PORT_BASE = Number(process.env.ENDPOINT_FORK_PORT_BASE) || undefined;
 config.ALLOW_HTTP = false;
@@ -1178,6 +1286,9 @@ config.NC_DISABLE_ACCESS_CHECK = false;
 config.NC_DISABLE_HEALTH_ACCESS_CHECK = false;
 config.NC_DISABLE_POSIX_MODE_ACCESS_CHECK = true;
 config.NC_DISABLE_SCHEMA_CHECK = false;
+// When true (NC only), IAM users with no inline policies are allowed (pre-#9307 / pre-#9879 behavior).
+// Default false keeps AWS-aligned IMPLICIT_DENY for empty inline policies. Does not apply to assumed roles.
+config.NC_DISABLE_IAM_USER_POLICY_ENFORCEMENT = false;
 
 config.ENTROPY_DISK_SIZE_THRESHOLD = 100 * 1024 * 1024;
 config.ENTROPY_MIN_THRESHOLD = 512;
@@ -1223,6 +1334,12 @@ config.GPFS_DOWN_DELAY = 1000;
 //Quota
 config.QUOTA_LOW_THRESHOLD = 80;
 config.QUOTA_MAX_OBJECTS = Number.MAX_SAFE_INTEGER;
+// Endpoint cache of used_bytes/used_objects. Override on the endpoint pod with QUOTA_USAGE_CACHE_EXPIRY_MS (milliseconds).
+config.QUOTA_USAGE_CACHE_EXPIRY_MS = Number(process.env.QUOTA_USAGE_CACHE_EXPIRY_MS) || 1000;
+config.QUOTA_USAGE_CACHE_MAX_ITEMS = 100;
+// quotausages shard count, baked into the quota trigger functions at startup.
+// Readers sum every shard, so changing this does not invalidate existing rows.
+config.QUOTA_USAGE_SHARDS = Number(process.env.QUOTA_USAGE_SHARDS) || 64;
 
 //////////////////////////
 //      STS CONFIG      //
@@ -1321,6 +1438,67 @@ config.REINDEX_VECTOR_BUCKETS = true;
 config.REINDEX_VECTOR_BUCKETS_DELAY = 60 * 60 * 1000; // 1 hour default delay
 //after how many row changes (insert and deletion) to reindex a vector index
 config.VECTOR_INDEX_ROWS_REINDEX = 10000;
+
+////////////////////
+///  S3 TABLES  ///
+////////////////////
+
+// Feature flag for the S3 Tables service (§3.7). When false (default) the TABLES listener
+// is not started and no table-related startup work runs. The operator sets it to true
+// through CONFIG_JS_S3_TABLES_ENABLED. The backing-bucket guards are NOT gated on it (§10).
+config.S3_TABLES_ENABLED = false;
+// The highest Iceberg format version a table may be created at or upgraded to (§8.2).
+// Tables are still created at v2 by default - this is what the engine accepts, not what
+// it picks. Enforced on version rises only, so an operator can dial it back to 2 to stop
+// new v3 tables without blocking commits to a table already above it.
+config.S3_TABLES_MAX_FORMAT_VERSION = 3;
+// AWS documents that operations on a table whose metadata.json exceeds 50 MB are not
+// supported. The cap limits growth: a document over it is written only if it is no
+// larger than the one it replaces, so a table over it - after it was lowered - cannot
+// grow, and snapshot expiry still brings it back (§8.1). It has no effect above
+// S3_TABLES_MAX_METADATA_PARSE_BYTES: to allow larger tables, raise both.
+config.S3_TABLES_MAX_METADATA_BYTES = 50 * 1024 * 1024;
+// The largest metadata.json the catalog reads or writes - the document the commit
+// buffer budget is sized against (§8.3). Lowering it below an existing table's size
+// makes that table unreadable - every load and commit fails - until it is raised again.
+config.S3_TABLES_MAX_METADATA_PARSE_BYTES = 50 * 1024 * 1024;
+// The share of this process's memory that table commits may hold: the transform
+// worker's heap and index, plus the document bytes admission lets in flight (§8.3). The
+// rest of the process's share stays with ordinary S3 work and baseline heap. The
+// process's share is the pod's memory limit divided by ENDPOINT_FORKS - which the
+// operator does not set, so in a containerized deployment it is the whole pod.
+// The worker heap is a fixed size derived from the parse caps below, not from any
+// document, and a commit is charged twice its inputs in buffers - so at the 50 MB cap a
+// commit needs about 100 MB of the budget. On a smaller pod, commits to large tables
+// are rejected as Throttled while smaller ones keep working
+// (src/sdk/s3_tables/s3_tables_commit_worker_host.js).
+config.S3_TABLES_MEM_FRACTION = 0.25;
+// The three parse caps (§8.1). The commit engine never parses a stored metadata
+// document whole: its large arrays stay byte ranges, and every other field is parsed
+// only when a commit reads it. These bound what one commit does parse, and the worker
+// heap is sized from the first two - about 120 bytes of heap for each byte - so raising
+// one is a memory decision. A pod too small for them enforces smaller ones.
+// The most of a stored document one commit may parse. Half is for the document's
+// top-level fields other than its large arrays - so table properties and refs, which
+// every append reads, may grow to about half of it together - and half for one stored
+// element beside them, such as a schema.
+config.S3_TABLES_MAX_PARSED_BYTES = 1024 * 1024;
+// The commit request body, which is parsed whole.
+config.S3_TABLES_MAX_COMMIT_BYTES = 1024 * 1024;
+// The elements of a document's large arrays together - snapshots, the two logs,
+// statistics, schemas. Their index costs 24 bytes an element outside the V8 heap, and
+// up to 56 at its peak.
+config.S3_TABLES_MAX_RAW_ELEMENTS = 1000000;
+// How long a commit may wait for room in that budget before it is rejected as Throttled
+// (429) - the bounded queue of §8.3. Shorter than IO_STREAM_SEMAPHORE_TIMEOUT: a commit
+// is a foreground catalog operation whose transform takes well under a second, so a client is
+// better served by a prompt 429, which Iceberg's Java client retries with backoff.
+config.S3_TABLES_ADMISSION_TIMEOUT_MS = 30 * 1000;
+// How long one transform may run in the worker before the worker is terminated and the
+// commit fails with TransientFailure - 409 on a commit (§7.2). A transform at the document
+// cap takes a few seconds, so this only catches a defect - one that would otherwise hold
+// the fork's one worker, and its commit's reservation, for good.
+config.S3_TABLES_TRANSFORM_TIMEOUT_MS = 60 * 1000;
 
 /////////////////////////
 ///  OBJECT_SERVICES  ///

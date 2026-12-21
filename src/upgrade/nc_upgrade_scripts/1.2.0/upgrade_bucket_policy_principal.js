@@ -141,6 +141,7 @@ async function run({ dbg, config_fs: config_fs_param }) {
             number of updated buckets: ${updated_buckets_count}`);
         if (failed_buckets.length > 0) {
             dbg.log0('Failed buckets:', failed_buckets);
+            throw new Error(`NC upgrade process failed, there are ${failed_buckets.length} failed buckets: ${util.inspect(failed_buckets)}`);
         }
     } catch (err) {
         dbg.error('Got error while upgrading buckets policy Principal:', err);

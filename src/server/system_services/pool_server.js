@@ -750,11 +750,16 @@ async function delete_hosts_pool(req, pool) {
         }
     } else {
         dbg.log0(`delete_hosts_pool: removing pool ${pool.name} from the database`);
-        await system_store.make_changes({
+        const changes = {
             remove: {
                 pools: [pool._id]
             }
-        });
+        };
+        const tier_updates = get_tier_updates_pulling_pool(pool);
+        if (tier_updates.length) {
+            changes.update = { tiers: tier_updates };
+        }
+        await system_store.make_changes(changes);
 
         Dispatcher.instance().activity({
             event: 'resource.delete',
@@ -944,6 +949,37 @@ function get_pool_history(req) {
 
 // UTILS //////////////////////////////////////////////////////////
 
+function get_tier_updates_pulling_pool(pool) {
+    const pool_id_str = String(pool._id);
+    const updates = [];
+    for (const tier of system_store.data.tiers || []) {
+        if (!tier.mirrors) continue;
+        let changed = false;
+        const mirrors = tier.mirrors.map(mirror => {
+            const spread_pools = (mirror.spread_pools || []).filter(p => {
+                const id = p && (p._id || p);
+                if (!id) return false;
+                if (String(id) === pool_id_str) return false;
+                return Boolean(system_store.data.get_by_id(id));
+            }).map(p => p._id || p);
+            if (spread_pools.length !== (mirror.spread_pools || []).length) {
+                changed = true;
+            }
+            return {
+                _id: mirror._id,
+                spread_pools,
+            };
+        });
+        if (changed) {
+            updates.push({
+                _id: tier._id,
+                mirrors,
+            });
+        }
+    }
+    return updates;
+}
+
 // TODO: Notice that does not include pools in disabled tiers
 // What should we do in that case? Shall we delete the pool or not?
 function get_associated_buckets_int(pool) {
@@ -952,7 +988,7 @@ function get_associated_buckets_int(pool) {
         return _.find(bucket.tiering.tiers, function(tier_and_order) {
             return _.find(tier_and_order.tier.mirrors, function(mirror) {
                 return _.find(mirror.spread_pools, function(spread_pool) {
-                    return String(pool._id) === String(spread_pool._id);
+                    return String(pool._id) === String(spread_pool && (spread_pool._id || spread_pool));
                 });
             });
         });
@@ -969,7 +1005,7 @@ function has_associated_buckets_int(pool, { exclude_deleting_buckets } = {}) {
         return _.find(bucket.tiering && bucket.tiering.tiers, function(tier_and_order) {
             return _.find(tier_and_order.tier.mirrors, function(mirror) {
                 return _.find(mirror.spread_pools, function(spread_pool) {
-                    return String(pool._id) === String(spread_pool._id);
+                    return String(pool._id) === String(spread_pool && (spread_pool._id || spread_pool));
                 });
             });
         });
@@ -1514,3 +1550,4 @@ exports.update_last_monitoring = update_last_monitoring;
 exports.calc_namespace_resource_mode = calc_namespace_resource_mode;
 exports.check_deletion_ownership = check_deletion_ownership;
 exports.get_default_pool = get_default_pool;
+exports.get_tier_updates_pulling_pool = get_tier_updates_pulling_pool;

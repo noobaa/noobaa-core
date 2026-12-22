@@ -28,6 +28,12 @@ const STREAMING_PAYLOAD = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD';
 const STREAMING_UNSIGNED_PAYLOAD_TRAILER = 'STREAMING-UNSIGNED-PAYLOAD-TRAILER';
 const STREAMING_AWS4_HMAC_SHA256_PAYLOAD_TRAILER = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER';
 
+const CONTENT_TYPE_TEXT_PLAIN = 'text/plain';
+const CONTENT_TYPE_APP_OCTET_STREAM = 'application/octet-stream';
+const CONTENT_TYPE_APP_JSON = 'application/json';
+const CONTENT_TYPE_APP_XML = 'application/xml';
+const CONTENT_TYPE_APP_FORM_URLENCODED = 'application/x-www-form-urlencoded';
+
 const INTERNAL_CA_CERTS = process.env.INTERNAL_CA_CERTS || '/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt';
 const EXTERNAL_CA_CERTS = process.env.EXTERNAL_CA_CERTS || '/etc/ocp-injected-ca-bundle/ca-bundle.crt';
 
@@ -774,3 +780,9 @@ exports.authorize_session_token = authorize_session_token;
 exports.get_agent_by_endpoint = get_agent_by_endpoint;
 exports.validate_server_ip_whitelist = validate_server_ip_whitelist;
 exports.http_get = http_get;
+exports.CONTENT_TYPE_TEXT_PLAIN = CONTENT_TYPE_TEXT_PLAIN;
+exports.CONTENT_TYPE_APP_OCTET_STREAM = CONTENT_TYPE_APP_OCTET_STREAM;
+exports.CONTENT_TYPE_APP_JSON = CONTENT_TYPE_APP_JSON;
+exports.CONTENT_TYPE_APP_XML = CONTENT_TYPE_APP_XML;
+exports.CONTENT_TYPE_APP_FORM_URLENCODED = CONTENT_TYPE_APP_FORM_URLENCODED;
+exports.INTERNAL_CA_CERTS = INTERNAL_CA_CERTS;

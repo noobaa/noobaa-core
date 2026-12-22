@@ -239,37 +239,32 @@ mocha.describe('replication scanner queue', function() {
             copied = true;
             return { had_copy_errors: false };
         });
-        // sync_versions is read from the rule in the replication config, not from the message payload.
-        const stub_rule_sync_versions = (/** @type {boolean} */ sync_versions) => {
-            replication_store.get_replication_by_id = /** @type {typeof replication_store.get_replication_by_id} */ (
-                async () => /** @type {any} */ ({ _id: 'rep-1', rules: [{ rule_id: 'rule-1', sync_versions }] }));
-        };
-        const message = (/** @type {number} */ retry_count) => (/** @type {nb.QueueMessage} */ ({
-            _id: 'm1',
-            retry_count,
-            payload: {
-                src_bucket_id: 'src', dst_bucket_id: 'dst',
-                replication_id: 'rep-1', rule_id: 'rule-1',
-                keys_diff_map: { key: [{ VersionId: 'v1' }] },
-                src_cont_token: '',
-            },
-        }));
+        const message = (/** @type {number} */ retry_count, /** @type {boolean} */ sync_versions = false) =>
+            (/** @type {nb.QueueMessage} */ ({
+                _id: 'm1',
+                retry_count,
+                payload: {
+                    src_bucket_id: 'src', dst_bucket_id: 'dst',
+                    replication_id: 'rep-1', rule_id: 'rule-1',
+                    keys_diff_map: { copy_keys: { key: [{ VersionId: 'v1' }] }, delete_keys: [] },
+                    src_cont_token: '',
+                    sync_versions,
+                },
+            }));
         try {
             // A versioned retry must not replay the diff - the next scan re-diffs by ETag and re-enqueues the rest.
-            stub_rule_sync_versions(true);
             copied = false;
-            await scanner.execute(message(1));
+            await scanner.execute(message(1, true));
             assert.strictEqual(copied, false, 'a versioned retry must not re-copy');
 
             // First delivery of a versioned task still copies normally.
             copied = false;
-            await scanner.execute(message(0));
+            await scanner.execute(message(0, true));
             assert.strictEqual(copied, true, 'first delivery of a versioned task must copy');
 
             // Non-versioned re-copies are idempotent, so they keep retrying.
-            stub_rule_sync_versions(false);
             copied = false;
-            await scanner.execute(message(1));
+            await scanner.execute(message(1, false));
             assert.strictEqual(copied, true, 'a non-versioned retry must still copy');
         } finally {
             replication_store.get_replication_by_id = original_get_replication;
@@ -277,13 +272,12 @@ mocha.describe('replication scanner queue', function() {
         }
     });
 
-    mocha.it('the executor nacks a task whose task_type has no worker (log is not wired yet)', async function() {
+    mocha.it('the executor nacks a task whose task_type has no worker', async function() {
         const queue = await connect_to_test_queue();
         const stubs = stub_replication_deps();
         try {
-            // A log task is enqueued for the full picture, but no log worker is wired on this branch.
-            await replication_utils.enqueue_replication_task(
-                queue, replication_utils.REPLICATION_TASK_TYPE.LOG, { replication_id: 'rep-1', rule_id: 'rule-1' });
+            await queue.enqueue(
+                BG_TASK_QUEUES.replication.queue, { replication_id: 'rep-1', rule_id: 'rule-1' }, 'UNKNOWN_TASK_TYPE');
             assert.strictEqual(await consume_one(queue), CONSUME_RESULT.ERROR);
             // retry_limit 0 dead-letters the unknown task on the first nack.
             assert.strictEqual(await queue.size(BG_TASK_QUEUES.replication.queue), 0);
@@ -468,7 +462,7 @@ function scan_task() {
         rule_id: 'rule-1',
         src_bucket_id: 'src-id',
         dst_bucket_id: 'dst-id',
-        keys_diff_map: { key: [{}] },
+        keys_diff_map: { copy_keys: { key: [{}] }, delete_keys: [] },
         status: { last_cycle_start: 1 },
         src_cont_token: 'next-src',
         dst_cont_token: 'next-dst',
@@ -606,8 +600,8 @@ function register_scan_chunking_tests() {
             for (let i = 0; i < 2; i++) {
                 const message = await queue.dequeue(BG_TASK_QUEUES.replication.queue);
                 assert.ok(message);
-                const payload = /** @type {{ keys_diff_map: object }} */ (message.payload);
-                assert.strictEqual(Object.keys(payload.keys_diff_map).length, 3);
+                const payload = /** @type {{ keys_diff_map: { copy_keys: object } }} */ (message.payload);
+                assert.strictEqual(Object.keys(payload.keys_diff_map.copy_keys).length, 3);
             }
         } finally {
             config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = chunk_size;
@@ -642,8 +636,8 @@ function register_scan_chunking_tests() {
             for (let i = 0; i < 3; i++) {
                 const message = await queue.dequeue(BG_TASK_QUEUES.replication.queue);
                 assert.ok(message);
-                const payload = /** @type {{ keys_diff_map: object }} */ (message.payload);
-                sizes.push(Object.keys(payload.keys_diff_map).length);
+                const payload = /** @type {{ keys_diff_map: { copy_keys: object } }} */ (message.payload);
+                sizes.push(Object.keys(payload.keys_diff_map.copy_keys).length);
             }
             assert.deepStrictEqual(sizes, [50, 50, 20]);
         } finally {
@@ -713,8 +707,9 @@ function register_scan_chunking_tests() {
             for (let i = 0; i < 2; i++) {
                 const message = await queue.dequeue(BG_TASK_QUEUES.replication.queue);
                 assert.ok(message);
-                const payload = /** @type {{ keys_diff_map: Record<string, Array<{ VersionId: string }>> }} */ (message.payload);
-                pages.push(payload.keys_diff_map);
+                const payload = /** @type {{ keys_diff_map: { copy_keys: Record<string, Array<{ VersionId: string }>> } }} */ (
+                    message.payload);
+                pages.push(payload.keys_diff_map.copy_keys);
             }
             assert.deepStrictEqual(pages[0]['obj-a'], versions);
             assert.strictEqual(Object.keys(pages[0]).length, 1);
@@ -728,40 +723,60 @@ function register_scan_chunking_tests() {
 
     mocha.it('chunks by max versions limit while keeping versions of the same key together', function() {
         const { chunk_keys_diff_map } = replication_utils;
-        const diff_map = {
-            'key-1': [{ VersionId: 'v1' }, { VersionId: 'v2' }, { VersionId: 'v3' }],
-            'key-2': [{ VersionId: 'v1' }, { VersionId: 'v2' }, { VersionId: 'v3' }],
-            'key-3': [{ VersionId: 'v1' }],
-        };
+        const orig_chunk_size = config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE;
+        const orig_max_versions = config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE;
+        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = 100;
+        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = 5;
 
-        // max_keys = 100, max_versions = 5
-        // key-1 (3 versions) -> chunk 1
-        // key-2 (3 versions) would make total 6 > 5 -> pushes chunk 1 {key-1}, starts chunk 2 {key-2}
-        // key-3 (1 version) -> added to chunk 2 (3 + 1 = 4 <= 5)
-        const chunks = chunk_keys_diff_map(diff_map, 100, 5);
-        assert.strictEqual(chunks.length, 2);
-        assert.deepStrictEqual(Object.keys(chunks[0]), ['key-1']);
-        assert.deepStrictEqual(Object.keys(chunks[1]), ['key-2', 'key-3']);
+        try {
+            const diff_map = {
+                'key-1': [{ VersionId: 'v1' }, { VersionId: 'v2' }, { VersionId: 'v3' }],
+                'key-2': [{ VersionId: 'v1' }, { VersionId: 'v2' }, { VersionId: 'v3' }],
+                'key-3': [{ VersionId: 'v1' }],
+            };
+
+            // max_keys = 100, max_versions = 5
+            // key-1 (3 versions) -> chunk 1
+            // key-2 (3 versions) would make total 6 > 5 -> pushes chunk 1 {key-1}, starts chunk 2 {key-2}
+            // key-3 (1 version) -> added to chunk 2 (3 + 1 = 4 <= 5)
+            const chunks = chunk_keys_diff_map(diff_map);
+            assert.strictEqual(chunks.length, 2);
+            assert.deepStrictEqual(Object.keys(chunks[0].copy_keys), ['key-1']);
+            assert.deepStrictEqual(Object.keys(chunks[1].copy_keys), ['key-2', 'key-3']);
+        } finally {
+            config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = orig_chunk_size;
+            config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = orig_max_versions;
+        }
     });
 
     mocha.it('flushes a key whose versions exceed max_versions into its own chunk', function() {
         const { chunk_keys_diff_map } = replication_utils;
-        const heavy_versions = Array.from({ length: 10 }, (_, i) => ({ VersionId: `v${i}` }));
-        const diff_map = {
-            'small-1': [{ VersionId: 'v1' }],
-            'heavy-key': heavy_versions,
-            'small-2': [{ VersionId: 'v2' }],
-        };
+        const orig_chunk_size = config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE;
+        const orig_max_versions = config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE;
+        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = 100;
+        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = 5;
 
-        // max_keys = 100, max_versions = 5
-        // small-1 (1 version) -> chunk 1
-        // heavy-key (10 versions > 5) -> flushes chunk 1 {small-1}, puts heavy-key in chunk 2 and flushes immediately
-        // small-2 (1 version) -> chunk 3
-        const chunks = chunk_keys_diff_map(diff_map, 100, 5);
-        assert.strictEqual(chunks.length, 3);
-        assert.deepStrictEqual(Object.keys(chunks[0]), ['small-1']);
-        assert.deepStrictEqual(Object.keys(chunks[1]), ['heavy-key']);
-        assert.deepStrictEqual(Object.keys(chunks[2]), ['small-2']);
-        assert.strictEqual(chunks[1]['heavy-key'].length, 10);
+        try {
+            const heavy_versions = Array.from({ length: 10 }, (_, i) => ({ VersionId: `v${i}` }));
+            const diff_map = {
+                'small-1': [{ VersionId: 'v1' }],
+                'heavy-key': heavy_versions,
+                'small-2': [{ VersionId: 'v2' }],
+            };
+
+            // max_keys = 100, max_versions = 5
+            // small-1 (1 version) -> chunk 1
+            // heavy-key (10 versions > 5) -> flushes chunk 1 {small-1}, puts heavy-key in chunk 2 and flushes immediately
+            // small-2 (1 version) -> chunk 3
+            const chunks = chunk_keys_diff_map(diff_map);
+            assert.strictEqual(chunks.length, 3);
+            assert.deepStrictEqual(Object.keys(chunks[0].copy_keys), ['small-1']);
+            assert.deepStrictEqual(Object.keys(chunks[1].copy_keys), ['heavy-key']);
+            assert.deepStrictEqual(Object.keys(chunks[2].copy_keys), ['small-2']);
+            assert.strictEqual(chunks[1].copy_keys['heavy-key'].length, 10);
+        } finally {
+            config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE = orig_chunk_size;
+            config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE = orig_max_versions;
+        }
     });
 }

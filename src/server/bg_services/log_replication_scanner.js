@@ -12,6 +12,22 @@ const cloud_utils = require('../../util/cloud_utils');
 const log_parser = require('./replication_log_parser');
 const replication_utils = require('../utils/replication_utils');
 const { BucketDiff } = require('../../server/utils/bucket_diff');
+const { BG_TASK_QUEUES } = require('./bg_queues_utils');
+const { MessageQueueType } = require('../../util/message_queue_client');
+const message_queue_client = require('../../util/message_queue_client');
+
+/**
+ * @typedef {{
+ *   replication_id: string;
+ *   rule_id: string;
+ *   dst_bucket_id: string;
+ *   src_bucket_id: string;
+ *   keys_diff_map: { copy_keys: nb.BucketDiffKeysDiff, delete_keys: string[] };
+ *   last_cycle_start?: number;
+ *   sync_versions?: boolean;
+ *   sync_deletions?: boolean;
+ * }} LogReplicateTask
+ */
 
 class LogReplicationScanner {
 
@@ -19,11 +35,16 @@ class LogReplicationScanner {
      * @param {{
      *   name: string;
      *   client: nb.APIClient;
-     * }} params
+     *   mq_client?: nb.MessageQueueClient;
+     *   bg_workers_rpc_client?: nb.APIClient;
+     * }} params bg_workers_rpc_client is executor-only: a client addressed to the master bg for the metrics report, so it reaches main bg-workers pod
      */
-    constructor({ name, client }) {
+    constructor({ name, client, mq_client, bg_workers_rpc_client }) {
         this.name = name;
         this.client = client;
+        this.mq_client = mq_client;
+        this.bg_workers_rpc_client = bg_workers_rpc_client;
+        this.queue_type = BG_TASK_QUEUES.replication.queue_type;
         this._scanner_sem = new semaphore.Semaphore(config.REPLICATION_SEMAPHORE_CAP, {
             timeout: config.REPLICATION_SEMAPHORE_TIMEOUT,
             timeout_error_code: 'LOG_REPLICATION_ITEM_TIMEOUT',
@@ -38,6 +59,10 @@ class LogReplicationScanner {
         try {
             if (!this.noobaa_connection) {
                 this.noobaa_connection = cloud_utils.set_noobaa_s3_connection(system_store.data.systems[0]);
+            }
+            if (this.queue_type === MessageQueueType.POSTGRES) {
+                this.mq_client = this.mq_client || message_queue_client.instance();
+                await this.mq_client.connect(BG_TASK_QUEUES.replication.queue);
             }
             const { had_work, had_errors } = await this.scan();
             // Retry soon when this batch copied objects or a rule failed. An idle batch waits the full delay.
@@ -98,7 +123,7 @@ class LogReplicationScanner {
     }
 
     /**
-     * scan_rule validates one rule, reads its log candidates, and executes the replication.
+     * scan_rule validates one rule, reads its log candidates, and routes to inline or queue execution.
      * @param {{ _id: string, rules: Array<object> }} repl
      * @param {{ rule_id: string, destination_bucket: *, sync_versions?: boolean, sync_deletions?: boolean }} rule
      * @param {{ had_work: boolean, had_errors: boolean }} result
@@ -108,9 +133,15 @@ class LogReplicationScanner {
         const rule_id = rule.rule_id;
         const sync_versions = rule.sync_versions || false;
         const sync_deletions = rule.sync_deletions || false;
+        const status = { last_cycle_start: Date.now() };
 
         const { src_bucket, dst_bucket } = replication_utils.find_src_and_dst_buckets(rule.destination_bucket, replication_id);
         if (!await this.validate_src(src_bucket, replication_id)) return result;
+
+        if (!await replication_utils.can_start_fresh_queue(this.mq_client, this.queue_type, replication_id, rule_id)) {
+            await replication_store.update_log_replication_status_by_id(replication_id, Date.now());
+            return result;
+        }
 
         const candidates = await log_parser.get_log_candidates(src_bucket._id, rule_id, repl, sync_deletions);
         if (!candidates.items || !candidates.done) return result;
@@ -122,10 +153,60 @@ class LogReplicationScanner {
         // Check the destination after the log page is loaded so failure metrics use the candidate count.
         if (!await this.validate_dst(src_bucket, dst_bucket, replication_id, rule, total)) return result;
 
-        const { had_copy_errors } = await this.execute(
-            src_bucket, dst_bucket, candidates, sync_versions, sync_deletions, rule_id, replication_id);
-        if (had_copy_errors) result.had_errors = true;
+        const params = { src_bucket, dst_bucket, sync_versions, sync_deletions, rule_id, replication_id };
+        const diff = await this._copy_and_delete_keys_diff({ ...params, items: candidates.items });
+
+        if (this.queue_type === MessageQueueType.POSTGRES) {
+            const last_cycle_start = status.last_cycle_start;
+            await replication_utils.enqueue_log_diff(this.mq_client, { ...params, diff, last_cycle_start });
+            await candidates.done();
+            await replication_store.update_log_replication_status_by_id(replication_id, Date.now());
+        } else {
+            const { had_copy_errors } = await this._execute({ ...params, done_callback: candidates.done, diff });
+            if (had_copy_errors) result.had_errors = true;
+        }
         return result;
+    }
+
+    /**
+     * _copy_and_delete_keys_diff computes the frozen keys_diff_map and delete_keys for a page of candidates.
+     * Mirrors the inline per-candidate diff logic.
+     * @param {Object} params shared parameters
+     * @param {*} params.src_bucket
+     * @param {*} params.dst_bucket
+     * @param {nb.ReplicationLogCandidates} params.items
+     * @param {boolean} params.sync_versions
+     * @param {boolean} params.sync_deletions
+     * @param {string} params.replication_id
+     * @returns {Promise<{ copy_keys: nb.BucketDiffKeysDiff, delete_keys: string[] }>}
+     */
+    async _copy_and_delete_keys_diff({ src_bucket, dst_bucket, items, sync_versions, sync_deletions, replication_id }) {
+        dbg.log1('log_replication_scanner: candidates: ', items);
+        let copy_keys = Object.create(null);
+        let delete_keys = [];
+        try {
+            if (sync_versions) {
+                copy_keys = await this.process_candidates_sync_version(src_bucket, dst_bucket, items, false, replication_id);
+                // If sync_deletions is enabled, then only the deletion keys for versioned objects are captured
+                if (sync_deletions) {
+                    const del_diff = await this.process_candidates_sync_version(src_bucket, dst_bucket, items, true, replication_id);
+                    delete_keys = Object.keys(del_diff);
+                }
+            } else {
+                // Here even if sync_deletions is disabled, we are processing delete_keys for not_sync_version
+                const result = await this.process_candidates_not_sync_version(src_bucket, dst_bucket, items, replication_id);
+                copy_keys = result.copy_keys;
+                delete_keys = result.delete_keys;
+            }
+        } catch (err) {
+            dbg.error('log_replication_scanner: failed to compute keys_diff_map:', src_bucket.name, dst_bucket.name, err);
+            replication_utils.update_replication_target_status(replication_id, src_bucket.name, dst_bucket.name, false);
+            throw err;
+        }
+
+        // If a key appears in both copy and delete, we still copy all versions first, then add a delete marker.
+        // This preserves the full version history at the destination, matching the semantics of versioned storage.
+        return { copy_keys, delete_keys };
     }
 
     /**
@@ -167,47 +248,32 @@ class LogReplicationScanner {
     }
 
     /**
-     * execute applies one rule's log candidates, then commits the log marker and cycle status.
-     * @param {*} src_bucket source bucket
-     * @param {*} dst_bucket destination bucket
-     * @param {{ items?: nb.ReplicationLogCandidates, done?: () => Promise<void> } | nb.ReplicationLogCandidates} candidates
-     * @param {boolean} sync_versions should we sync object versions
-     * @param {boolean} sync_deletions should we sync deletions
-     * @param {string} rule_id
-     * @param {string} replication_id
+     * _execute applies one rule's log candidates and executes copy/delete operations.
+     * Called from scan_rule (inline mode) and execute (queue mode).
+     * For sync_versions enabled, deletions must happen after copying completes. Sequential await ensures copy finishes
+     * before delete starts, preserving versioned storage semantics: all versions copied first, then delete marker added.
+     * @param {Object} params shared parameters
+     * @param {*} params.src_bucket source bucket
+     * @param {*} params.dst_bucket destination bucket
+     * @param {boolean} [params.sync_deletions] should we sync deletions
+     * @param {string} params.rule_id
+     * @param {string} params.replication_id
+     * @param {((() => Promise<void>) | undefined)} [params.done_callback] log candidate done callback (undefined for queue mode)
+     * @param {{ copy_keys: *, delete_keys: string[] }} params.diff computed diff map and delete keys
+     * @returns {Promise<any>}
      */
-    async execute(src_bucket, dst_bucket, candidates, sync_versions, sync_deletions, rule_id, replication_id) {
-        const items = typeof candidates.done === 'function' ? candidates.items : candidates;
-        const total = Object.keys(items).length;
+    async _execute({ src_bucket, dst_bucket, sync_deletions, rule_id, replication_id, done_callback, diff }) {
+        const copy_keys = (diff && diff.copy_keys) || Object.create(null);
+        const delete_keys = (diff && diff.delete_keys) || [];
+        const total = Object.values(copy_keys).reduce((sum, keys) => sum + Object.keys(keys).length, 0) + delete_keys.length;
+        dbg.log1('log_replication_scanner: execute copy_keys: ', copy_keys);
+        dbg.log1('log_replication_scanner: execute delete_keys: ', delete_keys);
 
-        dbg.log1('log_replication_scanner: candidates: ', items);
-
-        let copy_keys;
-        let delete_keys;
         let had_copy_errors = false;
         try {
-            if (sync_versions) {
-                copy_keys = await this.process_candidates_sync_version(src_bucket, dst_bucket, items, false, replication_id);
-                // for sync_versions enabled, deletions cannot be performed until the copying process is completed
-                if (await this.copy_objects(src_bucket.name, dst_bucket.name, copy_keys, rule_id, replication_id)) had_copy_errors = true;
-
-                if (sync_deletions) { // If sync_deletions is enabled, then only the deletion keys for versioned objects are captured
-                    const diff_keys = await this.process_candidates_sync_version(
-                        src_bucket, dst_bucket, items, sync_deletions, replication_id);
-                    delete_keys = Object.keys(diff_keys); // fetching keys array from diff_keys
-                    await this.delete_objects(dst_bucket.name, delete_keys);
-                }
-            } else {
-                // here even if sync_deletions is disabled, we are processing delete_keys for not_sync_verison
-                ({ copy_keys, delete_keys } = await this.process_candidates_not_sync_version(
-                    src_bucket, dst_bucket, items, replication_id));
-
-                // calling copy_objects and delete_objects in parallel by passing batch of keys
-                const [copy_failed] = await Promise.all([
-                    this.copy_objects(src_bucket.name, dst_bucket.name, copy_keys, rule_id, replication_id),
-                    this.delete_objects(dst_bucket.name, delete_keys)
-                ]);
-                if (copy_failed) had_copy_errors = true;
+            had_copy_errors = await this.copy_objects(src_bucket.name, dst_bucket.name, copy_keys, rule_id, replication_id);
+            if (delete_keys.length > 0 && sync_deletions) {
+                await this.delete_objects(dst_bucket.name, delete_keys);
             }
         } catch (err) {
             dbg.error('log_replication_scanner: failed to process candidates, target may be unreachable:', src_bucket.name, dst_bucket.name, err);
@@ -220,18 +286,15 @@ class LogReplicationScanner {
             throw err;
         }
 
-        dbg.log1('log_replication_scanner: execute copy_keys: ', copy_keys);
-        dbg.log1('log_replication_scanner: execute delete_keys: ', delete_keys);
-
-        // Commit will save the continuation token for the next scan.
+        // Commit will save the continuation token for the next scan (inline mode only).
         // This needs to be done only after the candidates were processed.
         // This is to avoid the scenario where we fail to process a set of candidates,
         // in such case we will not save the continuation token so that we can scan the
         // same candidates again.
         // A copy error sets had_copy_errors and still reaches this commit, so the marker moves past this page.
         // A thrown failure returns from the catch above, so this page is scanned again.
-        if (typeof candidates.done === 'function') {
-            await candidates.done();
+        if (done_callback) {
+            await done_callback();
             await replication_store.update_log_replication_status_by_id(replication_id, Date.now());
         }
 
@@ -449,6 +512,38 @@ class LogReplicationScanner {
         }));
 
         return src_dst_objects_info;
+    }
+
+    /**
+     * execute runs one dequeued log message. Queue entry point for executors.
+     * Receives a frozen keys_diff_map from the scanner and copies/deletes it.
+     * @param {nb.QueueMessage} message
+     * @returns {Promise<void>}
+     * @throws {Error} when the payload is missing, the buckets are gone, or a copy failed
+     */
+    async execute(message) {
+        const payload = /** @type {LogReplicateTask} */ (message && message.payload);
+        if (!payload || typeof payload !== 'object') throw new Error(`log task payload is missing ${message && message._id}`);
+
+        const src_bucket = system_store.data.get_by_id(payload.src_bucket_id);
+        const dst_bucket = system_store.data.get_by_id(payload.dst_bucket_id);
+        if (!src_bucket || !dst_bucket) {
+            throw new Error(`log task source or destination bucket not found for rule ${payload.rule_id}`);
+        }
+
+        const { sync_versions, sync_deletions, rule_id, replication_id } = payload;
+        if (message.retry_count > 0 && sync_versions) {
+            dbg.warn('log_replication_scanner: execute: versioned copy retry for rule is not allowed', payload.rule_id, message._id);
+            return;
+        }
+
+        const params = { src_bucket, dst_bucket, sync_versions, sync_deletions, rule_id, replication_id };
+        const diff = payload.keys_diff_map;
+        dbg.log1('log_replication_scanner: execute copy_keys: ', diff.copy_keys);
+        dbg.log1('log_replication_scanner: execute delete_keys: ', diff.delete_keys);
+        const { had_copy_errors } = await this._execute({ ...params, done_callback: undefined, diff });
+
+        if (had_copy_errors) throw new Error(`log task copy failed for rule ${payload.rule_id}`);
     }
 }
 

@@ -287,7 +287,9 @@ describe('AWS S3 server logs parsing/processing tests', () => {
         log_scanner.delete_objects = mock_fn.mockReturnThis();
 
         // Make sure processing of all the candidates working as expected
-        const { copy_keys, delete_keys } = await log_scanner.execute(src_bucket, dst_bucket, candidates);
+        const params = { src_bucket, dst_bucket, sync_versions: false, sync_deletions: true, rule_id: 'rule-1', replication_id: 'repl-1' };
+        const diff = await log_scanner._copy_and_delete_keys_diff({ ...params, items: candidates });
+        const { copy_keys, delete_keys } = await log_scanner._execute({ ...params, diff });
 
         expect(Object.keys(copy_keys).length).toEqual(4);
         expect(delete_keys.length).toEqual(4);
@@ -314,9 +316,9 @@ describe('AWS S3 server logs parsing/processing tests', () => {
         const copy_objects = jest.spyOn(log_scanner, 'copy_objects').mockResolvedValue(false);
         jest.spyOn(log_scanner, 'delete_objects').mockResolvedValue(undefined);
 
-        const { copy_keys, delete_keys } = await log_scanner.execute(
-            src_bucket, dst_bucket, candidates, /* sync_versions */ false, /* sync_deletions */ true,
-            'rule-1', 'repl-1');
+        const params = { src_bucket, dst_bucket, sync_versions: false, sync_deletions: true, rule_id: 'rule-1', replication_id: 'repl-1' };
+        const diff = await log_scanner._copy_and_delete_keys_diff({ ...params, items: candidates });
+        const { copy_keys, delete_keys } = await log_scanner._execute({ ...params, diff });
 
         expect(Object.getPrototypeOf(copy_keys)).toBe(null);
         expect(Object.hasOwn(copy_keys, key)).toBe(true);
@@ -352,9 +354,9 @@ describe('AWS S3 server logs parsing/processing tests', () => {
         const copy_objects = jest.spyOn(log_scanner, 'copy_objects').mockResolvedValue(false);
         jest.spyOn(log_scanner, 'delete_objects').mockResolvedValue(undefined);
 
-        const { copy_keys } = await log_scanner.execute(
-            src_bucket, dst_bucket, candidates, /* sync_versions */ true, /* sync_deletions */ false,
-            'rule-1', 'repl-1');
+        const params = { src_bucket, dst_bucket, sync_versions: true, sync_deletions: false, rule_id: 'rule-1', replication_id: 'repl-1' };
+        const diff = await log_scanner._copy_and_delete_keys_diff({ ...params, items: candidates });
+        const { copy_keys } = await log_scanner._execute({ ...params, diff });
 
         expect(Object.getPrototypeOf(copy_keys)).toBe(null);
         expect(Object.hasOwn(copy_keys, key)).toBe(true);

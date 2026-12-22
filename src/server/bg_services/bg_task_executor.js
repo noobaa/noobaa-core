@@ -18,6 +18,7 @@ const ObjectIO = require('../../sdk/object_io');
 const auth_server = require('../common_services/auth_server');
 const endpoint_stats_collector = require('../../sdk/endpoint_stats_collector');
 const replication_scanner = require('./replication_scanner');
+const { LogReplicationScanner } = require('./log_replication_scanner');
 const replication_utils = require('../utils/replication_utils');
 
 /** @typedef {(message: nb.QueueMessage) => Promise<void>} TaskExecute */
@@ -53,11 +54,13 @@ class BgTaskExecutor {
      * @returns {Record<string, Record<string, TaskExecute>>}
      */
     create_task_handlers() {
-        const replication_worker = new replication_scanner.ReplicationScanner(
-            { name: 'replication executor worker', client: this.rpc_client });
+        const worker_params = { client: this.rpc_client, mq_client: this.mq_client, bg_workers_rpc_client: this.bg_workers_rpc_client };
+        const replication_worker = new replication_scanner.ReplicationScanner({ name: 'replication executor worker', ...worker_params });
+        const log_replication_worker = new LogReplicationScanner({ name: 'log replication executor worker', ...worker_params });
         return {
             replication: {
                 [replication_utils.REPLICATION_TASK_TYPE.SCAN]: message => replication_worker.execute(message),
+                [replication_utils.REPLICATION_TASK_TYPE.LOG]: message => log_replication_worker.execute(message),
             },
         };
     }

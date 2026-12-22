@@ -349,6 +349,11 @@ function copy_single_object(noobaa_con, src_bucket, dst_bucket, key, version_id)
  * copy_keys_diff moves one diff's keys/versions from src to dst through the noobaa S3 connection.
  * The connection is the endpoint pods' one (replication server RPC handler) or the bg executor's own
  * local S3 endpoint, so both paths move data identically.
+ * A multi-version key is replicated oldest-first and stops at the first failure. The diff detects missing
+ * versions only above the destination's newest matching ETag, so the destination must keep a contiguous
+ * oldest-prefix: copying a newer version past a failed older one would bury the gap where no later scan can
+ * re-find it (issue #10235). Stopping leaves the failed version as the newest missing one, so the next scan
+ * re-enqueues it and the versions after it in order.
  * @param {nb.SensitiveString} src_bucket_name
  * @param {nb.SensitiveString} dst_bucket_name
  * @param {nb.BucketDiffKeysDiff | {}} keys_diff_map
@@ -374,7 +379,7 @@ async function copy_keys_diff(src_bucket_name, dst_bucket_name, keys_diff_map, {
                 dbg.error('replication_utils copy_keys_diff: got error:', dst, key, err);
             }
         } else {
-            // Multiple versions - replicate the oldest version first.
+            // Multiple versions - replicate the oldest version first, and stop at the first failure (see jsdoc).
             for (let i = versions.length - 1; i >= 0; i--) {
                 try {
                     await copy_single_object(noobaa_con, src, dst, key, versions[i].VersionId);
@@ -382,6 +387,7 @@ async function copy_keys_diff(src_bucket_name, dst_bucket_name, keys_diff_map, {
                     copy_res.size_of_objects += versions[i].ContentLength || versions[i].Size || 0;
                 } catch (err) {
                     dbg.error('replication_utils copy_keys_diff: got error:', dst, key, err);
+                    break;
                 }
             }
         }

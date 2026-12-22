@@ -77,6 +77,20 @@ class ReplicationStore {
         return await this._replicationconfigs.findOne({ _id: db_client.instance().parse_object_id(replication_id), deleted: null });
     }
 
+    /**
+     * Whether the given rule replicates versions. Read from the replication config rather than captured at
+     * enqueue, so it reflects the rule's current setting. A missing config or rule (e.g. deleted since enqueue)
+     * is treated as not versioned.
+     * @param {string} replication_id
+     * @param {string} rule_id
+     * @returns {Promise<boolean>}
+     */
+    async is_sync_versions_rule(replication_id, rule_id) {
+        const replication_config = await this.get_replication_by_id(replication_id);
+        const rule = replication_config && replication_config.rules && replication_config.rules.find(r => r.rule_id === rule_id);
+        return Boolean(rule && rule.sync_versions);
+    }
+
     async mark_deleted_replication_by_id(_id) {
         dbg.log0('mark_deleted_replication_by_id: ', _id);
         const ans = await this._replicationconfigs.updateOne({

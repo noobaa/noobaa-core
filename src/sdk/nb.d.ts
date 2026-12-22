@@ -806,6 +806,7 @@ interface MessageQueueClient {
     enqueue(queue: string, payload: object, task_type: string): Promise<string>;
     dequeue(queue: string): Promise<QueueMessage | null>;
     size(queue: string): Promise<number>;
+    count_live_messages_by_condition(queue: string, payload_match?: { [field: string]: string }): Promise<number>;
     ack(message: QueueMessage): Promise<void>;
     nack(message: QueueMessage, reason?: string): Promise<MessageQueueNackResult>;
     is_retry_limit_exceeded(message: QueueMessage): boolean;

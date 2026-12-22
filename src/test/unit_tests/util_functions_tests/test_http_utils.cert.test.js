@@ -180,6 +180,60 @@ describe('http_utils - certificate loading and HTTPS connections', () => {
             }
         });
 
+        it('reload_https_ca_certs picks up a rotated INTERNAL_CA_CERTS without process restart', () => {
+            const old_pem =
+                '-----BEGIN CERTIFICATE-----\nold-service-ca\n-----END CERTIFICATE-----\n';
+            const new_pem =
+                '-----BEGIN CERTIFICATE-----\nnew-service-ca\n-----END CERTIFICATE-----\n';
+            const internal_path = path.join(__dirname, 'test_internal_ca_reload.crt');
+            const external_path = path.join(__dirname, 'test_external_ca_reload_missing.crt');
+
+            const prev_internal = process.env.INTERNAL_CA_CERTS;
+            const prev_external = process.env.EXTERNAL_CA_CERTS;
+
+            try {
+                fs.writeFileSync(internal_path, old_pem, 'utf8');
+
+                let isolated_http_utils;
+                jest.isolateModules(() => {
+                    process.env.INTERNAL_CA_CERTS = internal_path;
+                    process.env.EXTERNAL_CA_CERTS = external_path;
+                    isolated_http_utils = require('../../../util/http_utils');
+                });
+
+                const agent_before = isolated_http_utils.get_default_agent('https://example.com');
+                expect(agent_before.options.ca).toEqual([
+                    ...tls.getCACertificates('default'),
+                    old_pem,
+                ]);
+
+                fs.writeFileSync(internal_path, new_pem, 'utf8');
+                expect(isolated_http_utils.reload_https_ca_certs()).toBe(true);
+
+                const agent_after = isolated_http_utils.get_default_agent('https://example.com');
+                expect(agent_after).toBe(agent_before);
+                expect(agent_after.options.ca).toEqual([
+                    ...tls.getCACertificates('default'),
+                    new_pem,
+                ]);
+                expect(isolated_http_utils.reload_https_ca_certs()).toBe(false);
+            } finally {
+                fs.unwatchFile(internal_path);
+                fs.unwatchFile(external_path);
+                if (fs.existsSync(internal_path)) fs.unlinkSync(internal_path);
+                if (prev_internal === undefined) {
+                    delete process.env.INTERNAL_CA_CERTS;
+                } else {
+                    process.env.INTERNAL_CA_CERTS = prev_internal;
+                }
+                if (prev_external === undefined) {
+                    delete process.env.EXTERNAL_CA_CERTS;
+                } else {
+                    process.env.EXTERNAL_CA_CERTS = prev_external;
+                }
+            }
+        });
+
     });
 
     describe('HTTP connection agents', () => {

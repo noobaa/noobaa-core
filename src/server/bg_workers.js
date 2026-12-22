@@ -295,6 +295,7 @@ async function main() {
     //Set KeepAlive to all http/https agents in bg_workers
     http_utils.update_http_agents({ keepAlive: true });
     http_utils.update_https_agents({ keepAlive: true });
+    http_utils.watch_https_agents()
 
     if (mode === BG_WORKERS_MODES.EXECUTOR) {
         await setup_bg_workers_executor();

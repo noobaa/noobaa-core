@@ -69,6 +69,50 @@ function update_nsfs_stats(op_name, stats, new_data) {
     }
 }
 
+/**
+ * Add per-account IAM counter deltas onto target.
+ * Counters are free-form (for example `iam_op_create_user_count`), each numeric property is summed.
+ * Error-only batches are kept: a failure still counts when every request in the batch failed.
+ * @param {{ [account_name: string]: { [stat_name: string]: number } }} target
+ * @param {{ [account_name: string]: { [stat_name: string]: number } }} updates
+ */
+function add_iam_account_stats(target, updates) {
+    if (!updates) return target;
+    for (const [account_name, stat] of Object.entries(updates)) {
+        if (!account_name || !stat) continue;
+        const deltas = Object.entries(stat).filter(([, value]) => typeof value === 'number');
+        if (!deltas.some(([, value]) => value)) continue;
+        const current = target[account_name] || {};
+        for (const [stat_name, value] of deltas) {
+            current[stat_name] = (current[stat_name] || 0) + value;
+        }
+        target[account_name] = current;
+    }
+    return target;
+}
+
+/**
+ * Public /metrics/nsfs_stats shape for per-account IAM counters.
+ * Every counter name is prefixed with `noobaa_nsfs_`,
+ * for example `iam_op_create_user_count` -> `noobaa_nsfs_iam_op_create_user_count`.
+ * @param {{ [account_name: string]: { [stat_name: string]: number } }} account_stats
+ * @returns {{ [account_name: string]: { [stat_name: string]: number } }}
+ */
+function format_iam_account_stats_counters(account_stats) {
+    /** @type {{ [account_name: string]: { [stat_name: string]: number } }} */
+    const iam_account_stats_counters = {};
+    for (const [account_name, stat] of Object.entries(account_stats || {})) {
+        if (!account_name || !stat) continue;
+        /** @type {{ [stat_name: string]: number }} */
+        const counters = {};
+        for (const [stat_name, value] of Object.entries(stat)) {
+            counters[`noobaa_nsfs_${stat_name}`] = value || 0;
+        }
+        iam_account_stats_counters[account_name] = counters;
+    }
+    return iam_account_stats_counters;
+}
+
 function merge_func(data, updates) {
     return _.mergeWith(data, updates, (value, update, key, object, source) => {
         if (typeof update === 'number') {
@@ -86,4 +130,6 @@ function merge_func(data, updates) {
 exports.op_names = op_names;
 exports.iam_op_names = iam_op_names;
 exports.update_nsfs_stats = update_nsfs_stats;
+exports.add_iam_account_stats = add_iam_account_stats;
+exports.format_iam_account_stats_counters = format_iam_account_stats_counters;
 exports.merge_stats = merge_func;

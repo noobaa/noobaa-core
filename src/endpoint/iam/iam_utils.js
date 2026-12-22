@@ -14,6 +14,7 @@ const validation_utils = require('../../util/validation_utils');
 const dbg = require('../../util/debug_module')(__filename);
 const access_policy_utils = require('../../util/access_policy_utils');
 const config = require('../../../config');
+const SensitiveString = require('../../util/sensitive_string');
 
 /**
  * format_iam_xml_date return the date without milliseconds
@@ -1521,6 +1522,37 @@ function is_same_account_as_bucket_owner({ requesting_account, bucket_owner_id, 
     return false;
 }
 
+/**
+ * Root callers are counted on their own name.
+ * An IAM user is counted as `${owner_name}.${iam_user_name}`.
+ * `account.owner` is the owner account id. The owner name is loaded from account_id_cache by that id.
+ * @param {Object} account
+ * @param {Object} [config_fs]
+ * @returns {Promise<string>}
+ */
+async function account_name_for_iam_stats(account, config_fs) {
+    // lazy require to avoid a circular dependency with accountspace_fs (which requires this module)
+    // and to avoid loading config_fs/db_client for every consumer of iam_utils
+    const { account_id_cache } = require('../../sdk/accountspace_fs');
+    const own_name = account.name instanceof SensitiveString ? account.name.unwrap() : account.name;
+    if (!account.owner || !config_fs) return own_name;
+    const owner_id = String(account.owner);
+    try {
+        const owner = await account_id_cache.get_with_cache({
+            _id: owner_id,
+            show_secrets: false,
+            decrypt_secret_key: false,
+            config_fs,
+        });
+        const owner_name = owner?.name instanceof SensitiveString ? owner.name.unwrap() : owner?.name;
+        if (!owner_name) return own_name;
+        return `${owner_name}.${own_name}`;
+    } catch (err) {
+        dbg.error('call_op_and_update_stats: could not resolve owner account name', err);
+        return own_name;
+    }
+}
+
 // EXPORTS
 exports.format_iam_xml_date = format_iam_xml_date;
 exports.create_arn_for_user = create_arn_for_user;
@@ -1550,3 +1582,4 @@ exports.create_detailed_message_for_iam_user_access = create_detailed_message_fo
 exports.authorize_request_iam_policy_impl = authorize_request_iam_policy_impl;
 exports.evaluate_iam_inline_policy_permission = evaluate_iam_inline_policy_permission;
 exports.is_same_account_as_bucket_owner = is_same_account_as_bucket_owner;
+exports.account_name_for_iam_stats = account_name_for_iam_stats;

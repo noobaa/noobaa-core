@@ -10,8 +10,9 @@
     1. [I/O Counters](#io-counters-nsfs_counters)
     2. [S3 Operation Counters](#s3-operation-counters-op_stats_counters)
     3. [IAM Operation Counters](#iam-operation-counters-iam_op_stats_counters)
-    4. [FS Worker Counters](#fs-worker-counters-fs_worker_stats_counters)
-    5. [Disk Usage](#disk-usage-disk_usage)
+    4. [IAM Account Counters](#iam-account-counters-iam_account_stats_counters)
+    5. [FS Worker Counters](#fs-worker-counters-fs_worker_stats_counters)
+    6. [Disk Usage](#disk-usage-disk_usage)
 8. [Notes and Behavior](#notes-and-behavior)
 9. [Examples](#examples)
     1. [System-wide Metrics Example](#system-wide-metrics-example)
@@ -73,6 +74,7 @@ When run without `--bucket`, the output JSON has the following top-level structu
       "nsfs_counters":          { ... },
       "op_stats_counters":      { ... },
       "iam_op_stats_counters":  { ... },
+      "iam_account_stats_counters": { ... },
       "fs_worker_stats_counters": { ... },
       "disk_usage":             { ... }
     }
@@ -84,7 +86,8 @@ When run without `--bucket`, the output JSON has the following top-level structu
 |-------|-------------|
 | `nsfs_counters` | Aggregate I/O read/write counts and bytes across all NSFS namespaces. |
 | `op_stats_counters` | Per-operation timing and error counters for S3 operations. |
-| `iam_op_stats_counters` | Per-operation timing and error counters for IAM operations. |
+| `iam_op_stats_counters` | System-wide per-operation timing and error counters for IAM operations. Calls from root accounts and IAM users are included in the same totals. |
+| `iam_account_stats_counters` | Per-caller IAM request and error counts. A root account is keyed by its name. An IAM user is keyed by `owner_name.iam_user_name`. |
 | `fs_worker_stats_counters` | Per-operation timing and error counters for native FS worker calls. |
 | `disk_usage` | Optional map of filesystem path → disk usage percentage (only populated when `NSFS_GLACIER_METRICS_STATFS_PATHS` is configured). |
 
@@ -236,7 +239,9 @@ Expanding all five suffixes for each operation yields the complete counter list:
 
 ### IAM Operation Counters (`iam_op_stats_counters`)
 
-Per-operation timing statistics for IAM API calls. Each IAM operation listed in `stats_collector_utils.iam_op_names` produces the same five suffixes as S3 operations (`_min_time_milisec`, `_max_time_milisec`, `_avg_time_milisec`, `_count`, `_error_count`).
+System-wide per-operation timing statistics for IAM API calls. Each IAM operation listed in `stats_collector_utils.iam_op_names` produces the same five suffixes as S3 operations (`_min_time_milisec`, `_max_time_milisec`, `_avg_time_milisec`, `_count`, `_error_count`).
+
+These totals count calls made by a root account and calls made by an IAM user together. They are not split by caller. Per-caller counts are in [`iam_account_stats_counters`](#iam-account-counters-iam_account_stats_counters).
 
 | Operation | Counter Prefix |
 |---|---|
@@ -308,6 +313,48 @@ Per-operation timing statistics for IAM API calls. Each IAM operation listed in 
 | `noobaa_nsfs_iam_op_list_access_keys_error_count` | Number of list access keys errors | errors |
 
 </details>
+
+---
+
+### IAM Account Counters (`iam_account_stats_counters`)
+
+Per caller, per-operation counters of IAM operations `AccountSDK` has run since the NooBaa process started. `AccountSDK` records them inside `call_op_and_update_stats`, the same wrapper `ObjectSDK` uses for S3 operation metrics. The operations are the ten in `iam_op_names`: create, get, update, delete, and list user, and the access-key operations. Each key is the authenticated caller:
+
+- A root account is keyed by that account's name.
+- An IAM user is keyed by `owner_name.iam_user_name`. `account.owner` is the owner account id, and the owner name is read from the account id cache. If that id cannot be resolved, the key is the IAM user name.
+
+```json
+"iam_account_stats_counters": {
+  "alice": {
+    "noobaa_nsfs_iam_op_list_users_count": 2,
+    "noobaa_nsfs_iam_op_list_users_error_count": 0
+  },
+  "alice.bob": {
+    "noobaa_nsfs_iam_op_create_user_count": 1,
+    "noobaa_nsfs_iam_op_create_user_error_count": 1
+  }
+}
+```
+
+In this example `alice` is a root account and `bob` is an IAM user owned by `alice`. The user appears as `alice.bob`.
+
+For each of those operations the caller has run, the metrics document has two fields. `<action>` is the operation name (`list_users`, `create_user`, `create_access_key`, and the other names in `iam_op_names`).
+
+| Field | Description |
+|---|---|
+| `noobaa_nsfs_iam_op_<action>_count` | Times this caller ran that IAM operation. |
+| `noobaa_nsfs_iam_op_<action>_error_count` | Those runs whose operation failed. |
+
+- A caller that has not run one of these operations is absent.
+- An operation that the caller has not run is absent.
+- Absence means zero.
+- Requests that fail before `AccountSDK` runs the operation (bad signature, unknown access key, malformed body, parameter validation in the REST handler) are not counted.
+- These counters stay in memory and reset on process restart.
+- A scrape does not reset them.
+
+`noobaa_nsfs_iam_op_<action>_error_count` is the value health monitoring compares with its default or customer threshold.
+
+The names match the count and error fields in `iam_op_stats_counters` (`noobaa_nsfs_iam_op_<action>_count` and `noobaa_nsfs_iam_op_<action>_error_count`). `iam_op_stats_counters` is the system-wide total and also carries timing fields. `iam_account_stats_counters` is the same count and error pair for those ten operations, split by the root account or IAM user that ran the operation.
 
 ---
 
@@ -383,6 +430,7 @@ If `NSFS_GLACIER_METRICS_STATFS_PATHS` is empty or unset, this field is an empty
 
 - **Only observed operations appear.** A counter group for an operation is absent from the output if that operation has not been performed since the last process start or stat reset.
 - **Timing counters require at least one success.** An operation that has only failed invocations will not appear in `op_stats_counters`, `iam_op_stats_counters`, or `fs_worker_stats_counters` until at least one successful call is recorded.
+- **IAM account counters keep error-only traffic.** A root account or IAM user whose calls of an action all fail still appears in `iam_account_stats_counters`. For that action, `noobaa_nsfs_iam_op_<action>_count` equals `noobaa_nsfs_iam_op_<action>_error_count`. An IAM user is listed as `owner_name.iam_user_name`.
 - **Metrics are in-memory and ephemeral.** Restarting the NooBaa service process resets all counters to zero.
 - **Requires running metrics server.** The command will fail with `MetricsStatusFailed` if the metrics server is not listening on `EP_METRICS_SERVER_PORT` (default `7004`).
 - **Root permissions required.** Like all `noobaa-cli` commands.
@@ -438,6 +486,16 @@ Sample output:
         "noobaa_nsfs_iam_op_list_users_avg_time_milisec": 0,
         "noobaa_nsfs_iam_op_list_users_count": 2,
         "noobaa_nsfs_iam_op_list_users_error_count": 0
+      },
+      "iam_account_stats_counters": {
+        "alice": {
+          "noobaa_nsfs_iam_op_list_users_count": 2,
+          "noobaa_nsfs_iam_op_list_users_error_count": 0
+        },
+        "alice.bob": {
+          "noobaa_nsfs_iam_op_list_users_count": 1,
+          "noobaa_nsfs_iam_op_list_users_error_count": 1
+        }
       },
       "fs_worker_stats_counters": {
         "noobaa_nsfs_fs_worker_stat_min_time_milisec": 29,

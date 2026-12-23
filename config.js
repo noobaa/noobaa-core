@@ -913,6 +913,9 @@ config.REPLICATION_QUEUE_VISIBILITY_MS = 60 * 60 * 1000;
 config.REPLICATION_QUEUE_RETRY_LIMIT = 0;
 config.REPLICATION_QUEUE_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
 config.REPLICATION_QUEUE_RETRY_DELAY_MS = 1000;
+// Response deadline for an executor's best-effort metrics RPC to the owner. Bounds how long a finished chunk
+// waits on the owner before giving up, so a slow/stuck owner can't block the executor from acking its task.
+config.REPLICATION_METRICS_RPC_TIMEOUT = 60 * 1000;
 // change to 'postgres' to enable replication queue in postgres, or 'none' to disable it
 config.REPLICATION_QUEUE_TYPE = 'none';
 

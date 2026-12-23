@@ -680,7 +680,9 @@ class NooBaaCoreReport extends BasePrometheusReport {
         this._metrics.providers_ops_write_count.inc({ type }, write_num);
     }
 
-    set_replication_status(repl_info) {
+    // accumulate=false sets each gauge to the given value (a new cycle resets the series);
+    // accumulate=true increments by the given value (chunks of the same cycle add up).
+    set_replication_status(repl_info, accumulate = false) {
         if (!this._metrics) return;
         const replication_id = repl_info.replication_id;
         const bucket_name = repl_info.bucket_name;
@@ -691,26 +693,63 @@ class NooBaaCoreReport extends BasePrometheusReport {
             'bucket_last_cycle_error_objects_num'
         ]), Date.now());
 
-        delete this._metrics.replication_last_cycle_writes_size.hashMap[String(repl_info.replication_id)];
-        this._metrics.replication_last_cycle_writes_size.set({ replication_id }, repl_info.last_cycle_writes_size);
+        this._apply_replication_metric(this._metrics.replication_last_cycle_writes_size,
+            { replication_id }, String(replication_id), repl_info.last_cycle_writes_size, accumulate);
+        this._apply_replication_metric(this._metrics.replication_last_cycle_writes_num,
+            { replication_id }, String(replication_id), repl_info.last_cycle_writes_num, accumulate);
+        this._apply_replication_metric(this._metrics.replication_last_cycle_error_writes_size,
+            { replication_id }, String(replication_id), repl_info.last_cycle_error_writes_size, accumulate);
+        this._apply_replication_metric(this._metrics.replication_last_cycle_error_writes_num,
+            { replication_id }, String(replication_id), repl_info.last_cycle_error_writes_num, accumulate);
 
-        delete this._metrics.replication_last_cycle_writes_num.hashMap[String(repl_info.replication_id)];
-        this._metrics.replication_last_cycle_writes_num.set({ replication_id }, repl_info.last_cycle_writes_num);
+        this._apply_replication_metric(this._metrics.bucket_last_cycle_total_objects_num,
+            { bucket_name }, String(bucket_name), repl_info.bucket_last_cycle_total_objects_num, accumulate);
+        this._apply_replication_metric(this._metrics.bucket_last_cycle_replicated_objects_num,
+            { bucket_name }, String(bucket_name), repl_info.bucket_last_cycle_replicated_objects_num, accumulate);
+        this._apply_replication_metric(this._metrics.bucket_last_cycle_error_objects_num,
+            { bucket_name }, String(bucket_name), repl_info.bucket_last_cycle_error_objects_num, accumulate);
+    }
 
-        delete this._metrics.replication_last_cycle_error_writes_size.hashMap[String(repl_info.replication_id)];
-        this._metrics.replication_last_cycle_error_writes_size.set({ replication_id }, repl_info.last_cycle_error_writes_size);
+    /**
+     * inc the metric by value when accumulating within a cycle, otherwise reset the series to value.
+     * @param {any} metric
+     * @param {object} labels
+     * @param {string} hash_key
+     * @param {number} value
+     * @param {boolean} accumulate
+     */
+    _apply_replication_metric(metric, labels, hash_key, value, accumulate) {
+        const v = Number(value) || 0;
+        if (accumulate) {
+            metric.inc(labels, v);
+        } else {
+            delete metric.hashMap[hash_key];
+            metric.set(labels, v);
+        }
+    }
 
-        delete this._metrics.replication_last_cycle_error_writes_num.hashMap[String(repl_info.replication_id)];
-        this._metrics.replication_last_cycle_error_writes_num.set({ replication_id }, repl_info.last_cycle_error_writes_num);
-
-        delete this._metrics.bucket_last_cycle_total_objects_num.hashMap[String(bucket_name)];
-        this._metrics.bucket_last_cycle_total_objects_num.set({ bucket_name }, repl_info.bucket_last_cycle_total_objects_num);
-
-        delete this._metrics.bucket_last_cycle_replicated_objects_num.hashMap[String(bucket_name)];
-        this._metrics.bucket_last_cycle_replicated_objects_num.set({ bucket_name }, repl_info.bucket_last_cycle_replicated_objects_num);
-
-        delete this._metrics.bucket_last_cycle_error_objects_num.hashMap[String(bucket_name)];
-        this._metrics.bucket_last_cycle_error_objects_num.set({ bucket_name }, repl_info.bucket_last_cycle_error_objects_num);
+    /**
+     * Record a replication cycle that failed before a diff could be computed (target unreachable): zero the
+     * writes for the policy and its bucket and bump the error counters.
+     * @param {string} bucket_name unwrapped bucket name.
+     * @param {string} replication_id
+     * @param {string} rule_id
+     * @param {number} total total objects in the bucket, published as the cycle's object count.
+     * @returns {void}
+     */
+    set_replication_failed_status(bucket_name, replication_id, rule_id, total) {
+        if (!this._metrics) return;
+        // per replication_id metrics
+        delete this._metrics.replication_status.hashMap[String(replication_id)];
+        this._metrics.replication_status.set({ last_cycle_rule_id: rule_id, bucket_name, replication_id }, Date.now());
+        this._metrics.replication_last_cycle_writes_size.set({ replication_id }, 0);
+        this._metrics.replication_last_cycle_writes_num.set({ replication_id }, 0);
+        this._metrics.replication_last_cycle_error_writes_size.set({ replication_id }, 0);
+        this._metrics.replication_last_cycle_error_writes_num.inc({ replication_id }, 1);
+        // per bucket metrics
+        this._metrics.bucket_last_cycle_total_objects_num.set({ bucket_name }, total);
+        this._metrics.bucket_last_cycle_replicated_objects_num.set({ bucket_name }, 0);
+        this._metrics.bucket_last_cycle_error_objects_num.inc({ bucket_name }, 1);
     }
 
     set_replication_target_status(replication_id, source_bucket, target_bucket, is_reachable) {

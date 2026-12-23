@@ -11,6 +11,7 @@ const replication_store = require('../system_services/replication_store').instan
 const cloud_utils = require('../../util/cloud_utils');
 const log_parser = require('./replication_log_parser');
 const replication_utils = require('../utils/replication_utils');
+const replication_metrics = require('./replication_metrics');
 const { BucketDiff } = require('../../server/utils/bucket_diff');
 
 class LogReplicationScanner {
@@ -158,7 +159,7 @@ class LogReplicationScanner {
         dbg.error('log_replication_scanner: destination_bucket not found:', rule.destination_bucket, 'for replication_id:', replication_id);
         const dst_bucket_name = await replication_utils.resolve_destination_bucket_name(rule.destination_bucket);
         replication_utils.update_replication_target_status(replication_id, src_bucket.name, dst_bucket_name, false);
-        replication_utils.update_replication_prom_report(src_bucket.name, replication_id, {}, {
+        replication_metrics.update_replication_prom_report(src_bucket.name, replication_id, {}, {
             bucket_last_cycle_total_objects_num: candidate_count,
             bucket_last_cycle_replicated_objects_num: 0,
             bucket_last_cycle_error_objects_num: candidate_count,
@@ -212,7 +213,7 @@ class LogReplicationScanner {
         } catch (err) {
             dbg.error('log_replication_scanner: failed to process candidates, target may be unreachable:', src_bucket.name, dst_bucket.name, err);
             replication_utils.update_replication_target_status(replication_id, src_bucket.name, dst_bucket.name, false);
-            replication_utils.update_replication_prom_report(src_bucket.name, replication_id, {}, {
+            replication_metrics.update_replication_prom_report(src_bucket.name, replication_id, {}, {
                 bucket_last_cycle_total_objects_num: total,
                 bucket_last_cycle_replicated_objects_num: 0,
                 bucket_last_cycle_error_objects_num: total,
@@ -392,9 +393,9 @@ class LogReplicationScanner {
         );
         dbg.log2('log_replication_scanner: scan copy_objects: ', keys_diff_map);
         // in case of log-based replication there is no need for the src_cont_token, hence the undefined.
-        const {rule_status, bucket_status} = replication_utils.get_rule_and_bucket_status(rule_id, undefined, keys_diff_map, copy_res);
+        const {rule_status, bucket_status} = replication_metrics.get_rule_and_bucket_status(rule_id, undefined, keys_diff_map, copy_res);
 
-        replication_utils.update_replication_prom_report(src_bucket_name, replication_id, rule_status, bucket_status);
+        replication_metrics.update_replication_prom_report(src_bucket_name, replication_id, rule_status, bucket_status);
         return rule_status.last_cycle_error_writes_num > 0;
     }
 

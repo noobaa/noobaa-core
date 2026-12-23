@@ -4,6 +4,7 @@
 
 const _ = require('lodash');
 const util = require('util');
+const fs = require('fs');
 const net = require('net');
 const url = require('url');
 const http = require('http');
@@ -40,29 +41,50 @@ const CONTENT_TYPE_APP_FORM_URLENCODED = 'application/x-www-form-urlencoded';
 const INTERNAL_CA_CERTS = process.env.INTERNAL_CA_CERTS || '/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt';
 const EXTERNAL_CA_CERTS = process.env.EXTERNAL_CA_CERTS || '/etc/ocp-injected-ca-bundle/ca-bundle.crt';
 
+/**
+ * Build the CA bundle used by shared https agents.
+ * Node only evaluates NODE_EXTRA_CA_CERTS at process start, and this agent sets `ca`
+ * explicitly, so OpenShift service-CA rotation has to be picked up by re-reading these files.
+ * @returns {string[]|undefined}
+ */
+function build_https_ca_bundle() {
+    const internal_cert = fs_utils.try_read_file_sync(INTERNAL_CA_CERTS);
+    const external_cert = fs_utils.try_read_file_sync(EXTERNAL_CA_CERTS);
+    // OCP-injected external bundle already includes public CAs.
+    if (external_cert) {
+        return [internal_cert, external_cert].filter(Boolean);
+    }
+    // External missing but internal present: keep system trust + service CA.
+    // Setting only the internal cert would replace Node's default CA store.
+    if (internal_cert) {
+        return [
+            ...tls.getCACertificates('default'),
+            internal_cert,
+        ];
+    }
+    // No custom CAs — leave undefined so Node uses implicit defaults and
+    // get_unsecured_agent still treats non-AWS endpoints as unsecured.
+    return undefined;
+}
+
+/**
+ * @param {string|string[]|undefined} a
+ * @param {string|string[]|undefined} b
+ * @returns {boolean}
+ */
+function ca_bundle_equal(a, b) {
+    if (a === b) return true;
+    if (a == null || b == null) return false;
+    const a_str = Array.isArray(a) ? a.join('\n') : String(a);
+    const b_str = Array.isArray(b) ? b.join('\n') : String(b);
+    return a_str === b_str;
+}
+
 const { HTTP_PROXY, HTTPS_PROXY, NO_PROXY } = process.env;
 const http_agent = new http.Agent({ keepAlive: true });
 const https_agent = new https.Agent({
     keepAlive: true,
-    ca: (() => {
-        const internal_cert = fs_utils.try_read_file_sync(INTERNAL_CA_CERTS);
-        const external_cert = fs_utils.try_read_file_sync(EXTERNAL_CA_CERTS);
-        // OCP-injected external bundle already includes public CAs.
-        if (external_cert) {
-            return [internal_cert, external_cert].filter(Boolean);
-        }
-        // External missing but internal present: keep system trust + service CA.
-        // Setting only the internal cert would replace Node's default CA store.
-        if (internal_cert) {
-            return [
-                ...tls.getCACertificates('default'),
-                internal_cert,
-            ];
-        }
-        // No custom CAs — leave undefined so Node uses implicit defaults and
-        // get_unsecured_agent still treats non-AWS endpoints as unsecured.
-        return undefined;
-    })()
+    ca: build_https_ca_bundle(),
 });
 const unsecured_https_agent = new https.Agent({ rejectUnauthorized: false, keepAlive: true });
 
@@ -103,6 +125,11 @@ https_agent.getName = fast_get_name;
 unsecured_https_agent.getName = fast_get_name;
 if (https_proxy_agent) https_proxy_agent.getName = fast_get_name;
 if (unsecured_https_proxy_agent) unsecured_https_proxy_agent.getName = fast_get_name;
+
+// Endpoint, core, and bg workers all require this module. Start the watcher here so a
+// service-CA rotation is picked up without a pod restart. watch_https_agents() is idempotent.
+let https_ca_watch_started = false;
+watch_https_agents();
 
 /**
  * Parsed bypass list from the NO_PROXY environment variable (comma-separated).
@@ -661,6 +688,65 @@ function update_https_agents(options) {
     Object.assign(unsecured_https_agent, options);
     if (https_proxy_agent) Object.assign(https_proxy_agent, options);
     if (unsecured_https_proxy_agent) Object.assign(unsecured_https_proxy_agent, options);
+}
+
+/**
+ * Apply a CA bundle to secured https agents and drop pooled sockets so the next
+ * handshake uses the updated trust store.
+ * @param {string|string[]|undefined} ca
+ */
+function apply_https_ca_bundle(ca) {
+    https_agent.options.ca = ca;
+    if (https_proxy_agent) https_proxy_agent.options.ca = ca;
+    // Keep-alive sockets already completed a handshake under the previous CA.
+    https_agent.destroy();
+    if (https_proxy_agent) https_proxy_agent.destroy();
+}
+
+/**
+ * Re-read CA files and refresh https agents when the bundle changed.
+ * Endpoint RPC to noobaa-mgmt fails with "self-signed certificate in certificate chain"
+ * until this runs after an OpenShift service-CA rotation.
+ * @returns {boolean} true when the agent CA was updated
+ */
+function reload_https_ca_certs() {
+    const next_ca = build_https_ca_bundle();
+    if (ca_bundle_equal(https_agent.options.ca, next_ca)) {
+        return false;
+    }
+    dbg.warn('HTTPS CA bundle changed on disk; reloading https agents', {
+        internal_ca: INTERNAL_CA_CERTS,
+        external_ca: EXTERNAL_CA_CERTS,
+    });
+    apply_https_ca_bundle(next_ca);
+    return true;
+}
+
+/**
+ * Poll INTERNAL_CA_CERTS and EXTERNAL_CA_CERTS. fs.watchFile follows Kubernetes
+ * projected-volume symlink swaps; fs.watch does not.
+ */
+function watch_https_agents() {
+    if (https_ca_watch_started) return;
+    https_ca_watch_started = true;
+
+    const watched = new Set();
+    for (const cert_path of [INTERNAL_CA_CERTS, EXTERNAL_CA_CERTS]) {
+        if (!cert_path || watched.has(cert_path)) continue;
+        watched.add(cert_path);
+        fs.watchFile(cert_path, {
+            interval: config.HTTPS_CA_CERTS_RELOAD_INTERVAL,
+            persistent: false,
+        }, (curr, prev) => {
+            // The first callback reports the current stat twice. Skip it and unchanged polls.
+            if (curr.mtimeMs === prev.mtimeMs && curr.nlink === prev.nlink) return;
+            try {
+                reload_https_ca_certs();
+            } catch (err) {
+                dbg.error('Failed to reload HTTPS CA certs from', cert_path, err);
+            }
+        });
+    }
 }
 
 function make_https_request(options, body, body_encoding) {
@@ -1230,6 +1316,8 @@ exports.get_default_agent = get_default_agent;
 exports.get_unsecured_agent = get_unsecured_agent;
 exports.update_http_agents = update_http_agents;
 exports.update_https_agents = update_https_agents;
+exports.watch_https_agents = watch_https_agents;
+exports.reload_https_ca_certs = reload_https_ca_certs;
 exports.make_https_request = make_https_request;
 exports.make_http_request = make_http_request;
 exports.set_keep_alive_whitespace_interval = set_keep_alive_whitespace_interval;

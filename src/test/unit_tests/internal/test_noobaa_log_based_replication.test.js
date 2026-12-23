@@ -437,7 +437,7 @@ describe('create_candidates with NooBaa log entries', () => {
             const candidates = log_parser.create_candidates(logs);
 
             expect(Object.getPrototypeOf(candidates)).toBe(null);
-            expect(Object.prototype.hasOwnProperty.call(candidates, key)).toBe(true);
+            expect(Object.hasOwn(candidates, key)).toBe(true);
             expect(candidates[key].action).toBe('delete');
             expect(candidates[key].time).toEqual(later);
         },

@@ -188,6 +188,10 @@ config.N2N_OFFER_INTERNAL = false;
 // All agents and core n2n clients must use the same value (no mixed wire protocol).
 config.ROLLBACK_N2N_TO_ICE = process.env.ROLLBACK_N2N_TO_ICE === 'true';
 
+// Serve N2N over plain WebSocket when enabled. Dialers follow the agent's advertised scheme.
+// Under legacy ICE, both peers must agree on TCP TLS. Plain N2N exposes RPC metadata and tokens.
+config.N2N_TLS_DISABLED = process.env.N2N_TLS_DISABLED === 'true';
+
 /////////////////////
 // ENDPOINT CONFIG //
 /////////////////////

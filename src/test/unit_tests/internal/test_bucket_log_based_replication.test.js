@@ -11,6 +11,7 @@ const rpc_client = server_rpc.rpc.new_client({
     auth_token: auth_server.make_auth_token({}),
 });
 const { LogReplicationScanner } = require('../../../server/bg_services/log_replication_scanner.js');
+const { BucketDiff } = require('../../../server/utils/bucket_diff.js');
 
 // @ts-ignore
 const mock_fn = jest.fn();
@@ -290,5 +291,75 @@ describe('AWS S3 server logs parsing/processing tests', () => {
 
         expect(Object.keys(copy_keys).length).toEqual(4);
         expect(delete_keys.length).toEqual(4);
+    });
+
+    it('copies source-only __proto__ key when sync_versions is false', async () => {
+        const src_bucket = { name: { unwrap: () => 'src-bucket' } };
+        const dst_bucket = { name: { unwrap: () => 'dst-bucket' } };
+        const key = '__proto__';
+        const src_object_info = {
+            LastModified: '2026-01-01T12:00:00.000Z',
+            ETag: '"proto-etag"',
+            ContentLength: 4,
+        };
+        const candidates = Object.create(null);
+        candidates[key] = { action: 'copy', time: new Date('2026-01-01T12:00:00.000Z') };
+
+        jest.spyOn(log_scanner, 'head_objects').mockResolvedValue([{
+            key,
+            data: candidates[key],
+            src_object_info,
+            dst_object_info: null,
+        }]);
+        const copy_objects = jest.spyOn(log_scanner, 'copy_objects').mockResolvedValue(false);
+        jest.spyOn(log_scanner, 'delete_objects').mockResolvedValue(undefined);
+
+        const { copy_keys, delete_keys } = await log_scanner.execute(
+            src_bucket, dst_bucket, candidates, /* sync_versions */ false, /* sync_deletions */ true,
+            'rule-1', 'repl-1');
+
+        expect(Object.getPrototypeOf(copy_keys)).toBe(null);
+        expect(Object.hasOwn(copy_keys, key)).toBe(true);
+        expect(Object.keys(copy_keys)).toEqual([key]);
+        expect(copy_keys[key]).toEqual([src_object_info]);
+        expect(delete_keys).toEqual([]);
+
+        expect(copy_objects).toHaveBeenCalledTimes(1);
+        const passed_copy_keys = copy_objects.mock.calls[0][2];
+        expect(Object.hasOwn(passed_copy_keys, key)).toBe(true);
+        expect(passed_copy_keys[key]).toEqual([src_object_info]);
+    });
+
+    it('replicates source-only __proto__ versions when sync_versions is true', async () => {
+        const src_bucket = { name: { unwrap: () => 'src-bucket' } };
+        const dst_bucket = { name: { unwrap: () => 'dst-bucket' } };
+        const key = '__proto__';
+        const versions = [
+            { ETag: 'etag-p1', Size: 10, Key: key, VersionId: 'vp1', IsLatest: true,
+                LastModified: '2026-01-02T00:00:00.000Z' },
+            { ETag: 'etag-p0', Size: 10, Key: key, VersionId: 'vp0', IsLatest: false,
+                LastModified: '2026-01-01T00:00:00.000Z' },
+        ];
+        const candidates = Object.create(null);
+        candidates[key] = { key, action: 'copy', time: new Date('2026-01-02T00:00:00.000Z') };
+
+        log_scanner.noobaa_connection = {};
+        jest.spyOn(BucketDiff.prototype, 'get_buckets_diff').mockResolvedValue({
+            keys_diff_map: Object.assign(Object.create(null), { [key]: versions }),
+            first_bucket_cont_token: '',
+            second_bucket_cont_token: '',
+        });
+        const copy_objects = jest.spyOn(log_scanner, 'copy_objects').mockResolvedValue(false);
+        jest.spyOn(log_scanner, 'delete_objects').mockResolvedValue(undefined);
+
+        const { copy_keys } = await log_scanner.execute(
+            src_bucket, dst_bucket, candidates, /* sync_versions */ true, /* sync_deletions */ false,
+            'rule-1', 'repl-1');
+
+        expect(Object.getPrototypeOf(copy_keys)).toBe(null);
+        expect(Object.hasOwn(copy_keys, key)).toBe(true);
+        expect(copy_keys[key]).toEqual(versions);
+        expect(copy_objects).toHaveBeenCalledTimes(1);
+        expect(Object.hasOwn(copy_objects.mock.calls[0][2], key)).toBe(true);
     });
 });

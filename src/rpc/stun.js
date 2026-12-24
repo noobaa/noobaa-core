@@ -216,7 +216,7 @@ function set_magic_and_tid_field(buffer, req_buffer) {
         req_buffer.copy(buffer, 8, 8, 20);
     } else {
         // generate new random tid
-        crypto.pseudoRandomBytes(12).copy(buffer, 8);
+        crypto.randomBytes(12).copy(buffer, 8);
     }
 }
 

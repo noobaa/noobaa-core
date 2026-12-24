@@ -86,7 +86,7 @@ config.TLS_CONFIGURABLE_SERVERS = [
     'IAM',
     'MGMT',
     'METRICS',
-    'BG_METRICS',
+    'BG_WORKERS',
     'VECTOR',
     'TABLES'
 ];

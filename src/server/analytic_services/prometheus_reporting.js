@@ -229,8 +229,8 @@ async function start_server(
     while (retry_https_count) {
         try {
             if (ssl_port > 0 && config.ALLOW_HTTPS_METRICS) {
-                // BG metrics use the BG serving cert. Other callers keep METRICS.
-                const cert_service = ssl_port === config.BG_METRICS_SERVER_SSL_PORT ? 'BG_METRICS' : 'METRICS';
+                // BG workers use the BG serving cert. Other callers keep METRICS.
+                const cert_service = ssl_port === config.BG_METRICS_SERVER_SSL_PORT ? 'BG_WORKERS' : 'METRICS';
                 await http_utils.start_https_server(ssl_port, cert_service, metrics_request_handler, nsfs_config_root);
             } else {
                 dbg.warn('HTTPS is not allowed or ssl port missing for Noobaa metrics server. ssl_port: ', ssl_port);

@@ -308,7 +308,7 @@ config.MESSAGE_QUEUE_DEFAULT_CAPACITY = 10000;
 config.MESSAGE_QUEUE_DEFAULT_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
 config.MESSAGE_QUEUE_MAX_DEAD = 100;
 
-config.MESSAGE_QUEUE_CLEANER_ENABLED = false;
+config.MESSAGE_QUEUE_CLEANER_ENABLED = true;
 config.MESSAGE_QUEUE_CLEANER_CYCLE = 15 * 60 * 1000; // 15 minutes, after a pass that deleted rows
 config.MESSAGE_QUEUE_CLEANER_EMPTY_DELAY = 15 * 60 * 1000; // 15 minutes, when nothing was deleted
 config.MESSAGE_QUEUE_CLEANER_ERROR_DELAY = 60 * 1000; // 1 minute, retry after a failed pass
@@ -914,7 +914,7 @@ config.REPLICATION_QUEUE_RETRY_LIMIT = 0;
 config.REPLICATION_QUEUE_DEAD_RETENTION_MS = 24 * 60 * 60 * 1000;
 config.REPLICATION_QUEUE_RETRY_DELAY_MS = 1000;
 // change to 'postgres' to enable replication queue in postgres, or 'none' to disable it
-config.REPLICATION_QUEUE_TYPE = 'none';
+config.REPLICATION_QUEUE_TYPE = 'postgres';
 
 ////////////////////////////////
 //      BUCKET LOGGING        //

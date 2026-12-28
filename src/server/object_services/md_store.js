@@ -398,6 +398,54 @@ class MDStore {
     }
 
     /**
+     * Update object lock settings in one DB write (DFBUGS-13728).
+     * Returns false if the change is not allowed (for example another request
+     * already set a longer retention date).
+     */
+    async update_object_lock_settings_atomic(obj_id, lock_settings, {
+        bypass_governance = false,
+        clear_retention = false,
+    } = {}) {
+        const retention = `data->'lock_settings'->'retention'`;
+        const cur_date = `(${retention}->>'retain_until_date')::timestamptz`;
+        const cur_mode = `${retention}->>'mode'`;
+        const no_active = `(${retention} IS NULL OR ${retention} = 'null'::jsonb OR ${cur_date} <= CURRENT_TIMESTAMP)`;
+        const bypass_ok = `(${bypass_governance ? 'TRUE' : 'FALSE'} AND ${cur_mode} = 'GOVERNANCE')`;
+
+        let allow_sql;
+        let set_sql;
+        if (clear_retention) {
+            allow_sql = `(${no_active} OR ${bypass_ok})`;
+            set_sql = lock_settings ?
+                `data = jsonb_set(data, '{lock_settings}', ${escapeLiteral(JSON.stringify(lock_settings))}::jsonb, true)` :
+                `data = data - 'lock_settings'`;
+        } else {
+            const new_mode = lock_settings.retention.mode;
+            const new_date = new Date(lock_settings.retention.retain_until_date).toISOString();
+            const stored = {
+                ...lock_settings,
+                retention: { mode: new_mode, retain_until_date: new_date },
+            };
+            // Allow: no lock yet, longer/same date, or GOVERNANCE with bypass.
+            // Block: shortening without bypass, and changing active COMPLIANCE mode.
+            allow_sql = `(${no_active} OR (
+                ${escapeLiteral(new_date)}::timestamptz >= ${cur_date}
+                AND NOT (${cur_mode} = 'COMPLIANCE' AND ${cur_date} > CURRENT_TIMESTAMP
+                    AND ${escapeLiteral(new_mode)} <> 'COMPLIANCE')
+            ) OR ${bypass_ok})`;
+            set_sql = `data = jsonb_set(data, '{lock_settings}', ${escapeLiteral(JSON.stringify(stored))}::jsonb, true)`;
+        }
+
+        const res = await this._objects.single_query(
+            `UPDATE ${this._objects.name} SET ${set_sql}` +
+            ` WHERE _id = ${escapeLiteral(String(obj_id))}` +
+            ` AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)` +
+            ` AND ${allow_sql} RETURNING _id`
+        );
+        return Boolean(res && res.rowCount === 1);
+    }
+
+    /**
      * Finds a single object matching the given filter and applies the specified updates.
      *
      * @param {Object} filter - A query object selecting the object document to update.

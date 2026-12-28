@@ -14,7 +14,7 @@ const Dispatcher = require('../../../server/notifications/dispatcher');
 describe('object_lock - put_object_retention', () => {
 
     let mdstore_instance_stub;
-    let update_object_by_id_stub;
+    let update_atomic_stub;
     const bucket_id = 'bucket_id_retention';
     const system_id = 'system_id_retention';
 
@@ -67,11 +67,11 @@ describe('object_lock - put_object_retention', () => {
     beforeEach(() => {
         mdstore_instance_stub = {
             find_object_latest: jest.fn(),
-            update_object_by_id: jest.fn().mockResolvedValue(undefined),
+            update_object_lock_settings_atomic: jest.fn().mockResolvedValue(true),
             get_object_version_id: jest.fn().mockReturnValue('v1'),
             make_md_id: jest.fn(),
         };
-        update_object_by_id_stub = mdstore_instance_stub.update_object_by_id;
+        update_atomic_stub = mdstore_instance_stub.update_object_lock_settings_atomic;
         jest.spyOn(MDStore, 'instance').mockReturnValue(mdstore_instance_stub);
         jest.spyOn(system_utils, 'system_in_maintenance').mockReturnValue(false);
         if (!system_store.data) {
@@ -100,7 +100,7 @@ describe('object_lock - put_object_retention', () => {
 
         await expect(object_server.put_object_retention(req))
             .rejects.toMatchObject({ rpc_code: 'OBJECT_LOCKED' });
-        expect(update_object_by_id_stub).not.toHaveBeenCalled();
+        expect(update_atomic_stub).not.toHaveBeenCalled();
     });
 
     test('rejects COMPLIANCE to GOVERNANCE downgrade with longer retain date', async () => {
@@ -117,7 +117,7 @@ describe('object_lock - put_object_retention', () => {
 
         await expect(object_server.put_object_retention(req))
             .rejects.toMatchObject({ rpc_code: 'OBJECT_LOCKED' });
-        expect(update_object_by_id_stub).not.toHaveBeenCalled();
+        expect(update_atomic_stub).not.toHaveBeenCalled();
     });
 
     test('allows GOVERNANCE to COMPLIANCE upgrade with same retain date', async () => {
@@ -131,7 +131,7 @@ describe('object_lock - put_object_retention', () => {
         });
 
         await expect(object_server.put_object_retention(req)).resolves.toBeUndefined();
-        expect(update_object_by_id_stub).toHaveBeenCalled();
+        expect(update_atomic_stub).toHaveBeenCalled();
     });
 
     test('allows extending COMPLIANCE retention while keeping COMPLIANCE mode', async () => {
@@ -146,7 +146,7 @@ describe('object_lock - put_object_retention', () => {
         });
 
         await expect(object_server.put_object_retention(req)).resolves.toBeUndefined();
-        expect(update_object_by_id_stub).toHaveBeenCalled();
+        expect(update_atomic_stub).toHaveBeenCalled();
     });
 
     test('allows setting GOVERNANCE after COMPLIANCE retention has expired', async () => {
@@ -161,7 +161,7 @@ describe('object_lock - put_object_retention', () => {
         });
 
         await expect(object_server.put_object_retention(req)).resolves.toBeUndefined();
-        expect(update_object_by_id_stub).toHaveBeenCalled();
+        expect(update_atomic_stub).toHaveBeenCalled();
     });
 
     test('rejects shortening active COMPLIANCE retention', async () => {
@@ -178,7 +178,22 @@ describe('object_lock - put_object_retention', () => {
 
         await expect(object_server.put_object_retention(req))
             .rejects.toMatchObject({ rpc_code: 'OBJECT_LOCKED' });
-        expect(update_object_by_id_stub).not.toHaveBeenCalled();
+        expect(update_atomic_stub).not.toHaveBeenCalled();
+    });
+
+    test('rejects when atomic update loses a concurrent retention race', async () => {
+        const obj = make_obj({ mode: 'GOVERNANCE' });
+        obj.lock_settings = undefined;
+        mdstore_instance_stub.find_object_latest.mockResolvedValue(obj);
+        update_atomic_stub.mockResolvedValue(false);
+        const req = make_req({
+            mode: 'GOVERNANCE',
+            retain_until_date: new Date(Date.now() + 2 * 24 * 3600 * 1000),
+        });
+
+        await expect(object_server.put_object_retention(req))
+            .rejects.toMatchObject({ rpc_code: 'OBJECT_LOCKED' });
+        expect(update_atomic_stub).toHaveBeenCalled();
     });
 });
 

@@ -398,49 +398,65 @@ class MDStore {
     }
 
     /**
-     * Update object lock settings in one DB write (DFBUGS-13728).
-     * Returns false if the change is not allowed (for example another request
-     * already set a longer retention date).
+     * Write lock settings in one DB update.
+     * Returns false if DB retention blocks the change (e.g. shorter date without bypass).
      */
     async update_object_lock_settings_atomic(obj_id, lock_settings, {
         bypass_governance = false,
         clear_retention = false,
     } = {}) {
-        const retention = `data->'lock_settings'->'retention'`;
-        const cur_date = `(${retention}->>'retain_until_date')::timestamptz`;
-        const cur_mode = `${retention}->>'mode'`;
-        const no_active = `(${retention} IS NULL OR ${retention} = 'null'::jsonb OR ${cur_date} <= CURRENT_TIMESTAMP)`;
-        const bypass_ok = `(${bypass_governance ? 'TRUE' : 'FALSE'} AND ${cur_mode} = 'GOVERNANCE')`;
+        // Paths into the JSON stored on the object row.
+        const ret = `data->'lock_settings'->'retention'`;
+        const db_date = `(${ret}->>'retain_until_date')::timestamptz`;
+        const db_mode = `${ret}->>'mode'`;
 
-        let allow_sql;
+        // True when there is no useful retention on the row right now.
+        const no_retention =
+            `(${ret} IS NULL OR ${ret} = 'null'::jsonb OR ${db_date} <= CURRENT_TIMESTAMP)`;
+
+        // True when caller may shorten GOVERNANCE retention.
+        const can_bypass =
+            `(${bypass_governance ? 'TRUE' : 'FALSE'} AND ${db_mode} = 'GOVERNANCE')`;
+
         let set_sql;
+        let allowed;
+
         if (clear_retention) {
-            allow_sql = `(${no_active} OR ${bypass_ok})`;
-            set_sql = lock_settings ?
-                `data = jsonb_set(data, '{lock_settings}', ${escapeLiteral(JSON.stringify(lock_settings))}::jsonb, true)` :
-                `data = data - 'lock_settings'`;
+            // Removing retention: only if unlocked, expired, or GOVERNANCE + bypass.
+            allowed = `(${no_retention} OR ${can_bypass})`;
+            set_sql = lock_settings
+                ? `data = jsonb_set(data, '{lock_settings}', ${escapeLiteral(JSON.stringify(lock_settings))}::jsonb, true)`
+                : `data = data - 'lock_settings'`;
         } else {
-            const new_mode = lock_settings.retention.mode;
-            const new_date = new Date(lock_settings.retention.retain_until_date).toISOString();
-            const stored = {
+            const mode = lock_settings.retention.mode;
+            const date = new Date(lock_settings.retention.retain_until_date).toISOString();
+            const mode_lit = escapeLiteral(mode);
+            const date_lit = escapeLiteral(date);
+
+            // Longer or same retain-until date is always OK for the date check.
+            const date_ok = `${date_lit}::timestamptz >= ${db_date}`;
+
+            // Active COMPLIANCE must stay COMPLIANCE (cannot switch to GOVERNANCE).
+            const compliance_mode_ok =
+                `NOT (${db_mode} = 'COMPLIANCE' AND ${db_date} > CURRENT_TIMESTAMP AND ${mode_lit} <> 'COMPLIANCE')`;
+
+            // Allow if: no retention, or (date OK and mode OK), or GOVERNANCE bypass.
+            allowed = `(${no_retention} OR (${date_ok} AND ${compliance_mode_ok}) OR ${can_bypass})`;
+
+            const new_lock = {
                 ...lock_settings,
-                retention: { mode: new_mode, retain_until_date: new_date },
+                retention: { mode, retain_until_date: date },
             };
-            // Allow: no lock yet, longer/same date, or GOVERNANCE with bypass.
-            // Block: shortening without bypass, and changing active COMPLIANCE mode.
-            allow_sql = `(${no_active} OR (
-                ${escapeLiteral(new_date)}::timestamptz >= ${cur_date}
-                AND NOT (${cur_mode} = 'COMPLIANCE' AND ${cur_date} > CURRENT_TIMESTAMP
-                    AND ${escapeLiteral(new_mode)} <> 'COMPLIANCE')
-            ) OR ${bypass_ok})`;
-            set_sql = `data = jsonb_set(data, '{lock_settings}', ${escapeLiteral(JSON.stringify(stored))}::jsonb, true)`;
+            set_sql =
+                `data = jsonb_set(data, '{lock_settings}', ${escapeLiteral(JSON.stringify(new_lock))}::jsonb, true)`;
         }
 
         const res = await this._objects.single_query(
             `UPDATE ${this._objects.name} SET ${set_sql}` +
             ` WHERE _id = ${escapeLiteral(String(obj_id))}` +
             ` AND (data->'deleted' IS NULL OR data->'deleted' = 'null'::jsonb)` +
-            ` AND ${allow_sql} RETURNING _id`
+            ` AND ${allowed}` +
+            ` RETURNING _id`
         );
         return Boolean(res && res.rowCount === 1);
     }

@@ -9,6 +9,21 @@ const SensitiveString = require('../../util/sensitive_string');
 const replication_utils = require('../utils/replication_utils');
 const dbg = require('../../util/debug_module')(__filename);
 
+/** @returns {nb.BucketDiffKeysDiff} */
+function empty_keys_diff() {
+    return Object.create(null);
+}
+
+/**
+ * Merge key→versions objects without losing keys such as __proto__.
+ * Object spread into a plain {} reintroduces Object.prototype and drops that key on later assigns.
+ * @param {...(nb.BucketDiffKeysDiff | null | undefined)} diffs
+ * @returns {nb.BucketDiffKeysDiff}
+ */
+function merge_keys_diffs(...diffs) {
+    return Object.assign(empty_keys_diff(), ...diffs);
+}
+
 class BucketDiff {
 
     /**
@@ -103,7 +118,7 @@ class BucketDiff {
             //         { Key: '1', VersionId: "v1.1", IsLatest: false, LastModified: '2022-01-27T10:45:00.000Z', }
             //     ]
             // }
-            keys_diff_map: {},
+            keys_diff_map: empty_keys_diff(),
             first_bucket_cont_token: '',
             second_bucket_cont_token: '',
         };
@@ -138,7 +153,7 @@ class BucketDiff {
 
             first_bucket_contents_left = keys_diff_response.keys_contents_left;
             keep_listing_second_bucket = keys_diff_response.keep_listing_second_bucket;
-            diff.keys_diff_map = { ...diff.keys_diff_map, ...keys_diff_response.keys_diff_map };
+            diff.keys_diff_map = merge_keys_diffs(diff.keys_diff_map, keys_diff_response.keys_diff_map);
 
             const second_bucket_key_array = Object.keys(second_bucket_contents_left);
             if (second_bucket_key_array.length !== 0) {
@@ -203,7 +218,7 @@ class BucketDiff {
     _object_grouped_by_key_and_omitted(list) {
         // will return empty in two cases
         // case 1: if the list is empty
-        if (!list) return {};
+        if (!list) return empty_keys_diff();
         // case 2: if we are fetching for delete markers but versioning is not enabled
         if (this.for_deletion && !this.version) {
             throw new Error("Invalid buckets: versioning not enabled for delete replications");
@@ -222,7 +237,7 @@ class BucketDiff {
                 grouped_by_key = _.omit(grouped_by_key, list[field][last_key_pos].Key);
             }
         }
-        return grouped_by_key;
+        return merge_keys_diffs(grouped_by_key);
     }
 
     /**
@@ -271,7 +286,7 @@ class BucketDiff {
     async get_objects(bucket, prefix, max_keys, curr_bucket_cont_token) {
         dbg.log2('BucketDiff get_objects::', bucket, prefix, max_keys, this.version, curr_bucket_cont_token);
         const list_objects_response = await this._list_objects(bucket, prefix, max_keys, curr_bucket_cont_token);
-        if (!list_objects_response) return { bucket_contents_left: {}, bucket_cont_token: '' };
+        if (!list_objects_response) return { bucket_contents_left: empty_keys_diff(), bucket_cont_token: '' };
         dbg.log2('BucketDiff get_objects:: bucket_response', list_objects_response);
         const bucket_contents_left = this._object_grouped_by_key_and_omitted(list_objects_response);
         const bucket_cont_token = this._get_next_key_marker(list_objects_response, bucket_contents_left);
@@ -288,7 +303,7 @@ class BucketDiff {
      */
     async get_keys_diff(first_bucket_keys, second_bucket_keys, second_bucket_cont_token) {
         const ans = {
-            keys_diff_map: {},
+            keys_diff_map: empty_keys_diff(),
             keys_contents_left: first_bucket_keys,
             keep_listing_second_bucket: false,
         };
@@ -313,8 +328,8 @@ class BucketDiff {
 
         // second bucket list is empty or all keys in first bucket are lexicographic smaller
         if (!Object.keys(second_bucket_key_array).length || first_bucket_key_in_last_pos < second_bucket_key_array[0]) {
-            ans.keys_diff_map = { ...ans.keys_diff_map, ...ans.keys_contents_left };
-            ans.keys_contents_left = {};
+            ans.keys_diff_map = merge_keys_diffs(ans.keys_diff_map, ans.keys_contents_left);
+            ans.keys_contents_left = empty_keys_diff();
             stop_compare = true;
         }
 
@@ -421,8 +436,8 @@ class BucketDiff {
         if (second_bucket_cont_token) {
             ans.keep_listing_second_bucket = true;
         } else {
-            ans.keys_diff_map = { ...ans.keys_diff_map, ...ans.keys_contents_left };
-            ans.keys_contents_left = {};
+            ans.keys_diff_map = merge_keys_diffs(ans.keys_diff_map, ans.keys_contents_left);
+            ans.keys_contents_left = empty_keys_diff();
         }
         dbg.log1('_keep_listing_or_return_ans: ', second_bucket_cont_token, ans);
     }

@@ -329,8 +329,15 @@ config.POSTGRES_DEFAULT_MAX_CLIENTS = 10;
 // pool to stay cheap as executors scale out (the operator's max_connections budget assumes this).
 config.POSTGRES_MD_MAX_CLIENTS = (process.env.LOCAL_MD_SERVER === 'true' && process.env.BG_WORKERS_MODE !== 'executor') ? 70 : 10;
 config.POSTGRES_CONNECTION_TIMEOUT_MS = 10 * 1000;
-// Idle time before the first TCP keepalive probe on a pooled connection. Keepalive is the only
-// way to notice a peer that vanished while we are waiting to read a query result - there is no
+// Client-side bound on waiting for a query result (node-pg query_timeout). Needed when a
+// connection is already open and the peer is black-holed mid-query (e.g. CNPG primary
+// cutover): connectionTimeoutMillis only covers acquire/connect, and TCP keepalive may not
+// fire on that path, so without this the await can sit until kernel RTO (~16 min).
+// Keep well above LONG_DB_QUERY_THRESHOLD (logging only) so healthy slow queries are not killed.
+// 5 minutes biases against false timeouts on rare failover hangs vs load-driven long queries.
+config.POSTGRES_QUERY_TIMEOUT_MS = parseInt(process.env.POSTGRES_QUERY_TIMEOUT_MS, 10) || 5 * 60 * 1000;
+// Idle time before the first TCP keepalive probe on a pooled connection. Keepalive helps
+// notice a peer that vanished while we are waiting to read a query result - there is no
 // unacknowledged data for the kernel to retransmit, so no TCP timer expires on its own.
 // Node's setKeepAlive goes through uv_tcp_keepalive, which hardcodes TCP_KEEPINTVL=1s and
 // TCP_KEEPCNT=10 rather than using net.ipv4.tcp_keepalive_intvl/_probes, so a dead peer is

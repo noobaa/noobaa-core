@@ -255,6 +255,29 @@ function convert_timestamps(where_clause) {
 }
 
 
+function is_query_timeout_error(err) {
+    return Boolean(err && err.message === 'Query read timeout');
+}
+
+// node-pg query_timeout rejects the client wait but often leaves the connection with an
+// in-flight query (non-pipeline). Returning that client to the pool poisons the next borrower.
+function mark_client_query_timed_out(pg_client, err) {
+    if (pg_client && is_query_timeout_error(err)) {
+        pg_client._nb_query_timed_out = err;
+    }
+}
+
+function release_pg_client(pg_client, err) {
+    if (!pg_client) return;
+    const destroy_err = err || pg_client._nb_query_timed_out || undefined;
+    try {
+        // Passing an error removes the client from the pool instead of returning it as idle.
+        pg_client.release(destroy_err);
+    } catch (release_err) {
+        dbg.warn('pg_client.release failed', release_err);
+    }
+}
+
 async function _do_query(pg_client, q, transaction_counter, options = {}) {
     const {log_errors = true} = options;
     query_counter += 1;
@@ -275,6 +298,7 @@ async function _do_query(pg_client, q, transaction_counter, options = {}) {
         }
         return res;
     } catch (err) {
+        mark_client_query_timed_out(pg_client, err);
         if (err.routine === 'index_create' && err.code === '42P07') return;
         if (log_errors) {
             dbg.log0(`postgres_client: ${tag}: failed with error:`, err);
@@ -428,7 +452,14 @@ class PgTransaction {
             const results = Array.isArray(raw) ? raw : [raw];
             return results.filter(r => r.command !== 'BEGIN' && r.command !== 'COMMIT');
         } catch (err) {
-            try { await _do_query(this.pg_client, { text: 'ROLLBACK' }, this.transaction_id); } catch (rollback_err) { dbg.warn('rollback after batch error failed', rollback_err); }
+            // Timed-out clients are discarded on release(); don't wait another query_timeout on ROLLBACK.
+            if (!is_query_timeout_error(err)) {
+                try {
+                    await _do_query(this.pg_client, { text: 'ROLLBACK' }, this.transaction_id);
+                } catch (rollback_err) {
+                    dbg.warn('rollback after batch error failed', rollback_err);
+                }
+            }
             throw err;
         }
     }
@@ -440,7 +471,9 @@ class PgTransaction {
     release() {
         if (this.pg_client) {
             this.pg_client.removeAllListeners('error');
-            this.pg_client.release();
+            // Destroy timed-out clients instead of returning them as healthy — query_timeout
+            // can leave an in-flight query on the socket (see mark_client_query_timed_out).
+            release_pg_client(this.pg_client);
             this.pg_client = null;
         }
     }
@@ -1348,6 +1381,8 @@ class PostgresTable {
                 }
                 return { value: update_res.rows.map(row => decode_json(this.schema, row.data))[0] };
             } catch (err) {
+                // try_lock_table / unlock_table use client.query directly (not _do_query).
+                mark_client_query_timed_out(pg_client, err);
                 if (err.retry && retries < MAX_RETRIES) {
                     retries += 1;
                     // TODO: should we add a delay here?
@@ -1360,11 +1395,21 @@ class PostgresTable {
                     throw err;
                 }
             } finally {
-                if (locked) {
-                    await this.unlock_table(pg_client);
+                // Always release. If unlock fails (e.g. query_timeout on a black-holed socket),
+                // discard the client — returning it idle would leak a checked-out connection
+                // and could reuse one that still holds an advisory lock or in-flight query.
+                let release_err;
+                if (locked && pg_client) {
+                    try {
+                        await this.unlock_table(pg_client);
+                    } catch (unlock_err) {
+                        dbg.warn(`unlock_table failed after upsert on ${this.name}, discarding client`, unlock_err);
+                        mark_client_query_timed_out(pg_client, unlock_err);
+                        release_err = unlock_err;
+                    }
                     locked = false;
                 }
-                if (pg_client) pg_client.release();
+                release_pg_client(pg_client, release_err);
             }
         }
     }
@@ -2048,11 +2093,12 @@ class PostgresClient extends EventEmitter {
                 ...new_pool_params,
                 max: pool.size,
                 connectionTimeoutMillis: config.POSTGRES_CONNECTION_TIMEOUT_MS,
-                // connectionTimeoutMillis only bounds *acquiring* a connection. A query already
-                // written to a socket whose peer vanished waited forever: while we are only
-                // waiting to read there is no unacknowledged data for the kernel to retransmit,
-                // so no TCP timer ever expires and keepalive probes are the only signal that the
-                // connection is dead. See DFBUGS-12607.
+                // Bounds waiting for a query *result* (unlike connectionTimeoutMillis, which only
+                // covers acquire/connect). Without this, a mid-query black-holed socket (e.g. CNPG
+                // primary cutover) can hang until kernel RTO. See DFBUGS-12607 / agent_blocks_reclaimer.
+                query_timeout: config.POSTGRES_QUERY_TIMEOUT_MS,
+                // Keepalive still helps detect a vanished peer while waiting to read: there is no
+                // unacknowledged data for the kernel to retransmit, so no TCP timer expires on its own.
                 keepAlive: true,
                 keepAliveInitialDelayMillis: config.POSTGRES_TCP_KEEPALIVE_DELAY_MS,
             });

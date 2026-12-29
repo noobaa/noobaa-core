@@ -17,6 +17,10 @@ const db_client = require('../../util/db_client');
 
 const ALLOC_REFRESH_MS = 10000;
 
+function is_resolved_pool(pool) {
+    return Boolean(pool && pool.name);
+}
+
 const report_error_on_node_alloc_symbol = Symbol('report_error_on_node_alloc_symbol');
 const nodes_alloc_round_robin_symbol = Symbol('nodes_alloc_round_robin_symbol');
 
@@ -87,9 +91,11 @@ async function refresh_system_alloc(system) {
         }
 
         for (const { tier } of bucket.tiering.tiers) {
-            for (const mirror of tier.mirrors) {
-                for (const pool of mirror.spread_pools) {
-                    pool_set.add(pool);
+            for (const mirror of (tier.mirrors || [])) {
+                for (const pool of (mirror.spread_pools || [])) {
+                    if (is_resolved_pool(pool)) {
+                        pool_set.add(pool);
+                    }
                 }
             }
         }
@@ -116,7 +122,7 @@ async function refresh_tiering_alloc(tiering, force) {
         let tier_pools = [];
         // Inside the Tier, pools are unique and we don't need to filter afterwards
         _.forEach(tier.mirrors, mirror_object => {
-            tier_pools = _.concat(tier_pools, mirror_object.spread_pools);
+            tier_pools = _.concat(tier_pools, _.filter(mirror_object.spread_pools, is_resolved_pool));
         });
         return tier_pools;
     });
@@ -274,7 +280,7 @@ function get_tiering_status(tiering) {
         let tier_pools = [];
         // Inside the Tier, pools are unique and we don't need to filter afterwards
         _.each(tier.mirrors, mirror_object => {
-            tier_pools = _.concat(tier_pools, mirror_object.spread_pools);
+            tier_pools = _.concat(tier_pools, _.filter(mirror_object.spread_pools, is_resolved_pool));
         });
 
         const ccc = _.get(tier, 'chunk_config.chunk_coder_config');

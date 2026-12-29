@@ -262,11 +262,18 @@ class HostedAgents {
         }
         if (agent_pool && should_clean) {
             dbg.log0(`delete agent_pool ${agent_pool.name} ${agent_pool._id}`);
-            await system_store.make_changes({
+            // lazy require avoids circular load with pool_server -> server_rpc
+            const pool_server = require('../server/system_services/pool_server');
+            const changes = {
                 remove: {
                     pools: [agent_pool._id]
                 }
-            });
+            };
+            const tier_updates = pool_server.get_tier_updates_pulling_pool(agent_pool);
+            if (tier_updates.length) {
+                changes.update = { tiers: tier_updates };
+            }
+            await system_store.make_changes(changes);
         }
         delete this._started_agents[node_name];
     }

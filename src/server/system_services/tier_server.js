@@ -443,7 +443,7 @@ function _calc_revert_policy(policy_name, tiering) {
         tiers: tiering.tiers.map(t => ({
             name: t.tier.name,
             data_placement: t.tier.data_placement,
-            attached_pools: _.map(_.flatMap(t.tier.mirrors, 'spread_pools'), pool => pool.name)
+            attached_pools: _.compact(_.map(_.flatMap(t.tier.mirrors, 'spread_pools'), pool => pool && pool.name))
         }))
     };
 }
@@ -652,7 +652,7 @@ function get_tier_extra_info(tier, tiering_pools_status, nodes_aggregate_pool, h
     const required_valid_nodes = ccc ? (ccc.data_frags + ccc.parity_frags) * ccc.replicas : config.NODES_MIN_COUNT;
     const tiering_pools_used_agg = [0];
     tier.mirrors.forEach(mirror_object => {
-        _.compact((mirror_object.spread_pools || []).map(pool => {
+        _.compact((mirror_object.spread_pools || []).filter(pool => pool && pool.name).map(pool => {
                 info.has_any_pool_configured = true;
                 const spread_pool = system_store.data.pools.find(pool_rec => String(pool_rec._id) === String(pool._id));
                 tiering_pools_used_agg.push(_.get(spread_pool, 'storage_stats.blocks_size') || 0);
@@ -700,7 +700,8 @@ function get_tier_info(tier, nodes_aggregate_pool, tiering_tier_status) {
     const mirror_groups = [];
 
     _.forEach(tier.mirrors, mirror => {
-        const pools_storage = _.map(mirror.spread_pools, pool =>
+        const valid_pools = _.filter(mirror.spread_pools, pool => pool && pool.name);
+        const pools_storage = _.map(valid_pools, pool =>
             _.defaults(_.get(nodes_aggregate_pool, ['groups', String(pool._id), 'storage']), {
                 used: 0,
                 total: 0,
@@ -723,10 +724,10 @@ function get_tier_info(tier, nodes_aggregate_pool, tiering_tier_status) {
         });
 
         mirrors_storage.push(spread_storage);
-        attached_pools = _.concat(attached_pools, mirror.spread_pools);
+        attached_pools = _.concat(attached_pools, valid_pools);
         mirror_groups.push({
             name: String(mirror._id),
-            pools: _.map(mirror.spread_pools, 'name')
+            pools: _.map(valid_pools, 'name')
         });
     });
 

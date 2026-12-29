@@ -274,6 +274,7 @@ class NamespaceS3 {
             Key: params.key,
             Range: params.end ? `bytes=${params.start}-${params.end - 1}` : undefined,
             PartNumber: params.part_number,
+            VersionId: params.version_id,
         };
         this._set_md_conditions(params, request);
         this._assign_encryption_to_request(params, request);

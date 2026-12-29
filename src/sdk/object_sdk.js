@@ -827,7 +827,9 @@ class ObjectSDK {
             // Source params need these for read operations
             source_params.object_md = source_md;
             source_params.obj_id = source_md.obj_id;
-            source_params.version_id = source_md.version_id;
+            if (!(actual_source_ns instanceof NamespaceS3 || actual_source_ns instanceof NamespaceCache)) {
+                source_params.version_id = source_md.version_id;
+            }
             source_params.bucket = actual_source_ns.get_bucket(bucket);
             // param size is needed when doing an upload. Can be overrided during ranged writes
             params.size = source_md.size;
@@ -857,7 +859,8 @@ class ObjectSDK {
                 so it can take some time and cause client timeouts`);
             }
             if (params.tagging_copy) {
-                await this._populate_source_object_tagging({ source_params, source_ns, source_md });
+                // read the tags from the same namespace as the data
+                await this._populate_source_object_tagging({ source_params, source_ns: actual_source_ns, source_md });
                 params.tagging = source_md.tagging;
             }
             // reset the copy_source param

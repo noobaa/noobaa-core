@@ -1,5 +1,5 @@
 /* Copyright (C) 2020 NooBaa */
-/*eslint max-lines-per-function: ["error", 1310]*/
+/*eslint max-lines-per-function: ["error", 1400]*/
 /*eslint max-lines: ["error", 3000]*/
 'use strict';
 
@@ -1060,6 +1060,59 @@ mocha.describe('namespace_fs', function() {
                 key: batch_key,
             }, dummy_object_sdk);
             assert.ok(md.etag);
+        });
+
+        mocha.it('delete_multiple_objects preserves request order for interleaved versioned keys', async function() {
+            // Versioned path groups by key ([a/v1, a/v2, b/v1]) but must return results in
+            // request order ([a/v1, b/v1, a/v2]) so callers pairing by index stay correct.
+            await ns_tmp.set_bucket_versioning('ENABLED', dummy_object_sdk);
+            try {
+                const key_a = 'delete_batch_interleaved_a';
+                const key_b = 'delete_batch_interleaved_b';
+                const a_v1 = await ns_tmp.upload_object({
+                    bucket: upload_bkt,
+                    key: key_a,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                }, dummy_object_sdk);
+                const b_v1 = await ns_tmp.upload_object({
+                    bucket: upload_bkt,
+                    key: key_b,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                }, dummy_object_sdk);
+                const a_v2 = await ns_tmp.upload_object({
+                    bucket: upload_bkt,
+                    key: key_a,
+                    source_stream: buffer_utils.buffer_to_read_stream(data),
+                }, dummy_object_sdk);
+
+                const delete_res = await ns_tmp.delete_multiple_objects({
+                    bucket: upload_bkt,
+                    objects: [
+                        { key: key_a, version_id: a_v1.version_id },
+                        {
+                            key: key_b,
+                            version_id: b_v1.version_id,
+                            md_conditions: { if_match_etag: 'non-matching-etag' },
+                        },
+                        { key: key_a, version_id: a_v2.version_id },
+                    ],
+                }, dummy_object_sdk);
+
+                assert.strictEqual(delete_res.length, 3);
+                assert.ok(!delete_res[0].err_code, 'first a version should succeed at index 0');
+                assert.strictEqual(delete_res[1].err_code, 'IF_MATCH_ETAG',
+                    'failed b must stay at request index 1, not be shifted by grouped a results');
+                assert.ok(!delete_res[2].err_code, 'second a version should succeed at index 2');
+
+                const b_md = await ns_tmp.read_object_md({
+                    bucket: upload_bkt,
+                    key: key_b,
+                    version_id: b_v1.version_id,
+                }, dummy_object_sdk);
+                assert.ok(b_md.etag, 'b must remain after failed If-Match');
+            } finally {
+                await ns_tmp.set_bucket_versioning('DISABLED', dummy_object_sdk);
+            }
         });
 
         mocha.it('delete_object with If-Match on empty disabled directory object', async function() {

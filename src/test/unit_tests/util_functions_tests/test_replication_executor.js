@@ -14,6 +14,7 @@ const config = require('../../../../config');
 const db_client = require('../../../util/db_client');
 const { PostgresMessageQueue } = require('../../../util/postgres_message_queue');
 const replication_utils = require('../../../server/utils/replication_utils');
+const prom_reporting = require('../../../server/analytic_services/prometheus_reporting');
 const replication_store = require('../../../server/system_services/replication_store').instance();
 const system_store = require('../../../server/system_services/system_store').get_instance();
 const replication_scanner = require('../../../server/bg_services/replication_scanner');
@@ -155,14 +156,17 @@ mocha.describe('replication scanner queue', function() {
 
     mocha.it('publishes scan metrics when the chunk finishes', async function() {
         const updates = [];
-        const original_report = replication_utils.update_replication_prom_report;
+        const original_report = prom_reporting.get_core_report;
         const original_copy = replication_utils.copy_objects;
-        replication_utils.update_replication_prom_report = (_bucket, _id, rule_status, bucket_status) => {
-            updates.push({
-                writes: rule_status.last_cycle_writes_num,
-                total: bucket_status.bucket_last_cycle_total_objects_num,
-            });
-        };
+        // Stub the prometheus boundary so the real owner-side publish runs and we capture what it writes.
+        prom_reporting.get_core_report = () => ({
+            set_replication_status: flat => {
+                updates.push({
+                    writes: flat.last_cycle_writes_num,
+                    total: flat.bucket_last_cycle_total_objects_num,
+                });
+            },
+        });
         replication_utils.copy_objects = async () => ({ num_of_objects: 1, size_of_objects: 10 });
         const scanner = new ReplicationScanner({
             name: 'metrics',
@@ -184,7 +188,7 @@ mocha.describe('replication scanner queue', function() {
             assert.strictEqual(updates[1].total, 1);
             assert.strictEqual(updates[1].writes, 1);
         } finally {
-            replication_utils.update_replication_prom_report = original_report;
+            prom_reporting.get_core_report = original_report;
             replication_utils.copy_objects = original_copy;
         }
     });

@@ -36,9 +36,12 @@ class BgTaskExecutor {
 
     /**
      * @param {nb.APIClient} rpc_client Builds each task's worker.
+     * @param {nb.APIClient} [bg_workers_rpc_client] Client addressed to the master bg for the metrics report, so it
+     *  reaches the owner instead of looping back here via the executor's fcall override on router.bg.
      */
-    constructor(rpc_client) {
+    constructor(rpc_client, bg_workers_rpc_client) {
         this.rpc_client = rpc_client;
+        this.bg_workers_rpc_client = bg_workers_rpc_client;
         this.mq_client = undefined;
         this.workers_count = config.BG_EXECUTOR_WORKERS;
         this.task_names = [];
@@ -54,7 +57,7 @@ class BgTaskExecutor {
      */
     create_task_handlers() {
         const replication_worker = new replication_scanner.ReplicationScanner(
-            { name: 'replication executor worker', client: this.rpc_client });
+            { name: 'replication executor worker', client: this.rpc_client, bg_workers_rpc_client: this.bg_workers_rpc_client });
         return {
             replication: {
                 [replication_utils.REPLICATION_TASK_TYPE.SCAN]: message => replication_worker.execute(message),
@@ -310,10 +313,11 @@ let _instance;
 
 /**
  * @param {nb.APIClient} rpc_client
+ * @param {nb.APIClient} [bg_workers_rpc_client]
  * @returns {BgTaskExecutor}
  */
-function get_instance(rpc_client) {
-    _instance = _instance || new BgTaskExecutor(rpc_client);
+function get_instance(rpc_client, bg_workers_rpc_client) {
+    _instance = _instance || new BgTaskExecutor(rpc_client, bg_workers_rpc_client);
     return _instance;
 }
 

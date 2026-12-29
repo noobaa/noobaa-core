@@ -359,38 +359,32 @@ async function put_object_retention(req) {
     const new_retention = req.rpc_params.retention;
     const is_clear = !new_retention.mode && !new_retention.retain_until_date;
     const current_retention = current_lock?.retention;
+    const bypass_governance = Boolean(req.rpc_params.bypass_governance);
     _throw_if_retention_update_forbidden({
         key: obj.key,
         obj_id: obj._id,
         current_retention,
         new_retention: is_clear ? undefined : new_retention,
-        bypass_governance: Boolean(req.rpc_params.bypass_governance),
+        bypass_governance,
     });
-    const legal_hold_status = current_lock?.legal_hold?.status;
-    const legal_hold = legal_hold_status ? { status: legal_hold_status } : undefined;
-    if (is_clear) {
-        if (legal_hold) {
-            await MDStore.instance().update_object_by_id(
-                obj._id, { lock_settings: { legal_hold } }, undefined, undefined
-            );
-        } else {
-            await MDStore.instance().update_object_by_id(
-                obj._id, undefined, { lock_settings: 1 }, undefined
-            );
-        }
-        return;
-    }
-    await MDStore.instance().update_object_by_id(
-        obj._id, {
-            lock_settings: {
-                retention: {
-                    mode: new_retention.mode,
-                    retain_until_date: new_retention.retain_until_date,
-                },
-                legal_hold,
-            }
-        }, undefined, undefined
+    const legal_hold = current_lock?.legal_hold?.status ?
+        { status: current_lock.legal_hold.status } : undefined;
+    const lock_settings = is_clear ? (legal_hold ? { legal_hold } : undefined) : {
+        retention: {
+            mode: new_retention.mode,
+            retain_until_date: new_retention.retain_until_date,
+        },
+        ...(legal_hold ? { legal_hold } : {}),
+    };
+    // One DB update that checks and writes together, so two requests at once
+    // cannot shorten retention without bypass.
+    const updated = await MDStore.instance().update_object_lock_settings_atomic(
+        obj._id, lock_settings, { bypass_governance, clear_retention: is_clear },
     );
+    if (!updated) {
+        throw new RpcError('OBJECT_LOCKED',
+            'Access Denied because object protected by object lock.');
+    }
 }
 
 function _throw_if_retention_update_forbidden({ key, obj_id, current_retention, new_retention, bypass_governance } = {}) {

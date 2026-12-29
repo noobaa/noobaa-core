@@ -824,6 +824,7 @@ config.REMOTE_NOOAA_NAMESPACE = `remote-${config.KUBE_APP_LABEL}`;
 // FILES RELATED             //
 ///////////////////////////////
 config.INLINE_MAX_SIZE = 4096;
+config.NAMESPACE_S3_INLINE_DRAIN_TIMEOUT_MS = 10000;
 // Maximum number of parts to prefetch in a single DB round-trip alongside read_object_md.
 // Matches the number of parts that read_object_stream fetches per range-aligned window
 // (IO_OBJECT_RANGE_ALIGN / CHUNK_SPLIT_AVG_CHUNK). Objects with more parts fall back to

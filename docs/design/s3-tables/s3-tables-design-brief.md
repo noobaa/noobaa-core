@@ -363,7 +363,8 @@ Both facades share the listener, split by path:
 - **The IRC facade validates request shape** - the body and query parameters - against
   the Apache Iceberg REST OpenAPI spec, before the SDK acts on it. Four operations have a
   body: `createNamespace`, `createTable`, `renameTable`, `updateTable`. A commit's body
-  is read and validated only once the commit is admitted.
+  is read only once the commit is admitted, and validated in the metadata engine
+  worker, not on the main thread ([§3.8](s3-tables-design.md#38-request-validation-against-the-pinned-iceberg-rest-spec)).
 - **Pinned to one Iceberg release**, committed as generated JSON. The same release
   defines the reference for the differential test and the engine's rules.
 - **Schema errors are `400`**: an unknown update or requirement type is

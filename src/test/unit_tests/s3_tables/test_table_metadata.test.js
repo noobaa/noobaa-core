@@ -126,14 +126,15 @@ describe('s3_tables table_metadata', () => {
         const engine_dir = path.join(__dirname, '../../../sdk/s3_tables');
 
         /**
-         * `s3_tables_commit_worker_host.js` is the one module in §8.1 that is *supposed* to have
-         * side effects - it owns the worker lifecycle and message passing, and it is
-         * the only place that reads `config`. It runs on the main thread and is never
-         * loaded by the worker, so the constraint below does not apply to it. Every
-         * other file here is either loaded inside the worker or reachable from one, and
-         * must stay free of anything whose load does work.
+         * `s3_tables_commit_worker_host.js` and `s3_tables_commit_path.js` are *supposed*
+         * to have side effects - the first owns the worker lifecycle and message passing,
+         * the second the commit's I/O - and they are the only places that read `config`.
+         * They run on the main thread and are never loaded by the worker, so the
+         * constraint below does not apply to them. Every other file here is either loaded
+         * inside the worker or reachable from one, and must stay free of anything whose
+         * load does work.
          */
-        const main_thread_only = new Set(['s3_tables_commit_worker_host.js']);
+        const main_thread_only = new Set(['s3_tables_commit_worker_host.js', 's3_tables_commit_path.js']);
 
         it('the engine requires nothing but node builtins and its own siblings - not even config.js', () => {
             const builtins = new Set(require('module').builtinModules);

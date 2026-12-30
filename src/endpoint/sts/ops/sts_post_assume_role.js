@@ -45,6 +45,8 @@ async function assume_role(req) {
                         secret_key: access_keys.secret_key.unwrap(),
                         assumed_role_access_key: assumed_role.access_key,
                         assumed_role_arn: req.body.role_arn,
+                        // role_session_name is added for the get-caller-identity
+                        role_session_name: req.body.role_session_name,
                     }, duration_sec)
                 },
                 PackedPolicySize: 0

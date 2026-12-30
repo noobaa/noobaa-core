@@ -18,11 +18,11 @@ const jwt_utils = require('../../../../util/jwt_utils');
 const config = require('../../../../../config');
 const ldap_client = require('../../../../util/ldap_client');
 const { S3Error } = require('../../../../endpoint/s3/s3_errors');
-const { CreateRoleCommand, DeleteRoleCommand, DeleteRolePolicyCommand,
+const { CreateRoleCommand, DeleteRoleCommand, DeleteRolePolicyCommand, GetRoleCommand,
     PutRolePolicyCommand, UpdateAssumeRolePolicyCommand,
     CreateUserCommand, CreateAccessKeyCommand, DeleteAccessKeyCommand, DeleteUserCommand,
     PutUserPolicyCommand, DeleteUserPolicyCommand} = require('@aws-sdk/client-iam');
-const { AssumeRoleCommand, AssumeRoleWithWebIdentityCommand } = require('@aws-sdk/client-sts');
+const { AssumeRoleCommand, AssumeRoleWithWebIdentityCommand, GetCallerIdentityCommand } = require('@aws-sdk/client-sts');
 const { PutPublicAccessBlockCommand } = require('@aws-sdk/client-s3');
 const defualt_expiry_seconds = Math.ceil(config.STS_DEFAULT_SESSION_TOKEN_EXPIRY_MS / 1000);
 
@@ -473,6 +473,15 @@ function verify_session_token(session_token, access_key, secret_key, assumed_rol
     assert.equal(secret_key, session_token_json.secret_key);
     assert.equal(assumed_role_access_key, session_token_json.assumed_role_access_key);
     assert.ok(session_token_json.assumed_role_arn);
+    assert.ok(session_token_json.role_session_name);
+}
+
+function session_token_without_role_session_name(session_token) {
+    const claims = jwt_utils.authorize_jwt_token(session_token);
+    delete claims.role_session_name;
+    delete claims.iat;
+    delete claims.exp;
+    return jwt_utils.make_auth_token(claims, { expiresIn: 60 });
 }
 
 mocha.describe('Session token tests', function() {
@@ -1058,6 +1067,7 @@ mocha.describe('Cloudera RAZ-style S3 role test', function() {
     const owner = { email: owner_email };
     let owner_account_info;
     let iam_user_arn;
+    let iam_user_id;
     let iam_user_access_key_id;
     let iam_user_secret_key;
 
@@ -1142,6 +1152,7 @@ mocha.describe('Cloudera RAZ-style S3 role test', function() {
         // 2. Create an IAM user under the owner account
         const create_user_resp = await owner.iam_client.send(new CreateUserCommand({ UserName: iam_username }));
         iam_user_arn = create_user_resp.User.Arn;
+        iam_user_id = create_user_resp.User.UserId;
 
         // 3. Create access keys for the IAM user
         const create_key_resp = await owner.iam_client.send(new CreateAccessKeyCommand({ UserName: iam_username }));
@@ -1212,6 +1223,32 @@ mocha.describe('Cloudera RAZ-style S3 role test', function() {
             defualt_expiry_seconds
         );
 
+        // GetCallerIdentity: account (root), IAM user and assumed role
+        const get_identity = async (access_key, secret_key, session_token) => generate_sts_client(
+            access_key, secret_key, coretest.get_https_address_sts(), session_token
+        ).send(new GetCallerIdentityCommand({}));
+        const root_identity = await get_identity(owner_key, owner.access_keys[0].secret_key.unwrap());
+        assert.equal(root_identity.Account, owner_account_id);
+        assert.equal(root_identity.UserId, owner_account_id);
+        assert.equal(root_identity.Arn, `arn:aws:iam::${owner_account_id}:root`);
+        const user_identity = await get_identity(iam_user_access_key_id, iam_user_secret_key);
+        assert.equal(user_identity.Account, owner_account_id);
+        assert.equal(user_identity.Arn, iam_user_arn);
+        assert.equal(user_identity.UserId, iam_user_id);
+        const role_identity = await get_identity(creds.access_key, creds.secret_key, creds.session_token);
+        const role_id = (await owner.iam_client.send(new GetRoleCommand({ RoleName: role_name }))).Role.RoleId;
+        assert.equal(role_identity.Account, owner_account_id);
+        assert.equal(role_identity.Arn,
+            `arn:aws:sts::${owner_account_id}:assumed-role/${role_name}/${assume_role_params.RoleSessionName}`);
+        assert.equal(role_identity.UserId, `${role_id}:${assume_role_params.RoleSessionName}`);
+        await assert_throws_async(
+            get_identity(creds.access_key, creds.secret_key,
+                session_token_without_role_session_name(creds.session_token)),
+            errors.invalid_token.code,
+            errors.invalid_token.message
+        );
+
+
         // 8. With the temporary credentials, put a dummy object in the bucket
         const temp_s3 = generate_s3_client(
             creds.access_key,
@@ -1228,6 +1265,11 @@ mocha.describe('Cloudera RAZ-style S3 role test', function() {
 
         await owner.iam_client.send(new DeleteRolePolicyCommand({ RoleName: role_name, PolicyName: policy_name }));
         await owner.iam_client.send(new DeleteRoleCommand({ RoleName: role_name }));
+        await assert_throws_async(
+            get_identity(creds.access_key, creds.secret_key, creds.session_token),
+            errors.access_denied.code,
+            errors.access_denied.message
+        );
     });
 
     mocha.it('cloudera req with inline user policy', async function() {

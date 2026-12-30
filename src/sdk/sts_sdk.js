@@ -8,10 +8,10 @@ const signature_utils = require('../util/signature_utils');
 const { account_cache, dn_cache } = require('./object_sdk');
 const BucketSpaceNB = require('./bucketspace_nb');
 const jwt = require('jsonwebtoken');
-const { resolve_iam_role_by_arn } = require('../endpoint/iam/iam_utils');
+const { resolve_iam_role_by_arn, get_owner_account_id } = require('../endpoint/iam/iam_utils');
 const ldap_client = require('../util/ldap_client');
 const keycloak_client = require('../util/keycloak_client');
-const { get_tags_claim } = require('../util/access_policy_utils');
+const { get_policy_principal_arn, get_tags_claim } = require('../util/access_policy_utils');
 
 class StsSDK {
 
@@ -75,7 +75,7 @@ class StsSDK {
     /**
      * _assume_role resolves a role from the correct backend based on deployment mode.
      * @param {string} role_arn  arn:aws:iam::<account_id>:role/<role_name>
-     * @returns {Promise<Object>}
+     * @returns {Promise<any>}
      */
     async _assume_role(role_arn) {
         const resolved_role = await resolve_iam_role_by_arn(role_arn, this._get_bucketspace());
@@ -102,6 +102,45 @@ class StsSDK {
             account_id: role_config.account_id,
             access_key: role_config.access_key,
             role_config,
+        };
+    }
+
+    /**
+     * get_caller_identity returns the identity of the caller,
+     * @param {any} req
+     * @returns {Promise<{account: string, arn: string, user_id: string}>}
+     */
+    async get_caller_identity(req) {
+        const requesting_account = this.requesting_account;
+        const session_token = req.session_token;
+
+        // Temporary credentials from AssumeRole / AssumeRoleWithWebIdentity.
+        // Account is the role owner (the account id embedded in the role ARN).
+        if (session_token?.assumed_role_arn && session_token.assumed_role_access_key) {
+            // Tokens issued before role_session_name was stored cannot form an assumed-role ARN.
+            if (!session_token.role_session_name) {
+                throw new RpcError('INVALID_CLIENT_TOKEN_ID',
+                    'Session token is missing role_session_name');
+            }
+            const { role_name, role_id, account_id } = await this._assume_role(session_token.assumed_role_arn);
+            if (!role_id) {
+                throw new RpcError('INTERNAL', `Role ${role_name} is missing role_id`);
+            }
+            const session_name = session_token.role_session_name;
+            return {
+                account: account_id,
+                arn: `arn:aws:sts::${account_id}:assumed-role/${role_name}/${session_name}`,
+                user_id: `${role_id}:${session_name}`,
+            };
+        }
+
+        // Account (root) or IAM user. Compute the ARN here: NSFS identities do not store one.
+        const account = String(requesting_account.owner ?
+            get_owner_account_id(requesting_account) : requesting_account._id);
+        return {
+            account,
+            arn: get_policy_principal_arn(requesting_account),
+            user_id: String(requesting_account._id),
         };
     }
 

@@ -35,6 +35,7 @@ Instead of sharing long-lived access keys, an account owner can configure a **ro
 **In scope:**
 - Role management - assign/remove role via NooBaa CLI.
 - NooBaa STS endpoint/Service/Route supporting `AssumeRole` operation (with NooBaa being the identity provider).
+- `GetCallerIdentity` operation, returning the identity of an account, IAM user or temporary (assumed role) credentials.
 - S3 functionality when an account assumes a role (temporary credentials).
 
 **Out of scope:**
@@ -49,6 +50,7 @@ Instead of sharing long-lived access keys, an account owner can configure a **ro
 - [Kubernetes Resources](#kubernetes-resources)
 - [Role Management](#role-management)
 - [Assume Role Operation](#assume-role-operation)
+- [Get Caller Identity Operation](#get-caller-identity-operation)
 
 ---
 
@@ -214,6 +216,53 @@ Next, the account will call S3 request while specifying the **temporary access k
 
 ---
 
+### Get Caller Identity Operation
+
+`GetCallerIdentity` returns the account, ARN and user id of the credentials used to sign the request. It is served by the STS endpoint, requires no permissions, and works with both long-lived and temporary (session token) credentials.
+
+- Request Parameters: none.
+- Response: `Arn`, `UserId`, `Account`.
+
+The identity type is detected from the `x-amz-security-token` session token (if any) and the requesting account:
+
+| Caller | `Arn` | `UserId` | `Account` |
+|--------|-------|----------|-----------|
+| Account (root) | `arn:aws:iam::<account-id>:root` | `<account-id>` | `<account-id>` |
+| IAM user | `arn:aws:iam::<account-id>:user/<path><user-name>` | IAM user id | owner account id |
+| `AssumeRole` / `AssumeRoleWithWebIdentity` temporary credentials | `arn:aws:sts::<account-id>:assumed-role/<role-name>/<session-name>` | `<role-id>:<session-name>` | role owner account id |
+
+The `UserId` values follow the `aws:userid` column of the [AWS Principal table](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_variables.html#principaltable).
+
+**Notes -**
+- For assumed-role credentials, `<role-name>`, `<role-id>`, and the account id are resolved from the role through the IAM roles cache. `<session-name>` is the `role_session_name` claim that `AssumeRole` / `AssumeRoleWithWebIdentity` put in the session token, because it is not part of the role ARN.
+- A session token without `role_session_name` (for example one issued before this claim was added) fails with `InvalidClientTokenId`. Call `AssumeRole` again to get new credentials.
+- If the role was deleted after the credentials were issued, `GetCallerIdentity` returns `AccessDeniedException`.
+- `<session-name>` is the `RoleSessionName` passed to `AssumeRole`, not the role name.
+- `UserId` of an assumed role is `<role-id>:<session-name>`, matching AWS `aws:userid`. NooBaa `AssumeRole` and `AssumeRoleWithWebIdentity` still return `AssumedRoleId` as `<account-id>:<session-name>`. On AWS those two values are the same.
+- The default IAM path `/` is omitted from the user ARN. Any other path is included: `arn:aws:iam::<account-id>:user/<path><user-name>`.
+
+Example:
+
+```bash
+AWS_ACCESS_KEY_ID=${TEMP_ACCESS_KEY} \
+AWS_SECRET_ACCESS_KEY=${TEMP_SECRET_KEY} \
+AWS_SESSION_TOKEN=${TEMP_SESSION_TOKEN} \
+aws --endpoint-url ${STS_ENDPOINT} --no-verify-ssl \
+  sts get-caller-identity
+```
+
+```json
+{
+    "UserId": "<role-id>:demo-session",
+    "Account": "<account-id>",
+    "Arn": "arn:aws:sts::<account-id>:assumed-role/DemoRole/demo-session"
+}
+```
+
+[AWS Get Caller Identity API](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetCallerIdentity.html)
+
+---
+
 ## Troubleshooting
 - [Common STS Error Codes](#common-sts-error-codes)
 - [Enable Debug Logging](#enable-debug-logging)
@@ -336,6 +385,8 @@ echo "<session-token>" | cut -d '.' -f 2 | base64 -d 2>/dev/null | jq .
 #   "access_key": "<temp-access-key>",
 #   "secret_key": "<temp-secret-key>",
 #   "assumed_role_access_key": "<role-account-access-key>",
+#   "assumed_role_arn": "<role-arn>",
+#   "role_session_name": "<session-name>",
 #   "iat": 1700000000,
 #   "exp": 1700003600
 # }
@@ -712,6 +763,8 @@ echo "${TEMP_SESSION_TOKEN}" | cut -d '.' -f 2 | base64 -d 2>/dev/null | jq .
 #   "access_key": "<temp-access-key>",
 #   "secret_key": "<temp-secret-key>",
 #   "assumed_role_access_key": "<assumed-account-access-key>",
+#   "assumed_role_arn": "<role-arn>",
+#   "role_session_name": "demo-session",
 #   "iat": 1700000000,
 #   "exp": 1700003600
 # }

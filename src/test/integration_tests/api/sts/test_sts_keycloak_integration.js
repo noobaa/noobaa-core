@@ -46,10 +46,11 @@ const dbg = require('../../../../util/debug_module')(__filename);
 const {
     CreateRoleCommand,
     DeleteRoleCommand,
+    GetRoleCommand,
     PutRolePolicyCommand,
 } = require('@aws-sdk/client-iam');
 
-const { AssumeRoleWithWebIdentityCommand } = require('@aws-sdk/client-sts');
+const { AssumeRoleWithWebIdentityCommand, GetCallerIdentityCommand } = require('@aws-sdk/client-sts');
 
 // ---------------------------------------------------------------------------
 // Constants & helpers shared by all describe blocks
@@ -219,6 +220,8 @@ function validate_web_identity_response(response, expected_arn, expected_role_id
         assert.equal(session_token_json.secret_key, credentials.SecretAccessKey);
         assert.equal(session_token_json.assumed_role_access_key, assumed_access_key);
         assert.ok(session_token_json.assumed_role_arn);
+        const session_name = expected_arn.slice(expected_arn.lastIndexOf('/') + 1);
+        assert.equal(session_token_json.role_session_name, session_name);
     }
 
     // AssumedRoleUser
@@ -408,12 +411,25 @@ mocha.describe('Keycloak AssumeRoleWithWebIdentity - basic flow', function() {
         };
 
         const json = await assume_role_with_web_identity(anon_sts, params);
-        validate_web_identity_response(
+        const creds = validate_web_identity_response(
             json,
             `arn:aws:sts::${account_id}:assumed-role/${test_role_name}/${role_session}`,
             `${account_id}:${role_session}`,
             role_owner_access_key
         );
+        const role_id = (await iam_client_role_owner.send(new GetRoleCommand({
+            RoleName: test_role_name,
+        }))).Role.RoleId;
+        const identity = await generate_sts_client(
+            creds.access_key,
+            creds.secret_key,
+            coretest.get_https_address_sts(),
+            creds.session_token
+        ).send(new GetCallerIdentityCommand({}));
+        assert.equal(identity.Account, account_id);
+        assert.equal(identity.Arn,
+            `arn:aws:sts::${account_id}:assumed-role/${test_role_name}/${role_session}`);
+        assert.equal(identity.UserId, `${role_id}:${role_session}`);
     });
 
     mocha.it('should be rejected when Keycloak token is expired (introspect returns active:false)', async function() {

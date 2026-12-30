@@ -43,6 +43,8 @@ async function assume_role_with_web_identity(req) {
         secret_key: access_keys.secret_key.unwrap(),
         assumed_role_access_key: assumed_role.access_key,
         assumed_role_arn: req.body.role_arn,
+        // role_session_name is added for the get-caller-identity
+        role_session_name: req.body.role_session_name,
     };
     if (assumed_role.session_tags && Object.keys(assumed_role.session_tags).length > 0) {
         session_token_data.session_tags = assumed_role.session_tags;

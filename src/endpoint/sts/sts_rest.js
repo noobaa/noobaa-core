@@ -31,16 +31,19 @@ const RPC_ERRORS_TO_STS = Object.freeze({
 const ACTIONS = Object.freeze({
     'AssumeRole': 'assume_role',
     'AssumeRoleWithWebIdentity': 'assume_role_with_web_identity',
+    'GetCallerIdentity': 'get_caller_identity',
 });
 
 const OP_NAME_TO_ACTION = Object.freeze({
     post_assume_role: 'sts:AssumeRole',
     post_assume_role_with_web_identity: 'sts:AssumeRoleWithWebIdentity',
+    post_get_caller_identity: 'sts:GetCallerIdentity'
 });
 
 const STS_OPS = js_utils.deep_freeze({
     post_assume_role: require('./ops/sts_post_assume_role'),
     post_assume_role_with_web_identity: require('./ops/sts_post_assume_role_with_web_identity'),
+    post_get_caller_identity: require('./ops/sts_post_get_caller_identity')
 });
 
 
@@ -144,6 +147,7 @@ async function authorize_request(req) {
 }
 
 async function authorize_request_policy(req) {
+    // GetCallerIdentity needs no permission, including when a policy explicitly denies it.
     if (req.op_name !== 'post_assume_role' && req.op_name !== 'post_assume_role_with_web_identity') return;
 
     const assume_role_policy = await get_assume_role_policy(req);

@@ -30,6 +30,7 @@ const account_util = require('../../../util/account_util');
 const dbg = require('../../../util/debug_module')(__filename);
 const assert = require('assert');
 const mocha = require('mocha');
+const crypto = require('crypto');
 const config = require('../../../../config');
 
 const BKT = 'test-bucket';
@@ -1123,7 +1124,7 @@ mocha.describe('test upgrade_iam_role script 5.23.0', async function() {
 mocha.describe('create_objectmds_restore_transition_indexes 6.0.0', function() {
     this.timeout(120000); // eslint-disable-line no-invalid-this
 
-    const md_store = new MDStore(`_u${Date.now().toString(36)}`);
+    const md_store = new MDStore(crypto.randomUUID().slice(0, 8));
     const table = md_store._objects.name;
     const restore_idx = `idx_btree_${table}_restore_status_index`;
     const transition_idx = `idx_btree_${table}_transition_info_index`;
@@ -1177,7 +1178,7 @@ mocha.describe('create_objectmds_restore_transition_indexes 6.0.0', function() {
 mocha.describe('create_datachunks_pending_delete_index 6.1.0', function() {
     this.timeout(120000); // eslint-disable-line no-invalid-this
 
-    const md_store = new MDStore(`_u${Date.now().toString(36)}`);
+    const md_store = new MDStore(crypto.randomUUID().slice(0, 8));
     const table = md_store._chunks.name;
     // postgres truncates identifiers at 63 bytes, which the test table's
     // suffix can push this one past - ask for the name the same way

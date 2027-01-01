@@ -5,12 +5,14 @@ const _ = require('lodash');
 const mocha = require('mocha');
 const assert = require('assert');
 const crypto = require('crypto');
+const { setImmediate: wait_for_immediate } = require('timers/promises');
 
 const P = require('../../../util/promise');
 const metric_utils = require('../../utils/metrics');
 const { RpcError } = require('../../../rpc');
 const buffer_utils = require('../../../util/buffer_utils');
 const NamespaceCache = require('../../../sdk/namespace_cache');
+const ObjectSDK = require('../../../sdk/object_sdk');
 const endpoint_stats_collector = require('../../../sdk/endpoint_stats_collector');
 const cache_config = require('../../../../config').NAMESPACE_CACHING;
 
@@ -820,6 +822,115 @@ mocha.describe('namespace caching: proxy get request with partNumber query to hu
         assert(_.isUndefined(cache_obj_create_time));
     });
 
+});
+
+mocha.describe('namespace caching: versioned copy sources', function() {
+    let cache;
+    let ns_cache;
+    let object_sdk;
+    let current;
+    let old;
+    let uploads;
+    let hub_reads;
+
+    mocha.beforeEach(() => {
+        const recorder = new Recorder();
+        cache = new MockNamespace({ type: 'cache', recorder });
+        current = { ...random_object(16), version_id: 'current', create_time: Date.now() };
+        const { bucket, key } = current;
+        old = { ...random_object(16), bucket, key, version_id: 'null', create_time: Date.now() };
+        uploads = [];
+        hub_reads = [];
+        const upload_object = cache.upload_object.bind(cache);
+        cache.upload_object = (...args) => {
+            const upload = upload_object(...args);
+            uploads.push(upload);
+            return upload;
+        };
+        const select_version = params => {
+            assert.strictEqual(params.bucket, bucket);
+            assert.strictEqual(params.key, key);
+            hub_reads.push({ version_id: params.version_id, get_from_cache: params.get_from_cache });
+            if (!params.version_id || params.version_id === current.version_id) return current;
+            assert.strictEqual(params.version_id, old.version_id);
+            return old;
+        };
+        const hub = {
+            get_bucket: () => bucket,
+            read_object_md: async params => ({ ...select_version(params) }),
+            read_object_stream: async params => buffer_utils.buffer_to_read_stream(select_version(params).buf),
+        };
+        ns_cache = new NamespaceCache({
+            namespace_hub: /** @type {any} */ (hub),
+            namespace_nb: /** @type {any} */ (cache),
+            caching: { ttl_ms: -1 },
+            stats: undefined,
+        });
+        object_sdk = Object.create(ObjectSDK.prototype);
+        object_sdk._get_bucket_namespace = async () => ns_cache;
+        object_sdk.read_bucket_usage_info = async () => ({ free: 400000 });
+    });
+
+    async function wait_for_uploads() {
+        await wait_for_immediate();
+        await Promise.all(uploads);
+    }
+
+    mocha.it('does not cache inline metadata for an old version on a miss', async () => {
+        old.first_range_data = old.buf;
+        const { bucket, key, version_id } = old;
+        const md = await ns_cache.read_object_md({ bucket, key, version_id }, object_sdk);
+        await wait_for_uploads();
+        assert.strictEqual(md.etag, old.etag);
+        assert.strictEqual(uploads.length, 0);
+    });
+
+    mocha.it('does not cache streamed data for an old version on a miss', async () => {
+        const { bucket, key, version_id } = old;
+        const body = await ns_cache.read_object_stream({ bucket, key, version_id, object_md: old }, object_sdk);
+        assert.deepStrictEqual(await buffer_utils.read_stream_join(body), old.buf);
+        await wait_for_uploads();
+        assert.strictEqual(uploads.length, 0);
+    });
+
+    mocha.it('reads old metadata from the hub even with a fresh current version cached', async () => {
+        cache.add_obj(current);
+        const { bucket, key, version_id } = old;
+        const md = await ns_cache.read_object_md({ bucket, key, version_id, get_from_cache: true }, object_sdk);
+        await wait_for_uploads();
+        assert.strictEqual(md.version_id, version_id);
+        assert.deepStrictEqual(hub_reads, [{ version_id, get_from_cache: undefined }]);
+        assert.strictEqual(uploads.length, 0);
+    });
+
+    mocha.it('reads old data from the hub even with a fresh current version cached', async () => {
+        cache.add_obj(current);
+        const { bucket, key, version_id } = old;
+        const body = await ns_cache.read_object_stream({
+            bucket, key, version_id, get_from_cache: true, object_md: old,
+        }, object_sdk);
+        const data = await buffer_utils.read_stream_join(body);
+        await wait_for_uploads();
+        assert.deepStrictEqual(data, old.buf);
+        assert.deepStrictEqual(hub_reads, [{ version_id, get_from_cache: undefined }]);
+        assert.strictEqual(uploads.length, 0);
+        assert.deepStrictEqual(cache.get_obj(bucket, key).buf, current.buf);
+    });
+
+    mocha.it('fills the cache for a copy of the current version without a version ID', async () => {
+        const { bucket, key } = current;
+        const params = { copy_source: { bucket, key }, source_stream: undefined };
+        const target_ns = { get_write_resource: () => ({ is_server_side_copy: () => false }) };
+        await object_sdk.fix_copy_source_params(params, target_ns);
+        assert.deepStrictEqual(await buffer_utils.read_stream_join(params.source_stream), current.buf);
+        await wait_for_uploads();
+        assert.deepStrictEqual(hub_reads, [
+            { version_id: undefined, get_from_cache: undefined },
+            { version_id: undefined, get_from_cache: undefined },
+        ]);
+        assert.strictEqual(uploads.length, 1);
+        assert.deepStrictEqual(cache.get_obj(bucket, key).buf, current.buf);
+    });
 });
 
 mocha.describe('namespace caching: large objects', function() {

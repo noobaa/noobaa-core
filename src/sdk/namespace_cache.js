@@ -224,6 +224,11 @@ class NamespaceCache {
     /////////////////
 
     async read_object_md(params, object_sdk) {
+        // The cache stores only the current version under the object key.
+        if (params.version_id) {
+            return this.namespace_hub.read_object_md(_.omit(params, 'get_from_cache'), object_sdk);
+        }
+
         let object_info_cache = null;
         let cache_etag = '';
         const get_from_cache = params.get_from_cache;
@@ -559,6 +564,10 @@ class NamespaceCache {
 
 
     async read_object_stream(params, object_sdk) {
+        if (params.version_id) {
+            return this.namespace_hub.read_object_stream(_.omit(params, 'get_from_cache'), object_sdk);
+        }
+
         // part_number is set to the query parameter partNumber in request. If set,
         // it should be a positive integer between 1 and 10,000. We will perform a 'ranged'
         // GET request for the part specified.

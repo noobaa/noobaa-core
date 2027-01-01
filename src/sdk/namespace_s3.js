@@ -224,9 +224,12 @@ class NamespaceS3 {
             this._assign_encryption_to_request(params, request);
             let res;
             try {
-                res = can_use_get_inline ?
-                    await this.s3.getObject(request) :
-                    await this.s3.headObject(request);
+                if (can_use_get_inline) {
+                    res = await this.s3.getObject(request);
+                    release_inline_body(res, config.INLINE_MAX_SIZE);
+                } else {
+                    res = await this.s3.headObject(request);
+                }
             } catch (err) {
                 noobaa_s3_client.fix_error_object(err); // only relevant when using AWS SDK v3
                 // catch invalid range error for objects of size 0 and try head object instead
@@ -274,6 +277,7 @@ class NamespaceS3 {
             Key: params.key,
             Range: params.end ? `bytes=${params.start}-${params.end - 1}` : undefined,
             PartNumber: params.part_number,
+            VersionId: params.version_id,
         };
         this._set_md_conditions(params, request);
         this._assign_encryption_to_request(params, request);
@@ -1241,6 +1245,29 @@ function checksum_params_from_s3(res) {
         checksum_value,
         checksum_type: res.ChecksumType || nested.ChecksumType || copy.ChecksumType,
     };
+}
+
+/**
+ * @param {{ Body?: unknown, ContentLength?: number }} res
+ * @param {number} max_size
+ */
+function release_inline_body(res, max_size) {
+    const body = res.Body;
+    if (!(body instanceof stream.Readable)) return;
+    body.on('error', err => dbg.log1('NamespaceS3: inline body error', err.message));
+    if (body.destroyed) return;
+    if (res.ContentLength > max_size) {
+        body.destroy();
+        return;
+    }
+
+    const timer = setTimeout(() => body.destroy(), config.NAMESPACE_S3_INLINE_DRAIN_TIMEOUT_MS);
+    body.once('close', () => clearTimeout(timer));
+    let size = 0;
+    body.on('data', chunk => {
+        size += chunk.length;
+        if (size > max_size) body.destroy();
+    });
 }
 
 function inspect(x) {

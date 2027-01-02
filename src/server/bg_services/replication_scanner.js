@@ -22,8 +22,10 @@ const message_queue_client = require('../../util/message_queue_client');
  *  rule_id: string;
  *  dst_bucket_id: string;
  *  src_bucket_id: string;
- *  keys_diff_map: nb.BucketDiffKeysDiff;
+ *  keys_diff_map: { copy_keys: nb.BucketDiffKeysDiff, delete_keys: string[] };
  *  src_cont_token: string;
+ *  last_cycle_start?: number;
+ *  sync_versions?: boolean;
  * }} ScanReplicateTask
  */
 
@@ -35,7 +37,8 @@ class ReplicationScanner {
      *   name: string;
      *   client: nb.APIClient;
      *   mq_client?: nb.MessageQueueClient;
-     * }} params
+     *   bg_workers_rpc_client?: nb.APIClient;
+     * }} params bg_workers_rpc_client is executor-only: a client addressed to the master bg for the metrics report, so it reaches main bg-workers pod
      */
     constructor({ name, client, mq_client }) {
         this.name = name;
@@ -150,8 +153,12 @@ class ReplicationScanner {
             // page is not re-diffed and its already-published keys duplicated on the next scan. Its versions are
             // simply re-found and re-enqueued on the next full cycle instead.
             await commit_scan_cursor(replication_id, rule.rule_id, status, cont_tokens);
-            const enqueue_diff_params = { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token };
-            await replication_utils.enqueue_diff(this.mq_client, enqueue_diff_params);
+            const last_cycle_start = status.last_cycle_start;
+            const enqueue_param = {
+                replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token,
+                last_cycle_start, sync_versions: rule.sync_versions
+            };
+            await replication_utils.enqueue_diff(this.mq_client, enqueue_param);
         } else {
             if (this.queue_type === MessageQueueType.NONE) {
                 const copy_res = await this._execute(src_bucket, dst_bucket, keys_diff_map, replication_id, rule_id, src_cont_token);
@@ -179,18 +186,8 @@ class ReplicationScanner {
      * @returns {Promise<boolean>} false while the rule must wait for its queue to drain, true otherwise.
      */
     async _can_start_fresh_cycle(replication_id, rule_id, rule) {
-        // A non-empty src cont token means we are mid-cycle, not restarting from the beginning.
-        if (this.queue_type !== MessageQueueType.POSTGRES || !this.mq_client || rule.rule_status?.src_cont_token) return true;
-
-        const live = await this.mq_client.count_live_messages_by_condition(BG_TASK_QUEUES.replication.queue, {
-            replication_id: String(replication_id),
-            rule_id: String(rule_id),
-        });
-        if (live > 0) {
-            dbg.log0('replication_scanner: holding new cycle for rule', replication_id, rule_id, '- queue still has', live, 'live messages');
-            return false;
-        }
-        return true;
+        if (rule.rule_status?.src_cont_token) return true;
+        return replication_utils.can_start_fresh_queue(this.mq_client, this.queue_type, replication_id, rule_id);
     }
 
     /**
@@ -323,16 +320,16 @@ class ReplicationScanner {
             throw new Error(`replicate task source or destination bucket not found for rule ${payload.rule_id}`);
         }
 
-        if (message.retry_count > 0 &&
-            await replication_store.is_sync_versions_rule(payload.replication_id, payload.rule_id)) {
+        if (message.retry_count > 0 && payload.sync_versions) {
             dbg.warn('replication_scanner: execute: versioned copy retry for rule is not allowed', payload.rule_id, message._id);
             return;
         }
 
+        const { copy_keys } = payload.keys_diff_map;
         const { had_copy_errors } = await this._execute(
             src_bucket,
             dst_bucket,
-            payload.keys_diff_map,
+            copy_keys,
             payload.replication_id,
             payload.rule_id,
             payload.src_cont_token,

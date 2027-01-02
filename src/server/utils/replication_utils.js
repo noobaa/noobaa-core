@@ -6,6 +6,7 @@ const P = require('../../util/promise');
 const dbg = require('../../util/debug_module')(__filename);
 const config = require('../../../config');
 const { BG_TASK_QUEUES } = require('../bg_services/bg_queues_utils');
+const { MessageQueueType } = require('../../util/message_queue_client');
 const SensitiveString = require('../../util/sensitive_string');
 const system_store = require('../system_services/system_store').get_instance();
 const replication_store = require('../system_services/replication_store').instance();
@@ -465,19 +466,18 @@ function _denormalize_log_replication_info(stored) {
  *  rule_id: string, 
  *  src_bucket: nb.Bucket,
  *  dst_bucket: nb.Bucket,
- *  keys_diff_map: nb.BucketDiffKeysDiff, 
- *  src_cont_token: string }} params  
+ *  keys_diff_map: nb.BucketDiffKeysDiff,
+ *  src_cont_token: string,
+ *  last_cycle_start?: number,
+ *  sync_versions?: boolean }} params
  * @returns {Promise<void>}
  * @throws {Error} when the queue is not configured, or the task type or payload is missing
  */
-async function enqueue_diff(mq_client, { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token }) {
+async function enqueue_diff(mq_client,
+    { replication_id, rule_id, src_bucket, dst_bucket, keys_diff_map, src_cont_token, last_cycle_start, sync_versions }) {
     if (!Object.keys(keys_diff_map).length) return;
 
-    const chunks = chunk_keys_diff_map(
-        keys_diff_map,
-        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE,
-        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE
-    );
+    const chunks = chunk_keys_diff_map(keys_diff_map);
     dbg.log1('scan_rule:: enqueue', chunks.length, 'messages for', Object.keys(keys_diff_map).length, 'keys');
     for (const chunk of chunks) {
         const message_queue = {
@@ -487,6 +487,8 @@ async function enqueue_diff(mq_client, { replication_id, rule_id, src_bucket, ds
             dst_bucket_id: String(dst_bucket._id),
             keys_diff_map: chunk,
             src_cont_token,
+            last_cycle_start,
+            sync_versions,
         };
         await enqueue_replication_task(mq_client, REPLICATION_TASK_TYPE.SCAN, message_queue);
     }
@@ -499,43 +501,64 @@ async function enqueue_diff(mq_client, { replication_id, rule_id, src_bucket, ds
  * Chunks by key count and total version count to prevent oversized message payloads.
  * A non-positive chunk_size keeps the page in one message.
  * @param {nb.BucketDiffKeysDiff | {}} keys_diff_map
- * @param {number} chunk_size
- * @param {number} [max_versions]
- * @returns {Array<nb.BucketDiffKeysDiff>}
+ * @param {string[]} [delete_keys]
+ * @returns {Array<{ copy_keys: nb.BucketDiffKeysDiff, delete_keys: string[] }>}
  */
 function chunk_keys_diff_map(
     keys_diff_map,
-    chunk_size,
-    max_versions = config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE || 5000
+    delete_keys = []
 ) {
+    const chunk_size = config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE;
+    const max_versions = config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE;
     const entries = Object.entries(keys_diff_map || {});
-    if (!entries.length || !(chunk_size > 0)) return [keys_diff_map];
+    if (!entries.length || !(chunk_size > 0)) {
+        return [{ copy_keys: keys_diff_map || {}, delete_keys: delete_keys.length ? [...delete_keys] : [] }];
+    }
 
-    /** @type {Array<nb.BucketDiffKeysDiff>} */
+    const delete_keys_set = new Set(delete_keys);
+    /** @type {Array<{ copy_keys: nb.BucketDiffKeysDiff, delete_keys: string[] }>} */
     const chunks = [];
     const new_chunk = () => ({ map: Object.create(null), keys: 0, versions: 0 });
     let current = new_chunk();
+    let current_chunk_deletes = [];
 
     for (const [key, versions] of entries) {
         const v_count = Array.isArray(versions) ? versions.length : 1;
 
         if (current.keys > 0 && (current.keys + 1 > chunk_size || current.versions + v_count > max_versions)) {
-            chunks.push(current.map);
+            chunks.push({ copy_keys: current.map, delete_keys: current_chunk_deletes });
             current = new_chunk();
+            current_chunk_deletes = [];
         }
 
         current.map[key] = versions;
         current.keys += 1;
         current.versions += v_count;
 
+        // Track delete for this key if it exists
+        if (delete_keys_set.has(key)) {
+            current_chunk_deletes.push(key);
+            delete_keys_set.delete(key);
+        }
+
         if (current.versions >= max_versions || current.keys >= chunk_size) {
-            chunks.push(current.map);
+            chunks.push({ copy_keys: current.map, delete_keys: current_chunk_deletes });
             current = new_chunk();
+            current_chunk_deletes = [];
         }
     }
 
     if (current.keys > 0) {
-        chunks.push(current.map);
+        chunks.push({ copy_keys: current.map, delete_keys: current_chunk_deletes });
+    }
+
+    // Create chunks for remaining delete_keys (not paired with any copy)
+    if (delete_keys_set.size > 0) {
+        const remaining_deletes = [...delete_keys_set];
+        const max_delete_keys_per_chunk = chunk_size > 0 ? chunk_size : 1000;
+        for (let i = 0; i < remaining_deletes.length; i += max_delete_keys_per_chunk) {
+            chunks.push({ copy_keys: Object.create(null), delete_keys: remaining_deletes.slice(i, i + max_delete_keys_per_chunk) });
+        }
     }
 
     return chunks;
@@ -558,6 +581,75 @@ async function enqueue_replication_task(mq_client, task_type, payload) {
 }
 
 /**
+ * can_start_fresh_queue checks if a rule's queue is drained (no live messages).
+ * Returns false while messages are live (rule should wait); true when drained or queue_type is not POSTGRES.
+ * Called at different boundaries by scan (cycle boundary) and log (every page).
+ * @param {nb.MessageQueueClient | undefined} mq_client
+ * @param {MessageQueueType} queue_type
+ * @param {string} replication_id
+ * @param {string} rule_id
+ * @returns {Promise<boolean>}
+ */
+async function can_start_fresh_queue(mq_client, queue_type, replication_id, rule_id) {
+    if (queue_type !== MessageQueueType.POSTGRES || !mq_client) return true;
+
+    const live = await mq_client.count_live_messages_by_condition(BG_TASK_QUEUES.replication.queue, {
+        replication_id: String(replication_id),
+        rule_id: String(rule_id),
+    });
+    if (live > 0) {
+        dbg.log0('holding new batch for rule', replication_id, rule_id, '- queue still has', live, 'live messages');
+        return false;
+    }
+    return true;
+}
+
+/**
+ * enqueue_log_diff chunks a frozen keys_diff_map from the log scanner and enqueues one message per chunk.
+ * @param {nb.MessageQueueClient} mq_client
+ * @param {{
+ *   replication_id: string,
+ *   rule_id: string,
+ *   src_bucket: nb.Bucket,
+ *   dst_bucket: nb.Bucket,
+ *   diff: { copy_keys: nb.BucketDiffKeysDiff, delete_keys: string[] },
+ *   last_cycle_start: number,
+ *   sync_versions: boolean,
+ *   sync_deletions: boolean
+ * }} params
+ * @returns {Promise<void>}
+ * @throws {Error} when the queue is not configured, or the task type or payload is missing
+ */
+async function enqueue_log_diff(mq_client, params) {
+    const { replication_id, rule_id, src_bucket, dst_bucket, diff, last_cycle_start, sync_versions, sync_deletions } = params;
+    const { copy_keys, delete_keys } = diff;
+    const copy_keys_count = Object.keys(copy_keys).length;
+    const delete_keys_count = delete_keys?.length || 0;
+    if (!copy_keys_count && !delete_keys_count) {
+        dbg.log1('enqueue_log_diff: no keys to replicate for replication', replication_id, 'rule', rule_id);
+        return;
+    }
+
+    const chunks = chunk_keys_diff_map(copy_keys, delete_keys);
+
+    dbg.log1('enqueue_log_diff: enqueue', chunks.length, 'messages for', copy_keys_count, 'copy keys and',
+        delete_keys_count, 'delete keys');
+    for (const chunk of chunks) {
+        const message_payload = {
+            replication_id: String(replication_id),
+            rule_id: String(rule_id),
+            src_bucket_id: String(src_bucket._id),
+            dst_bucket_id: String(dst_bucket._id),
+            keys_diff_map: chunk,
+            last_cycle_start,
+            sync_versions,
+            sync_deletions,
+        };
+        await enqueue_replication_task(mq_client, REPLICATION_TASK_TYPE.LOG, message_payload);
+    }
+}
+
+/**
  * validates task type, payload and mq_client existance
  * @param {nb.MessageQueueClient | null | undefined} mq_client Worker queue, or null for the process client.
  * @param {ReplicationTaskType} task_type
@@ -576,6 +668,7 @@ exports.REPLICATION_TASK_TYPE = REPLICATION_TASK_TYPE;
 exports.get_rule_and_bucket_status = get_rule_and_bucket_status;
 exports.update_replication_prom_report = update_replication_prom_report;
 exports.report_failed_replication_cycle = report_failed_replication_cycle;
+exports.can_start_fresh_queue = can_start_fresh_queue;
 exports.update_replication_target_status = update_replication_target_status;
 exports.reconcile_replication_target_status = reconcile_replication_target_status;
 exports.clear_replication_target_status_for_orphan_policy = clear_replication_target_status_for_orphan_policy;
@@ -585,9 +678,9 @@ exports.find_src_and_dst_buckets = find_src_and_dst_buckets;
 exports.get_copy_type = get_copy_type;
 exports.chunk_keys_diff_map = chunk_keys_diff_map;
 exports.enqueue_diff = enqueue_diff;
+exports.enqueue_log_diff = enqueue_log_diff;
 exports.enqueue_replication_task = enqueue_replication_task;
 exports.copy_objects = copy_objects;
 exports.copy_keys_diff = copy_keys_diff;
 exports.delete_objects = delete_objects;
 exports._denormalize_log_replication_info = _denormalize_log_replication_info;
-exports.REPLICATION_TASK_TYPE = REPLICATION_TASK_TYPE;

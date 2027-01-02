@@ -208,14 +208,10 @@ describe('BucketDiff', () => {
                     expect(keys_diff_map.obj).toEqual(all_versions.slice(0, limit));
 
                     // Chunking keeps the whole object in one message: one chunk, holding exactly those versions.
-                    const chunks = replication_utils.chunk_keys_diff_map(
-                        keys_diff_map,
-                        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE,
-                        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE,
-                    );
+                    const chunks = replication_utils.chunk_keys_diff_map(keys_diff_map);
                     expect(chunks).toHaveLength(1);
-                    expect(Object.keys(chunks[0])).toEqual(['obj']);
-                    expect(chunks[0].obj).toEqual(all_versions.slice(0, limit));
+                    expect(Object.keys(chunks[0].copy_keys)).toEqual(['obj']);
+                    expect(chunks[0].copy_keys.obj).toEqual(all_versions.slice(0, limit));
                 });
                 it('two objects over the limit each become their own one-object message', async () => {
                     config.REPLICATION_MAX_VERSIONS_PER_OBJECT = 100;
@@ -228,17 +224,13 @@ describe('BucketDiff', () => {
                     expect(keys_diff_map.a).toHaveLength(100);
                     expect(keys_diff_map.b).toHaveLength(100);
 
-                    const chunks = replication_utils.chunk_keys_diff_map(
-                        keys_diff_map,
-                        config.REPLICATION_QUEUE_OBJECTS_PER_MESSAGE,
-                        config.REPLICATION_QUEUE_MAX_VERSIONS_PER_MESSAGE,
-                    );
+                    const chunks = replication_utils.chunk_keys_diff_map(keys_diff_map);
                     // One object per message (a 100-version key fills a 100-version message on its own).
                     expect(chunks).toHaveLength(2);
                     for (const chunk of chunks) {
-                        const keys = Object.keys(chunk);
+                        const keys = Object.keys(chunk.copy_keys);
                         expect(keys).toHaveLength(1);
-                        expect(chunk[keys[0]]).toHaveLength(100);
+                        expect(chunk.copy_keys[keys[0]]).toHaveLength(100);
                     }
                 });
             });
